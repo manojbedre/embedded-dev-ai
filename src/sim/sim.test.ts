@@ -488,3 +488,121 @@ describe("ADC", () => {
     expect(r.mcu.read("ADC1", "DR")).toBe(4095);
   });
 });
+
+describe("I2C", () => {
+  const i2cRegs = `
+    volatile int whole = 0;
+    volatile int half = 0;
+    int main(void) {
+      RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN;
+      RCC->APB1ENR |= RCC_APB1ENR_I2C1EN;
+      GPIOB->MODER = (GPIOB->MODER & ~((3U << 16) | (3U << 18))) | (2U << 16) | (2U << 18);
+      GPIOB->OTYPER |= (1 << 8) | (1 << 9);
+      GPIOB->PUPDR = (GPIOB->PUPDR & ~((3U << 16) | (3U << 18))) | (1U << 16) | (1U << 18);
+      GPIOB->AFR[1] = (GPIOB->AFR[1] & ~0xFFU) | 0x44U;
+      I2C1->TIMINGR = 0x00303D5B;
+      I2C1->CR1 |= I2C_CR1_PE;
+      while (1) {
+        I2C1->CR2 = (0x48 << 1) | (1 << 16) | I2C_CR2_START;
+        while (!(I2C1->ISR & I2C_ISR_TXIS)) { }
+        I2C1->TXDR = 0x00;
+        while (!(I2C1->ISR & I2C_ISR_TC)) { }
+        I2C1->CR2 = (0x48 << 1) | I2C_CR2_RD_WRN | (2 << 16) | I2C_CR2_AUTOEND | I2C_CR2_START;
+        while (!(I2C1->ISR & I2C_ISR_RXNE)) { }
+        whole = I2C1->RXDR;
+        while (!(I2C1->ISR & I2C_ISR_RXNE)) { }
+        half = I2C1->RXDR;
+        while (!(I2C1->ISR & I2C_ISR_STOPF)) { }
+        I2C1->ICR = I2C_ICR_STOPCF;
+        delay_ms(100);
+      }
+    }`;
+
+  it("reads the temperature sensor with registers", () => {
+    const r = new Runner();
+    r.load(i2cRegs);
+    r.mcu.temperature = 21.5;
+    r.step(50, 1e6);
+    expect(r.error).toBeNull();
+    expect(r.rt!.globals.get("whole")?.v).toBe(21);
+    expect(r.rt!.globals.get("half")?.v).toBe(0x80);
+    expect(r.mcu.notes).toEqual([]);
+  });
+
+  it("NACKs a wrong address and explains the shift", () => {
+    const r = run(i2cRegs.replace("(0x48 << 1) | (1 << 16)", "0x48 | (1 << 16)").replace("while (!(I2C1->ISR & I2C_ISR_TXIS)) { }", "while (!(I2C1->ISR & (I2C_ISR_TXIS | I2C_ISR_NACKF))) { }"), 5);
+    expect(r.mcu.notes.some((n) => n.text.includes("0x48 << 1"))).toBe(true);
+    expect(r.mcu.read("I2C1", "ISR") & (1 << 4)).toBeTruthy();
+  });
+
+  it("runs HAL_I2C_Mem_Read", () => {
+    const r = new Runner();
+    r.load(`
+      I2C_HandleTypeDef hi2c1;
+      uint8_t buf[2];
+      volatile int st = 9;
+      int main(void) {
+        __HAL_RCC_GPIOB_CLK_ENABLE();
+        __HAL_RCC_I2C1_CLK_ENABLE();
+        GPIO_InitTypeDef g = {0};
+        g.Pin = GPIO_PIN_8 | GPIO_PIN_9; g.Mode = GPIO_MODE_AF_OD; g.Pull = GPIO_PULLUP; g.Alternate = GPIO_AF4_I2C1;
+        HAL_GPIO_Init(GPIOB, &g);
+        hi2c1.Instance = I2C1;
+        hi2c1.Init.Timing = 0x00303D5B;
+        hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+        HAL_I2C_Init(&hi2c1);
+        st = HAL_I2C_Mem_Read(&hi2c1, 0x48 << 1, 0x00, I2C_MEMADD_SIZE_8BIT, buf, 2, 100);
+        while (1) { }
+      }`);
+    r.mcu.temperature = 30;
+    r.step(20, 1e6);
+    expect(r.error).toBeNull();
+    expect(r.rt!.globals.get("st")?.v).toBe(0);
+    expect((r.rt!.globals.get("buf")?.v as { a: number[] }).a.slice(0, 2)).toEqual([30, 0]);
+  });
+});
+
+describe("SPI", () => {
+  const spiRegs = (dr: string) => `
+    volatile int id = 0;
+    uint8_t spi_xfer(uint8_t b) {
+      while (!(SPI1->SR & SPI_SR_TXE)) { }
+      ${dr} = b;
+      while (!(SPI1->SR & SPI_SR_RXNE)) { }
+      return ${dr};
+    }
+    int main(void) {
+      RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_GPIODEN;
+      RCC->APB2ENR |= RCC_APB2ENR_SPI1EN;
+      GPIOA->MODER = (GPIOA->MODER & ~(0x3FU << 10)) | (0x2AU << 10);   // PA5..7 AF
+      GPIOA->AFR[0] = (GPIOA->AFR[0] & ~0xFFF00000U) | 0x55500000U;   // AF5
+      GPIOD->MODER = (GPIOD->MODER & ~(3U << 28)) | (1U << 28);       // PD14 output
+      GPIOD->BSRR = (1 << 14);                                         // CS high
+      SPI1->CR1 = SPI_CR1_MSTR | SPI_CR1_SSM | SPI_CR1_SSI | (3U << 3);
+      SPI1->CR2 = (7U << 8) | SPI_CR2_FRXTH;
+      SPI1->CR1 |= SPI_CR1_SPE;
+      GPIOD->BSRR = (1 << 30);          // CS low
+      spi_xfer(0x80 | 0x0F);
+      id = spi_xfer(0xFF);
+      GPIOD->BSRR = (1 << 14);          // CS high
+      while (1) { }
+    }`;
+
+  it("reads WHO_AM_I with 8-bit DR access", () => {
+    const r = run(spiRegs("*(volatile uint8_t *)&SPI1->DR"), 5);
+    expect(r.error).toBeNull();
+    expect(r.rt!.globals.get("id")?.v).toBe(0x33);
+    expect(r.mcu.notes).toEqual([]);
+  });
+
+  it("warns about data packing with a plain DR write", () => {
+    const r = run(spiRegs("SPI1->DR"), 5);
+    expect(r.mcu.notes.some((n) => n.id === "spi-packing")).toBe(true);
+    expect(r.rt!.globals.get("id")?.v).not.toBe(0x33);
+  });
+
+  it("flags a mode fault without SSI", () => {
+    const r = run(spiRegs("*(volatile uint8_t *)&SPI1->DR").replace("SPI_CR1_SSM | SPI_CR1_SSI", "SPI_CR1_SSM"), 5);
+    expect(r.mcu.notes.some((n) => n.id === "spi-modf")).toBe(true);
+  });
+});

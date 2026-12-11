@@ -213,7 +213,7 @@ export class Runtime {
       }
       case "reg": {
         const idx = e.index ? num(yield* this.eval(e.index), e.line) : undefined;
-        return this.regRead(e.periph, e.reg, idx, e.line);
+        return this.regRead(e.periph, e.reg, idx, e.line, e.width);
       }
       case "member": {
         const obj = yield* this.eval(e.obj);
@@ -281,7 +281,7 @@ export class Runtime {
       }
       case "reg": {
         const idx = target.index ? num(yield* this.eval(target.index), target.line) : undefined;
-        this.regWrite(target.periph, target.reg, num(v, target.line), idx, target.line);
+        this.regWrite(target.periph, target.reg, num(v, target.line), idx, target.line, target.width);
         return;
       }
       case "member": {
@@ -321,17 +321,17 @@ export class Runtime {
     throw new RuntimeError(e.line, "Expected a struct variable");
   }
 
-  regRead(periph: string, reg: string, idx: number | undefined, line: number): number {
+  regRead(periph: string, reg: string, idx: number | undefined, line: number, width?: 8 | 16): number {
     try {
-      return this.mcu.read(periph, reg, idx);
+      return this.mcu.read(periph, reg, idx, width);
     } catch (err) {
       throw new RuntimeError(line, (err as Error).message);
     }
   }
 
-  regWrite(periph: string, reg: string, value: number, idx: number | undefined, line: number) {
+  regWrite(periph: string, reg: string, value: number, idx: number | undefined, line: number, width?: 8 | 16) {
     try {
-      this.mcu.write(periph, reg, value, idx);
+      this.mcu.write(periph, reg, value, idx, width);
     } catch (err) {
       throw new RuntimeError(line, (err as Error).message);
     }

@@ -25,7 +25,16 @@ export const BOARD = {
   ],
   button: { id: "B1", port: "C", pin: 13 },
   uart: { periph: "USART3", tx: { port: "D", pin: 8 }, rx: { port: "D", pin: 9 }, af: 7 },
+  /** Arduino header D15/D14: I2C1 SCL on PB8, SDA on PB9, AF4. */
+  i2c: { scl: { port: "B", pin: 8 }, sda: { port: "B", pin: 9 }, af: 4 },
+  /** Arduino header D13/D12/D11 and D10: SPI1 SCK PA5, MISO PA6, MOSI PA7 (AF5), chip select PD14. */
+  spi: { sck: { port: "A", pin: 5 }, miso: { port: "A", pin: 6 }, mosi: { port: "A", pin: 7 }, cs: { port: "D", pin: 14 }, af: 5 },
 } as const;
+
+/** The simulated I2C temperature sensor at address 0x48, with an LM75-style register layout. */
+export const TEMP_SENSOR_ADDR = 0x48;
+/** The simulated SPI motion sensor's identity register and value. */
+export const MOTION_WHO_AM_I = { reg: 0x0f, value: 0x33 };
 
 export const SIGNALS = [
   { id: "PB0", label: "PB0 · LD1 green" },
@@ -95,6 +104,16 @@ export class Mcu {
   /** Raw 12-bit results from a real board's ADC, by channel. When present they replace the knobs. */
   externalAdc: Record<number, number> = {};
   private adcDoneAt = 0;
+  /** Temperature the simulated I2C sensor reports, in degrees C. */
+  temperature = 24.5;
+  private i2c = { active: false, read: false, left: 0, nextAt: 0, phase: "idle" as "idle" | "addr" | "byte", ptr: 0, idx: 0, wrote: 0, txPending: false };
+  private spiRx: number[] = [];
+  private spiCsLow = false;
+  private spiDev = { cmd: -1, addr: 0, ctrl: 0 };
+  /** Bytes seen on the SPI bus, for the instruments: [mosi, miso]. */
+  spiLog: [number, number][] = [];
+  /** I2C transactions seen on the bus, for the instruments. */
+  i2cLog: string[] = [];
 
   constructor() {
     this.reset();
@@ -123,6 +142,12 @@ export class Mcu {
     this.lastLevels = {};
     this.tim = {};
     this.adcDoneAt = 0;
+    this.i2c = { active: false, read: false, left: 0, nextAt: 0, phase: "idle", ptr: 0, idx: 0, wrote: 0, txPending: false };
+    this.spiRx = [];
+    this.spiCsLow = false;
+    this.spiDev = { cmd: -1, addr: 0, ctrl: 0 };
+    this.spiLog = [];
+    this.i2cLog = [];
     for (const t of TIMERS) this.tim[t] = { base: 0, t0: 0, wraps: 0 };
     for (const s of SIGNALS) {
       const lvl = this.signalLevel(s.id);
@@ -158,6 +183,7 @@ export class Mcu {
     this.now = to;
     this.updateTimers();
     if (this.adcDoneAt && this.now >= this.adcDoneAt) this.adcFinish();
+    while (this.i2c.nextAt && this.now >= this.i2c.nextAt) this.i2cStep();
     if (this.txBusyUntil && this.now >= this.txBusyUntil) {
       this.txBusyUntil = 0;
       this.isr |= 0xc0;
@@ -170,7 +196,7 @@ export class Mcu {
 
   // ---------- register access ----------
 
-  read(periph: string, reg: string, index?: number): number {
+  read(periph: string, reg: string, index?: number, width?: 8 | 16): number {
     const p = PERIPHERAL_BY_NAME[periph];
     const def = findRegister(periph, reg);
     if (!p || !def) throw new Error(`${periph}->${reg} is not modelled in this simulator`);
@@ -182,6 +208,9 @@ export class Mcu {
     }
     if (p.kind === "GPIO" && reg === "IDR") return this.computeIdr(periph.slice(4));
     if (p.kind === "GPIO" && reg === "BSRR") return 0;
+    if (p.kind === "I2C" && reg === "RXDR") return this.i2cReadRx();
+    if (p.kind === "SPI" && reg === "SR") return this.spiSr();
+    if (p.kind === "SPI" && reg === "DR") return this.spiReadDr(width);
     if (p.kind === "ADC" && reg === "DR") {
       this.setRaw(periph, "SR", this.raw(periph, "SR") & ~(1 << 1));
       return this.raw(periph, "DR");
@@ -201,7 +230,7 @@ export class Mcu {
     return this.raw(periph, reg, index);
   }
 
-  write(periph: string, reg: string, value: number, index?: number) {
+  write(periph: string, reg: string, value: number, index?: number, width?: 8 | 16) {
     const p = PERIPHERAL_BY_NAME[periph];
     const def = findRegister(periph, reg);
     if (!p || !def) throw new Error(`${periph}->${reg} is not modelled in this simulator`);
@@ -245,6 +274,29 @@ export class Mcu {
     } else if (p.kind === "USART" && reg === "TDR") {
       this.transmit(value & 0x1ff);
       this.log(key, before, value & 0x1ff);
+    } else if (p.kind === "I2C" && reg === "CR2") {
+      this.setRaw(periph, reg, value & ~((1 << 13) | (1 << 14)));
+      this.log(key, before, value);
+      if (value & (1 << 13)) this.i2cStart();
+      else if (value & (1 << 14)) this.i2cStop();
+    } else if (p.kind === "I2C" && reg === "ICR") {
+      this.setRaw("I2C1", "ISR", this.raw("I2C1", "ISR") & ~(value & 0x3f38));
+      this.log(key, 0, value);
+    } else if (p.kind === "I2C" && reg === "TXDR") {
+      this.setRaw(periph, reg, value & 0xff);
+      this.log(key, before, value & 0xff);
+      this.i2cWriteTx(value & 0xff);
+    } else if (p.kind === "I2C" && reg === "CR1") {
+      this.setRaw(periph, reg, value);
+      this.log(key, before, value);
+      if (!(value & 1)) this.i2cReset();
+    } else if (p.kind === "SPI" && reg === "DR") {
+      this.log(key, before, value & 0xffff);
+      this.spiWriteDr(value, width);
+    } else if (p.kind === "SPI" && reg === "CR1") {
+      this.setRaw(periph, reg, value);
+      this.log(key, before, value);
+      this.spiCheckMode();
     } else if (p.kind === "ADC" && reg === "SR") {
       this.setRaw(periph, reg, before & value);
       this.log(key, before, before & value);
@@ -316,6 +368,7 @@ export class Mcu {
 
   private afterWrite(periph: string, reg: string) {
     // Friendly checks for common mistakes.
+    if (periph === "GPIOD" && (reg === "ODR" || reg === "BSRR" || reg === "MODER")) this.spiTrackCs();
     if (periph.startsWith("GPIO") && (reg === "ODR" || reg === "BSRR")) this.checkLedOutputs(periph.slice(4));
     if (periph.startsWith("GPIO") && reg === "MODER") {
       const port = periph.slice(4);
@@ -325,6 +378,218 @@ export class Mcu {
         if (mode === 3) this.note(`analog-${led.id}`, "warn", `P${port}${led.pin} (${led.id}) is in analog mode (11). For an LED use output mode 01.`);
       }
     }
+  }
+
+  // ---------- I2C1 and the simulated temperature sensor ----------
+
+  private setIsr(set: number, clear = 0) {
+    this.setRaw("I2C1", "ISR", (this.raw("I2C1", "ISR") & ~clear) | set);
+  }
+
+  private i2cPinsProblem(): string | null {
+    const { scl, sda, af } = BOARD.i2c;
+    for (const p of [scl, sda]) {
+      if (!this.clockOn(PERIPHERAL_BY_NAME[`GPIO${p.port}`])) return `the GPIO${p.port} clock is off`;
+      if (this.pinMode(p.port, p.pin) !== 2 || this.pinAf(p.port, p.pin) !== af) return `P${p.port}${p.pin} is not in alternate function ${af} (I2C1)`;
+    }
+    for (const p of [scl, sda]) {
+      if (!((this.raw(`GPIO${p.port}`, "OTYPER") >>> p.pin) & 1)) {
+        this.note("i2c-od", "warn", `P${p.port}${p.pin} is push-pull. I2C lines must be open-drain (GPIO${p.port}->OTYPER bit ${p.pin} = 1) so devices can pull them low. It may work on a short bus but can damage parts.`);
+      }
+    }
+    return null;
+  }
+
+  private i2cStart() {
+    const cr1 = this.raw("I2C1", "CR1");
+    if (!(cr1 & 1)) { this.note("i2c-pe", "error", "START was set but I2C1 is not enabled. Set PE (I2C1->CR1 bit 0) first."); return; }
+    if (!this.raw("I2C1", "TIMINGR")) this.note("i2c-timing", "warn", "I2C1->TIMINGR is 0, so the bus timing is undefined. Use 0x00303D5B for 100 kHz with the 16 MHz clock.");
+    const pinProblem = this.i2cPinsProblem();
+    const cr2 = this.raw("I2C1", "CR2");
+    const addr = (cr2 >>> 1) & 0x7f;
+    this.i2c.active = true;
+    this.i2c.read = ((cr2 >>> 10) & 1) === 1;
+    this.i2c.left = (cr2 >>> 16) & 0xff;
+    this.i2c.phase = "addr";
+    this.i2c.nextAt = this.now + 0.1;
+    this.i2c.idx = 0;
+    this.i2c.wrote = 0;
+    this.i2c.txPending = false;
+    this.setIsr(1 << 15, (1 << 6) | (1 << 1) | (1 << 2));
+    const present = !pinProblem && addr === TEMP_SENSOR_ADDR;
+    if (pinProblem) this.note("i2c-pins", "error", `I2C1 started, but nothing reached the bus: ${pinProblem}.`);
+    else if (addr !== TEMP_SENSOR_ADDR) {
+      this.note(`i2c-addr-${addr}`, "warn", `No device answered at address 0x${addr.toString(16)}. The temperature sensor is at 0x48; in CR2 the 7-bit address goes in SADD bits 7:1, so write (0x48 << 1).`);
+    }
+    (this.i2c as { ack?: boolean }).ack = present;
+    this.i2cLog.push(`START 0x${addr.toString(16)} ${this.i2c.read ? "read" : "write"} ${this.i2c.left} byte${this.i2c.left === 1 ? "" : "s"}`);
+    if (this.i2cLog.length > 50) this.i2cLog.shift();
+  }
+
+  private i2cEnd() {
+    const cr2 = this.raw("I2C1", "CR2");
+    if (cr2 & (1 << 25)) this.i2cStop();
+    else { this.setIsr(1 << 6); this.i2c.nextAt = 0; }
+  }
+
+  private i2cStop() {
+    this.i2c.active = false;
+    this.i2c.nextAt = 0;
+    this.i2c.phase = "idle";
+    this.setIsr(1 << 5, (1 << 15) | (1 << 6) | (1 << 1));
+  }
+
+  private i2cReset() {
+    this.i2c.active = false;
+    this.i2c.nextAt = 0;
+    this.setRaw("I2C1", "ISR", 1);
+  }
+
+  /** One bus event: the address phase finished, or the next byte finished. */
+  private i2cStep() {
+    const s = this.i2c;
+    s.nextAt = 0;
+    if (s.phase === "addr") {
+      if (!(s as { ack?: boolean }).ack) {
+        this.setIsr(1 << 4);
+        this.i2cStop();
+        return;
+      }
+      s.phase = "byte";
+    } else if (!s.read && s.txPending) {
+      s.txPending = false;
+      s.left--;
+    }
+    if (s.left <= 0) { this.i2cEnd(); return; }
+    if (s.read) {
+      this.setRaw("I2C1", "RXDR", this.tempSensorRead());
+      this.setIsr(1 << 2);
+      s.left--;
+    } else {
+      this.setIsr(1 << 1, 0);
+    }
+  }
+
+  private i2cWriteTx(byte: number) {
+    const s = this.i2c;
+    if (!s.active || s.read || !(this.raw("I2C1", "ISR") & 2)) {
+      this.note("i2c-tx-early", "warn", "TXDR was written when I2C1 was not asking for a byte. Wait for TXIS (I2C1->ISR bit 1) before each write.");
+      return;
+    }
+    this.setIsr(0, 1 << 1);
+    if (s.wrote++ === 0) s.ptr = byte & 3; // first byte selects the sensor register
+    s.idx = 0;
+    s.txPending = true;
+    s.nextAt = this.now + 0.09;
+  }
+
+  private i2cReadRx(): number {
+    const s = this.i2c;
+    const v = this.raw("I2C1", "RXDR");
+    const had = this.raw("I2C1", "ISR") & 4;
+    this.setIsr(0, 1 << 2);
+    if (had && s.active && s.read) {
+      if (s.left > 0) s.nextAt = this.now + 0.09;
+      else this.i2cEnd();
+    }
+    return v;
+  }
+
+  /** LM75-style: register 0 is the temperature, MSB = whole degrees, bit 7 of LSB = 0.5 degree. */
+  private tempSensorRead(): number {
+    const s = this.i2c;
+    let v = 0;
+    if (s.ptr === 0) {
+      const half = Math.round(this.temperature * 2);
+      const raw = (half << 7) & 0xffff;
+      v = s.idx === 0 ? raw >> 8 : raw & 0xff;
+    } else if (s.ptr === 1) v = 0;
+    else v = s.idx === 0 ? (s.ptr === 2 ? 0x4b : 0x50) : 0;
+    s.idx = (s.idx + 1) & 1;
+    return v;
+  }
+
+  // ---------- SPI1 and the simulated motion sensor ----------
+
+  private spiTrackCs() {
+    const { cs } = BOARD.spi;
+    const low = this.pinMode(cs.port, cs.pin) === 1 && this.pinLevel(cs.port, cs.pin) === 0;
+    if (low !== this.spiCsLow) {
+      this.spiCsLow = low;
+      this.spiDev.cmd = -1;
+    }
+  }
+
+  private spiCheckMode() {
+    const cr1 = this.raw("SPI1", "CR1");
+    if ((cr1 & (1 << 6)) && (cr1 & (1 << 2)) && (cr1 & (1 << 9)) && !(cr1 & (1 << 8))) {
+      // Real hardware: NSS reads low, so the master falls back to slave mode and flags MODF.
+      this.setRaw("SPI1", "CR1", cr1 & ~((1 << 6) | (1 << 2)));
+      this.setRaw("SPI1", "SR", this.raw("SPI1", "SR") | (1 << 5));
+      this.note("spi-modf", "error", "Mode fault: with SSM = 1 and SSI = 0 the SPI thinks another master selected it, so it cleared MSTR and SPE. Set SSI (CR1 bit 8) together with SSM.");
+    }
+  }
+
+  private spiSr(): number {
+    const ds = ((this.raw("SPI1", "CR2") >>> 8) & 0xf) + 1;
+    const frxth = (this.raw("SPI1", "CR2") >>> 12) & 1;
+    const n = this.spiRx.length;
+    const rxne = n > 0 && (frxth || ds > 8 || n >= 2) ? 1 : 0;
+    return ((this.raw("SPI1", "SR") & (1 << 5)) | (1 << 1) | rxne | (Math.min(3, n) << 9)) >>> 0;
+  }
+
+  private spiWriteDr(value: number, width?: 8 | 16) {
+    const cr1 = this.raw("SPI1", "CR1");
+    if (!(cr1 & (1 << 6))) { this.note("spi-off", "error", "SPI1->DR was written but SPI1 is not enabled. Set SPE (CR1 bit 6) after configuring it."); return; }
+    if (!(cr1 & (1 << 2))) { this.note("spi-slave", "error", "SPI1 is not a master (CR1 bit MSTR), so it waits for someone else's clock and nothing is sent."); return; }
+    const ds = ((this.raw("SPI1", "CR2") >>> 8) & 0xf) + 1;
+    const frames = ds <= 8 && width !== 8 ? [value & 0xff, (value >>> 8) & 0xff] : [value & 0xff];
+    if (frames.length === 2) {
+      this.note("spi-packing", "warn", "SPI1->DR was written with a 16-bit access while frames are 8 bits, so two bytes were sent (data packing). Write one byte with *(volatile uint8_t *)&SPI1->DR = x;");
+    }
+    const { sck, miso, mosi, af } = BOARD.spi;
+    const pinsOk = [sck, miso, mosi].every((p) => this.clockOn(PERIPHERAL_BY_NAME[`GPIO${p.port}`]) && this.pinMode(p.port, p.pin) === 2 && this.pinAf(p.port, p.pin) === af);
+    if (!pinsOk) this.note("spi-pins", "error", "SPI1 sent data but PA5 (SCK), PA6 (MISO) and PA7 (MOSI) are not all in alternate function 5, so nothing reached the sensor.");
+    this.spiTrackCs();
+    for (const f of frames) {
+      const rx = pinsOk && this.spiCsLow ? this.motionTransfer(f) : 0xff;
+      if (pinsOk && !this.spiCsLow) this.note("spi-cs", "warn", "A byte went out on SPI1 but the sensor's chip select PD14 is not low, so it ignored it. Drive PD14 low before the transfer and high after.");
+      if (this.spiRx.length >= 4) { this.setRaw("SPI1", "SR", this.raw("SPI1", "SR") | (1 << 6)); this.note("spi-ovr", "warn", "SPI1 receive FIFO overflowed: read DR after every byte you send, even when you ignore it."); }
+      else this.spiRx.push(rx);
+      this.spiLog.push([f, rx]);
+      if (this.spiLog.length > 64) this.spiLog.shift();
+    }
+  }
+
+  private spiReadDr(width?: 8 | 16): number {
+    const ds = ((this.raw("SPI1", "CR2") >>> 8) & 0xf) + 1;
+    if (width === 8 || ds > 8) return this.spiRx.shift() ?? 0;
+    const lo = this.spiRx.shift() ?? 0;
+    const hi = this.spiRx.shift() ?? 0;
+    return lo | (hi << 8);
+  }
+
+  /** Motion sensor: first byte = command (bit 7 = read, bits 5:0 = register), then data with auto-increment. */
+  private motionTransfer(mosi: number): number {
+    const cr1 = this.raw("SPI1", "CR1");
+    const mode = cr1 & 3;
+    if (mode !== 0 && mode !== 3) {
+      this.note("spi-mode", "warn", "The sensor uses SPI mode 0 or 3 (CPOL = CPHA). With mode " + mode + " it samples on the wrong clock edge and the data is shifted.");
+      return (mosi << 1) & 0xff;
+    }
+    const d = this.spiDev;
+    if (d.cmd < 0) { d.cmd = mosi; d.addr = mosi & 0x3f; return 0xff; }
+    const read = (d.cmd & 0x80) !== 0;
+    const reg = d.addr++;
+    if (!read) { if (reg === 0x20) d.ctrl = mosi; return 0xff; }
+    if (reg === MOTION_WHO_AM_I.reg) return MOTION_WHO_AM_I.value;
+    if (reg === 0x20) return d.ctrl;
+    if (reg >= 0x28 && reg <= 0x2d) {
+      if (!(d.ctrl & 1)) return 0; // powered down until CTRL bit 0 is set
+      const axis = [0, 0, 16384][(reg - 0x28) >> 1];
+      return (reg & 1) ? (axis >> 8) & 0xff : axis & 0xff;
+    }
+    return 0;
   }
 
   // ---------- ADC ----------

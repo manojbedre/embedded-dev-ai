@@ -75,6 +75,25 @@ export const HAL_CONSTANTS: Record<string, number> = {
   ADC_SAMPLETIME_112CYCLES: 5,
   ADC_SAMPLETIME_144CYCLES: 6,
   ADC_SAMPLETIME_480CYCLES: 7,
+  GPIO_AF4_I2C1: 4,
+  GPIO_AF5_SPI1: 5,
+  I2C_ADDRESSINGMODE_7BIT: 1,
+  I2C_DUALADDRESS_DISABLE: 0,
+  I2C_GENERALCALL_DISABLE: 0,
+  I2C_NOSTRETCH_DISABLE: 0,
+  I2C_MEMADD_SIZE_8BIT: 1,
+  SPI_MODE_MASTER: 0x104,
+  SPI_DIRECTION_2LINES: 0,
+  SPI_DATASIZE_8BIT: 0x700,
+  SPI_POLARITY_LOW: 0,
+  SPI_POLARITY_HIGH: 2,
+  SPI_PHASE_1EDGE: 0,
+  SPI_PHASE_2EDGE: 1,
+  SPI_NSS_SOFT: 0x200,
+  SPI_FIRSTBIT_MSB: 0,
+  SPI_TIMODE_DISABLE: 0,
+  SPI_CRCCALCULATION_DISABLE: 0,
+  ...Object.fromEntries([2, 4, 8, 16, 32, 64, 128, 256].map((d, i) => [`SPI_BAUDRATEPRESCALER_${d}`, i << 3])),
   HAL_OK: 0,
   HAL_ERROR: 1,
   HAL_BUSY: 2,
@@ -107,6 +126,63 @@ function clockEnable(reg: string, bit: number): Hal {
     modify(rt, "RCC", reg, 0, 1 << bit, line);
     return 0;
   };
+}
+
+/** Wait until any bit in mask is set in I2C1->ISR; NACK ends the wait with an error. */
+function* i2cWait(rt: Runtime, mask: number, line: number): Gen<number> {
+  for (let guard = 0; guard < 200000; guard++) {
+    const isr = rt.regRead("I2C1", "ISR", undefined, line);
+    if (isr & (1 << 4)) {
+      rt.regWrite("I2C1", "ICR", (1 << 4) | (1 << 5), undefined, line);
+      return 1;
+    }
+    if (isr & mask) return 0;
+    yield null;
+  }
+  return 3;
+}
+
+/** HAL addresses are already shifted left by one, as in the real HAL. */
+function* i2cWrite(rt: Runtime, addr: number, bytes: number[], autoend: boolean, line: number): Gen<number> {
+  if (!(rt.regRead("I2C1", "CR1", undefined, line) & 1)) return 1;
+  rt.regWrite("I2C1", "CR2", (addr & 0x3fe) | (bytes.length << 16) | (autoend ? 1 << 25 : 0) | (1 << 13), undefined, line);
+  for (const b of bytes) {
+    const st = yield* i2cWait(rt, 1 << 1, line);
+    if (st) return st;
+    rt.regWrite("I2C1", "TXDR", b, undefined, line);
+  }
+  const st = yield* i2cWait(rt, autoend ? 1 << 5 : 1 << 6, line);
+  if (st) return st;
+  if (autoend) rt.regWrite("I2C1", "ICR", 1 << 5, undefined, line);
+  return 0;
+}
+
+function* i2cRead(rt: Runtime, addr: number, buf: ArrVal, size: number, line: number): Gen<number> {
+  rt.regWrite("I2C1", "CR2", (addr & 0x3fe) | (1 << 10) | (size << 16) | (1 << 25) | (1 << 13), undefined, line);
+  for (let i = 0; i < size; i++) {
+    const st = yield* i2cWait(rt, 1 << 2, line);
+    if (st) return st;
+    buf.a[i] = rt.regRead("I2C1", "RXDR", undefined, line);
+  }
+  const st = yield* i2cWait(rt, 1 << 5, line);
+  if (st) return st;
+  rt.regWrite("I2C1", "ICR", 1 << 5, undefined, line);
+  return 0;
+}
+
+function* spiXfer(rt: Runtime, tx: ArrVal | null, rx: ArrVal | null, size: number, line: number): Gen<number> {
+  if (!(rt.regRead("SPI1", "CR1", undefined, line) & (1 << 6))) modify(rt, "SPI1", "CR1", 0, 1 << 6, line);
+  for (let i = 0; i < size; i++) {
+    let guard = 0;
+    while (!(rt.regRead("SPI1", "SR", undefined, line) & 2)) { yield null; if (++guard > 200000) return 3; }
+    rt.regWrite("SPI1", "DR", tx ? num(tx.a[i] ?? 0, line) : 0xff, undefined, line, 8);
+    guard = 0;
+    while (!(rt.regRead("SPI1", "SR", undefined, line) & 1)) { yield null; if (++guard > 200000) return 3; }
+    const v = rt.regRead("SPI1", "DR", undefined, line, 8);
+    if (rx) rx.a[i] = v;
+    yield null;
+  }
+  return 0;
 }
 
 /** TIM handle (&htim) to the peripheral name in htim.Instance. */
@@ -191,6 +267,80 @@ const HAL: Record<string, Hal> = {
   },
   *HAL_ADC_GetValue(rt, _args, line) {
     return rt.regRead("ADC1", "DR", undefined, line);
+  },
+  __HAL_RCC_I2C1_CLK_ENABLE: clockEnable("APB1ENR", 21),
+  __HAL_RCC_SPI1_CLK_ENABLE: clockEnable("APB2ENR", 12),
+
+  *HAL_I2C_Init(rt, args, line) {
+    const h = args[0];
+    if (!isObj(h) || !h.f.Instance || typeof h.f.Instance !== "object" || h.f.Instance.t !== "periph" || h.f.Instance.name !== "I2C1") {
+      throw new RuntimeError(line, "Set hi2c1.Instance = I2C1 before HAL_I2C_Init");
+    }
+    const msp = rt.program.funcs.get("HAL_I2C_MspInit");
+    if (msp) yield* rt.call(msp, [h]);
+    const init = h.f.Init;
+    modify(rt, "I2C1", "CR1", 1, 0, line);
+    rt.regWrite("I2C1", "TIMINGR", init && isObj(init) ? num(init.f.Timing ?? 0, line) : 0, undefined, line);
+    modify(rt, "I2C1", "CR1", 0, 1, line);
+    return 0;
+  },
+  *HAL_I2C_MspInit() { return 0; },
+  *HAL_I2C_Master_Transmit(rt, args, line) {
+    const addr = num(args[1], line);
+    const data = args[2];
+    const size = num(args[3], line);
+    if (!isArr(data)) throw new RuntimeError(line, "HAL_I2C_Master_Transmit needs a byte array");
+    return yield* i2cWrite(rt, addr, data.a.slice(0, size).map((v) => num(v, line)), true, line);
+  },
+  *HAL_I2C_Master_Receive(rt, args, line) {
+    const buf = args[2];
+    if (!isArr(buf)) throw new RuntimeError(line, "HAL_I2C_Master_Receive needs a byte array");
+    return yield* i2cRead(rt, num(args[1], line), buf, num(args[3], line), line);
+  },
+  *HAL_I2C_Mem_Read(rt, args, line) {
+    const addr = num(args[1], line);
+    const mem = num(args[2], line);
+    const buf = args[4];
+    if (!isArr(buf)) throw new RuntimeError(line, "HAL_I2C_Mem_Read needs a byte array");
+    const st = yield* i2cWrite(rt, addr, [mem], false, line);
+    if (st) return st;
+    return yield* i2cRead(rt, addr, buf, num(args[5], line), line);
+  },
+  *HAL_I2C_IsDeviceReady(rt, args, line) {
+    return yield* i2cWrite(rt, num(args[1], line), [], true, line);
+  },
+
+  *HAL_SPI_Init(rt, args, line) {
+    const h = args[0];
+    if (!isObj(h) || !h.f.Instance || typeof h.f.Instance !== "object" || h.f.Instance.t !== "periph" || h.f.Instance.name !== "SPI1") {
+      throw new RuntimeError(line, "Set hspi1.Instance = SPI1 before HAL_SPI_Init");
+    }
+    const msp = rt.program.funcs.get("HAL_SPI_MspInit");
+    if (msp) yield* rt.call(msp, [h]);
+    const init = h.f.Init;
+    const get = (n: string) => (init && isObj(init) ? num(init.f[n] ?? 0, line) : 0);
+    modify(rt, "SPI1", "CR1", 1 << 6, 0, line);
+    rt.regWrite("SPI1", "CR1", get("Mode") | get("CLKPolarity") | get("CLKPhase") | get("NSS") | get("BaudRatePrescaler") | get("FirstBit"), undefined, line);
+    const ds = get("DataSize") || 0x700;
+    rt.regWrite("SPI1", "CR2", ds | (ds <= 0x700 ? 1 << 12 : 0), undefined, line);
+    return 0;
+  },
+  *HAL_SPI_MspInit() { return 0; },
+  *HAL_SPI_TransmitReceive(rt, args, line) {
+    const tx = args[1];
+    const rx = args[2];
+    if (!isArr(tx) || !isArr(rx)) throw new RuntimeError(line, "HAL_SPI_TransmitReceive needs two byte arrays");
+    return yield* spiXfer(rt, tx, rx, num(args[3], line), line);
+  },
+  *HAL_SPI_Transmit(rt, args, line) {
+    const tx = args[1];
+    if (!isArr(tx)) throw new RuntimeError(line, "HAL_SPI_Transmit needs a byte array");
+    return yield* spiXfer(rt, tx, null, num(args[2], line), line);
+  },
+  *HAL_SPI_Receive(rt, args, line) {
+    const rx = args[1];
+    if (!isArr(rx)) throw new RuntimeError(line, "HAL_SPI_Receive needs a byte array");
+    return yield* spiXfer(rt, null, rx, num(args[2], line), line);
   },
   __HAL_RCC_TIM2_CLK_ENABLE: clockEnable("APB1ENR", 0),
   __HAL_RCC_TIM3_CLK_ENABLE: clockEnable("APB1ENR", 1),

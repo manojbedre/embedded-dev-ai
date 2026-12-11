@@ -173,6 +173,26 @@ function AnalogKnobs({ runner, realBoard }: { runner: Runner; realBoard: boolean
           </label>
         );
       })}
+      <label className="knob">
+        <span className="mono">I2C sensor 0x48 · temperature</span>
+        <input
+          type="range" min={-10} max={50} step={0.5} value={mcu.temperature}
+          onChange={(e) => { mcu.temperature = Number(e.target.value); redraw((n) => n + 1); }}
+          aria-label="Temperature of the simulated I2C sensor"
+        />
+        <span className="mono">{mcu.temperature.toFixed(1)} °C</span>
+        {realBoard && <span className="muted">The I2C and SPI sensors are simulated, also in Real board mode.</span>}
+      </label>
+      {(mcu.i2cLog.length > 0 || mcu.spiLog.length > 0) && (
+        <div className="bus mono">
+          {mcu.i2cLog.length > 0 && <div>I2C1: {mcu.i2cLog.slice(-3).join(" · ")}</div>}
+          {mcu.spiLog.length > 0 && (
+            <div>SPI1 MOSI/MISO: {mcu.spiLog.slice(-8).map(([o, i]) => `${hex(o)}/${hex(i)}`).join(" ")}</div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
+
+const hex = (v: number) => v.toString(16).toUpperCase().padStart(2, "0");

@@ -1047,6 +1047,320 @@ int main(void)
     ],
     tryNext: "Combine it with the PWM lesson: set TIM3->CCR3 from the ADC value so the A0 knob controls LD1's brightness.",
   },
+  {
+    slug: "i2c-temperature",
+    title: "Read a temperature sensor over I2C",
+    level: "Beginner",
+    track: "I2C",
+    minutes: 40,
+    summary: "Set up I2C1, address a sensor, write its register pointer, then read two bytes back with a repeated START.",
+    goal: "Read the temperature from the sensor at address 0x48 every 200 ms. Light LD3 (red) above 28 °C, otherwise LD1 (green).",
+    realWorld: "Temperature, pressure and humidity sensors, EEPROMs, real-time clocks, small displays and battery gauges all talk I2C: two wires, many devices, each with its own address.",
+    steps: [
+      {
+        title: "Pins: open-drain, alternate function 4",
+        detail: "I2C1 uses PB8 (SCL) and PB9 (SDA), on header pins D15 and D14. I2C lines are open-drain: devices only pull them low and a pull-up brings them high. Set AF mode, open-drain, a pull-up and AF4. The simulated sensor is a common LM75-style part at address 0x48.",
+        code: "RCC->AHB1ENR |= (1 << 1);     // GPIOB\nRCC->APB1ENR |= (1 << 21);    // I2C1\nGPIOB->MODER  = (GPIOB->MODER & ~(0xFU << 16)) | (0xAU << 16);   // PB8, PB9 AF\nGPIOB->OTYPER |= (1 << 8) | (1 << 9);                            // open-drain\nGPIOB->PUPDR  = (GPIOB->PUPDR & ~(0xFU << 16)) | (0x5U << 16);   // pull-up\nGPIOB->AFR[1] = (GPIOB->AFR[1] & ~0xFFU) | 0x44U;                // AF4",
+        ref: { doc: "UM1974", section: "ST Zio connectors (Arduino Uno V3)" },
+      },
+      {
+        title: "Timing and enable",
+        detail: "TIMINGR sets the SCL high and low times. ST's CubeMX computes it; 0x00303D5B gives 100 kHz from the 16 MHz clock. Then set PE.",
+        code: "I2C1->TIMINGR = 0x00303D5B;   // 100 kHz\nI2C1->CR1 |= (1 << 0);        // PE",
+        ref: { doc: "RM0410", section: "I2C timings" },
+      },
+      {
+        title: "Write the register pointer",
+        detail: "Tell the sensor which register to read: a 1-byte write of 0x00 (temperature). In CR2, the 7-bit address goes in bits 7:1, so (0x48 << 1). NBYTES = 1, no AUTOEND, then START. Wait for TXIS, write the byte, then wait for TC.",
+        code: "I2C1->CR2 = (0x48 << 1) | (1 << 16) | (1 << 13);   // addr, 1 byte, START\nwhile (!(I2C1->ISR & (1 << 1))) { }               // TXIS\nI2C1->TXDR = 0x00;                                  // temperature register\nwhile (!(I2C1->ISR & (1 << 6))) { }               // TC",
+        ref: { doc: "RM0410", section: "I2C master mode" },
+      },
+      {
+        title: "Read two bytes with a repeated START",
+        detail: "Now START again in read mode (RD_WRN = 1) for 2 bytes with AUTOEND, which sends STOP by itself. Each byte arrives in RXDR when RXNE is set. Then wait for STOPF and clear it.",
+        code: "I2C1->CR2 = (0x48 << 1) | (1 << 10) | (2 << 16) | (1 << 25) | (1 << 13);\nwhile (!(I2C1->ISR & (1 << 2))) { }  uint8_t msb = I2C1->RXDR;\nwhile (!(I2C1->ISR & (1 << 2))) { }  uint8_t lsb = I2C1->RXDR;\nwhile (!(I2C1->ISR & (1 << 5))) { }  I2C1->ICR = (1 << 5);   // STOPF",
+        ref: { doc: "RM0410", section: "I2C control register 2 (I2C_CR2)" },
+      },
+      {
+        title: "Turn the bytes into degrees",
+        detail: "This sensor sends whole degrees in the first byte and 0.5 °C in bit 7 of the second. So msb is the temperature, rounded down. Compare it with 28 and light the right LED.",
+        code: "int temp = (int8_t)msb;            // whole degrees, can be negative\nif (temp >= 28) { /* LD3 on, LD1 off */ } else { /* LD1 on, LD3 off */ }",
+      },
+    ],
+    hal: `I2C_HandleTypeDef hi2c1;
+
+int main(void)
+{
+  HAL_Init();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_I2C1_CLK_ENABLE();
+
+  GPIO_InitTypeDef init = {0};
+  init.Pin = GPIO_PIN_8 | GPIO_PIN_9;
+  init.Mode = GPIO_MODE_AF_OD;
+  init.Pull = GPIO_PULLUP;
+  init.Alternate = GPIO_AF4_I2C1;
+  HAL_GPIO_Init(GPIOB, &init);
+
+  init.Pin = GPIO_PIN_0 | GPIO_PIN_14;
+  init.Mode = GPIO_MODE_OUTPUT_PP;
+  init.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOB, &init);
+
+  hi2c1.Instance = I2C1;
+  hi2c1.Init.Timing = 0x00303D5B;
+  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+  HAL_I2C_Init(&hi2c1);
+
+  uint8_t buf[2];
+  while (1) {
+    if (HAL_I2C_Mem_Read(&hi2c1, 0x48 << 1, 0x00, I2C_MEMADD_SIZE_8BIT, buf, 2, 100) == HAL_OK) {
+      int temp = buf[0];
+      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, temp >= 28);
+      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0,  temp < 28);
+    }
+    HAL_Delay(200);
+  }
+}
+`,
+    solution: `#include "stm32f7xx.h"
+
+#define SENSOR 0x48
+
+int main(void)
+{
+  RCC->AHB1ENR |= (1 << 1);                                       // GPIOB
+  RCC->APB1ENR |= (1 << 21);                                      // I2C1
+
+  GPIOB->MODER  = (GPIOB->MODER & ~(0xFU << 16)) | (0xAU << 16);  // PB8, PB9 AF
+  GPIOB->OTYPER |= (1 << 8) | (1 << 9);                           // open-drain
+  GPIOB->PUPDR  = (GPIOB->PUPDR & ~(0xFU << 16)) | (0x5U << 16);  // pull-ups
+  GPIOB->AFR[1] = (GPIOB->AFR[1] & ~0xFFU) | 0x44U;               // AF4 = I2C1
+
+  GPIOB->MODER = (GPIOB->MODER & ~((3U << 0) | (3U << 28))) | (1U << 0) | (1U << 28);   // LD1, LD3
+
+  I2C1->TIMINGR = 0x00303D5B;                                     // 100 kHz at 16 MHz
+  I2C1->CR1 |= (1 << 0);                                          // PE
+
+  while (1) {
+    // 1. Write the register pointer (0x00 = temperature)
+    I2C1->CR2 = (SENSOR << 1) | (1 << 16) | (1 << 13);            // 1 byte, START
+    while (!(I2C1->ISR & (1 << 1))) { }                           // TXIS
+    I2C1->TXDR = 0x00;
+    while (!(I2C1->ISR & (1 << 6))) { }                           // TC
+
+    // 2. Repeated START, read 2 bytes, STOP automatically
+    I2C1->CR2 = (SENSOR << 1) | (1 << 10) | (2 << 16) | (1 << 25) | (1 << 13);
+    while (!(I2C1->ISR & (1 << 2))) { }
+    uint8_t msb = I2C1->RXDR;
+    while (!(I2C1->ISR & (1 << 2))) { }
+    uint8_t lsb = I2C1->RXDR;
+    while (!(I2C1->ISR & (1 << 5))) { }                           // STOPF
+    I2C1->ICR = (1 << 5);
+
+    int temp = msb;                                               // whole degrees
+    if (temp >= 28) GPIOB->BSRR = (1 << 14) | (1 << 16);          // LD3 on, LD1 off
+    else            GPIOB->BSRR = (1 << 0)  | (1 << 30);          // LD1 on, LD3 off
+
+    delay_ms(200);
+  }
+}
+`,
+    starter: `#include "stm32f7xx.h"
+
+#define SENSOR 0x48
+
+int main(void)
+{
+  // Step 1: clocks, PB8/PB9 as open-drain AF4 with pull-ups, LD1 and LD3 as outputs
+
+  // Step 2: TIMINGR and PE
+
+  while (1) {
+    // Step 3: write register pointer 0x00
+
+    // Step 4: repeated START, read 2 bytes, wait for STOPF
+
+    // Step 5: LD3 if 28 C or more, otherwise LD1
+
+    delay_ms(200);
+  }
+}
+`,
+    mapping: [
+      { hal: "init.Mode = GPIO_MODE_AF_OD;\ninit.Alternate = GPIO_AF4_I2C1;", registers: "MODER = 10, OTYPER = 1, AFR[1] = 4\nfor PB8 and PB9" },
+      { hal: "HAL_I2C_Init(&hi2c1);", registers: "I2C1->CR1 &= ~PE;\nI2C1->TIMINGR = Init.Timing;\nI2C1->CR1 |= PE;" },
+      { hal: "HAL_I2C_Mem_Read(&hi2c1, addr, reg, 1, buf, 2, t);", registers: "CR2 = addr | 1 byte | START; TXIS; TXDR = reg; TC;\nCR2 = addr | RD | 2 bytes | AUTOEND | START;\n2 x (RXNE, RXDR); STOPF" },
+    ],
+    checks: [
+      { id: "od", label: "PB8 and PB9 are open-drain AF4", test: (r) => r.mcu.pinMode("B", 8) === 2 && r.mcu.pinMode("B", 9) === 2 && ((r.mcu.snapshot()["GPIOB.OTYPER"] >>> 8) & 3) === 3 && (r.mcu.snapshot()["GPIOB.AFR[1]"] & 0xff) === 0x44 },
+      { id: "ack", label: "The sensor answered at 0x48", test: (r) => r.mcu.i2cLog.some((l) => l.startsWith("START 0x48")) && !(r.mcu.read("I2C1", "ISR") & (1 << 4)) },
+      { id: "read", label: "Two temperature bytes were read", test: (r) => r.mcu.i2cLog.some((l) => l === "START 0x48 read 2 bytes") },
+      {
+        id: "leds", label: "The right LED shows the temperature (turn the knob past 28 °C)",
+        test: (r, _c, p) => p.has("read") && (r.mcu.temperature >= 28 ? r.mcu.ledOn("LD3") && !r.mcu.ledOn("LD1") : r.mcu.ledOn("LD1") && !r.mcu.ledOn("LD3")),
+      },
+      { id: "regs", label: "Done with registers only, no HAL calls", test: (r, code, p) => p.has("leds") && usesRegistersOnly(code) },
+    ],
+    tryNext: "Print the temperature to the serial terminal every second, including the half degree from bit 7 of the second byte.",
+  },
+  {
+    slug: "spi-who-am-i",
+    title: "Talk to a sensor over SPI",
+    level: "Beginner",
+    track: "SPI",
+    minutes: 40,
+    summary: "Configure SPI1 as a master, drive chip select by hand and read a sensor's identity register.",
+    goal: "Read register 0x0F (WHO_AM_I) of the motion sensor on SPI1. If it answers 0x33, light LD1 (green), otherwise LD3 (red).",
+    realWorld: "SPI is the fast bus for sensors, flash memory, SD cards, displays and ADCs. Reading an ID register is always the first test when you bring up a new SPI device.",
+    steps: [
+      {
+        title: "Pins: SCK, MISO, MOSI and chip select",
+        detail: "SPI1 uses PA5 (SCK), PA6 (MISO) and PA7 (MOSI) on AF5, header pins D13, D12 and D11. Chip select (CS) is an ordinary output, PD14 on D10. CS is active low: the sensor only listens while it is low, so start with it high.",
+        code: "RCC->AHB1ENR |= (1 << 0) | (1 << 3);   // GPIOA, GPIOD\nRCC->APB2ENR |= (1 << 12);             // SPI1\nGPIOA->MODER  = (GPIOA->MODER & ~(0x3FU << 10)) | (0x2AU << 10);   // PA5-7 AF\nGPIOA->AFR[0] = (GPIOA->AFR[0] & ~0xFFF00000U) | 0x55500000U;    // AF5\nGPIOD->MODER  = (GPIOD->MODER & ~(3U << 28)) | (1U << 28);       // PD14 output\nGPIOD->BSRR   = (1 << 14);                                        // CS high",
+        ref: { doc: "UM1974", section: "ST Zio connectors (Arduino Uno V3)" },
+      },
+      {
+        title: "Master mode with software chip select",
+        detail: "MSTR makes SPI1 the master. BR = 011 divides the 16 MHz clock by 16 for 1 MHz. Because you drive CS yourself, set SSM and also SSI: without SSI the SPI believes another master pulled its NSS low and gives up (a mode fault).",
+        code: "SPI1->CR1 = (1 << 2) | (1 << 9) | (1 << 8) | (3U << 3);   // MSTR, SSM, SSI, /16\n// CPOL = CPHA = 0: SPI mode 0",
+        ref: { doc: "RM0410", section: "SPI control register 1 (SPI_CR1)" },
+      },
+      {
+        title: "8-bit frames and enable",
+        detail: "DS = 0111 means 8-bit frames. FRXTH = 1 makes RXNE appear after one byte instead of two. Then SPE switches SPI1 on.",
+        code: "SPI1->CR2 = (7U << 8) | (1 << 12);   // DS = 8 bit, FRXTH\nSPI1->CR1 |= (1 << 6);               // SPE",
+        ref: { doc: "RM0410", section: "SPI control register 2 (SPI_CR2)" },
+      },
+      {
+        title: "Exchange one byte",
+        detail: "SPI always sends and receives at the same time. Write a byte to DR, wait for RXNE, read DR. On the F7, access DR as 8 bits: a normal 32-bit write sends two bytes because of data packing.",
+        code: "uint8_t spi_xfer(uint8_t b) {\n  while (!(SPI1->SR & (1 << 1))) { }       // TXE\n  *(volatile uint8_t *)&SPI1->DR = b;\n  while (!(SPI1->SR & (1 << 0))) { }       // RXNE\n  return *(volatile uint8_t *)&SPI1->DR;\n}",
+        ref: { doc: "RM0410", section: "Data packing" },
+      },
+      {
+        title: "Read WHO_AM_I",
+        detail: "Pull CS low, send the register address with bit 7 set (read), send a dummy byte to clock the answer back, then raise CS.",
+        code: "GPIOD->BSRR = (1 << 30);            // CS low\nspi_xfer(0x80 | 0x0F);              // read register 0x0F\nuint8_t id = spi_xfer(0xFF);        // dummy byte, answer comes back\nGPIOD->BSRR = (1 << 14);            // CS high",
+      },
+    ],
+    hal: `SPI_HandleTypeDef hspi1;
+
+int main(void)
+{
+  HAL_Init();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOD_CLK_ENABLE();
+  __HAL_RCC_SPI1_CLK_ENABLE();
+
+  GPIO_InitTypeDef init = {0};
+  init.Pin = GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7;
+  init.Mode = GPIO_MODE_AF_PP;
+  init.Alternate = GPIO_AF5_SPI1;
+  HAL_GPIO_Init(GPIOA, &init);
+
+  init.Pin = GPIO_PIN_14;
+  init.Mode = GPIO_MODE_OUTPUT_PP;
+  HAL_GPIO_Init(GPIOD, &init);
+  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_14, GPIO_PIN_SET);
+
+  init.Pin = GPIO_PIN_0 | GPIO_PIN_14;
+  HAL_GPIO_Init(GPIOB, &init);
+
+  hspi1.Instance = SPI1;
+  hspi1.Init.Mode = SPI_MODE_MASTER;
+  hspi1.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
+  hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
+  hspi1.Init.NSS = SPI_NSS_SOFT;
+  hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16;
+  hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  HAL_SPI_Init(&hspi1);
+
+  uint8_t tx[2] = {0x80 | 0x0F, 0xFF};
+  uint8_t rx[2];
+  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_14, GPIO_PIN_RESET);
+  HAL_SPI_TransmitReceive(&hspi1, tx, rx, 2, 100);
+  HAL_GPIO_WritePin(GPIOD, GPIO_PIN_14, GPIO_PIN_SET);
+
+  if (rx[1] == 0x33) HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_SET);
+  else HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, GPIO_PIN_SET);
+
+  while (1) { }
+}
+`,
+    solution: `#include "stm32f7xx.h"
+
+uint8_t spi_xfer(uint8_t b)
+{
+  while (!(SPI1->SR & (1 << 1))) { }          // TXE
+  *(volatile uint8_t *)&SPI1->DR = b;         // 8-bit write: one frame
+  while (!(SPI1->SR & (1 << 0))) { }          // RXNE
+  return *(volatile uint8_t *)&SPI1->DR;
+}
+
+int main(void)
+{
+  RCC->AHB1ENR |= (1 << 0) | (1 << 1) | (1 << 3);   // GPIOA, GPIOB, GPIOD
+  RCC->APB2ENR |= (1 << 12);                        // SPI1
+
+  GPIOA->MODER  = (GPIOA->MODER & ~(0x3FU << 10)) | (0x2AU << 10);   // PA5-7 AF
+  GPIOA->AFR[0] = (GPIOA->AFR[0] & ~0xFFF00000U) | 0x55500000U;    // AF5 = SPI1
+  GPIOD->MODER  = (GPIOD->MODER & ~(3U << 28)) | (1U << 28);       // PD14 = CS
+  GPIOD->BSRR   = (1 << 14);                                        // CS high (idle)
+  GPIOB->MODER  = (GPIOB->MODER & ~((3U << 0) | (3U << 28))) | (1U << 0) | (1U << 28);
+
+  SPI1->CR1 = (1 << 2) | (1 << 9) | (1 << 8) | (3U << 3);   // MSTR, SSM, SSI, PCLK/16
+  SPI1->CR2 = (7U << 8) | (1 << 12);                        // 8-bit, FRXTH
+  SPI1->CR1 |= (1 << 6);                                    // SPE
+
+  GPIOD->BSRR = (1 << 30);              // CS low
+  spi_xfer(0x80 | 0x0F);                // read WHO_AM_I
+  uint8_t id = spi_xfer(0xFF);          // clock the answer out
+  GPIOD->BSRR = (1 << 14);              // CS high
+
+  if (id == 0x33) GPIOB->BSRR = (1 << 0);    // LD1: sensor found
+  else            GPIOB->BSRR = (1 << 14);   // LD3: no answer
+
+  while (1) { }
+}
+`,
+    starter: `#include "stm32f7xx.h"
+
+// Step 4: uint8_t spi_xfer(uint8_t b) { ... }
+
+
+int main(void)
+{
+  // Step 1: clocks, PA5-7 to AF5, PD14 as CS output (high), LD1 and LD3 as outputs
+
+  // Step 2: CR1: master, SSM + SSI, baud rate
+
+  // Step 3: CR2: 8-bit frames, FRXTH; then SPE
+
+  // Step 5: CS low, send 0x80 | 0x0F, read the answer, CS high
+
+  // LD1 if the answer is 0x33, otherwise LD3
+
+  while (1) { }
+}
+`,
+    mapping: [
+      { hal: "hspi1.Init.Mode = SPI_MODE_MASTER;\nhspi1.Init.NSS = SPI_NSS_SOFT;", registers: "SPI1->CR1 |= MSTR | SSI;\nSPI1->CR1 |= SSM;" },
+      { hal: "hspi1.Init.DataSize = SPI_DATASIZE_8BIT;", registers: "SPI1->CR2 = DS(0111) | FRXTH;" },
+      { hal: "HAL_SPI_TransmitReceive(&hspi1, tx, rx, 2, t);", registers: "SPE on; for each byte:\nTXE, *(uint8_t *)&DR = tx[i];\nRXNE, rx[i] = *(uint8_t *)&DR;" },
+    ],
+    checks: [
+      { id: "master", label: "SPI1 is an enabled master with software chip select", test: (r) => { const c = r.mcu.snapshot()["SPI1.CR1"]; return (c & 0x344) === 0x344; } },
+      { id: "cs", label: "Chip select PD14 was low during the transfer", test: (r) => r.mcu.spiLog.length > 0 && !r.mcu.notes.some((n) => n.id === "spi-cs") },
+      { id: "id", label: "The sensor answered 0x33 to WHO_AM_I", test: (r) => r.mcu.spiLog.some(([, miso]) => miso === 0x33) },
+      { id: "led", label: "LD1 shows the sensor was found", test: (r, _c, p) => p.has("id") && r.mcu.ledOn("LD1") && !r.mcu.ledOn("LD3") },
+      { id: "regs", label: "Done with registers only, no HAL calls", test: (r, code, p) => p.has("led") && usesRegistersOnly(code) },
+    ],
+    tryNext: "Power the sensor up by writing 0x01 to register 0x20, then read the six bytes from 0x28 to 0x2D and print the Z axis (it should be about 16384, which is 1 g).",
+  },
 ];
 
 export const lessonBySlug = (slug: string) => LESSONS.find((l) => l.slug === slug);

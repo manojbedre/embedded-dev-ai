@@ -182,3 +182,4 @@ h4 { font-size: 0.85rem; color: var(--muted); margin-top: 8px; }
 .knobs { display: grid; gap: 4px; margin: 6px 0 10px; }
 .knob { display: grid; grid-template-columns: 190px 1fr 60px; align-items: center; gap: 8px; }
 .knob .muted { grid-column: 1 / -1; padding-left: 4px; }
+.bus { font-size: 12px; color: #a1a1aa; padding: 2px 4px; }

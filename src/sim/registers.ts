@@ -24,7 +24,7 @@ export interface RegisterDef {
 export interface PeripheralDef {
   name: string;
   base: number;
-  kind: "RCC" | "GPIO" | "SYSCFG" | "EXTI" | "NVIC" | "USART" | "TIM" | "ADC";
+  kind: "RCC" | "GPIO" | "SYSCFG" | "EXTI" | "NVIC" | "USART" | "TIM" | "ADC" | "I2C" | "SPI";
   /** Which RCC enable register and bit gate this peripheral's clock. */
   clock?: { reg: "AHB1ENR" | "APB1ENR" | "APB2ENR"; bit: number };
   registers: RegisterDef[];
@@ -170,6 +170,7 @@ export const PERIPHERALS: PeripheralDef[] = [
           { name: "TIM4EN", hi: 2, lo: 2, desc: "TIM4 clock enable" },
           { name: "USART2EN", hi: 17, lo: 17, desc: "USART2 clock enable" },
           { name: "USART3EN", hi: 18, lo: 18, desc: "USART3 clock enable" },
+          { name: "I2C1EN", hi: 21, lo: 21, desc: "I2C1 clock enable" },
         ],
       },
       {
@@ -177,6 +178,7 @@ export const PERIPHERALS: PeripheralDef[] = [
         desc: "APB2 peripheral clock enable (USART1/6, SPI1, SYSCFG, timers 1/8)",
         fields: [
           { name: "ADC1EN", hi: 8, lo: 8, desc: "ADC1 clock enable" },
+          { name: "SPI1EN", hi: 12, lo: 12, desc: "SPI1 clock enable" },
           { name: "SYSCFGEN", hi: 14, lo: 14, desc: "SYSCFG clock enable" },
         ],
       },
@@ -256,6 +258,87 @@ export const PERIPHERALS: PeripheralDef[] = [
       { name: "SQR2", offset: 0x30, reset: 0, access: "rw", desc: "Regular sequence: conversions 7 to 12", fields: [] },
       { name: "SQR3", offset: 0x34, reset: 0, access: "rw", desc: "Regular sequence: SQ1 (bits 4:0) is the first channel converted", fields: bitFields("SQ", 6, 5, (i) => `Conversion ${i + 1} channel`) },
       { name: "DR", offset: 0x4c, reset: 0, access: "r", desc: "Conversion result. Reading it clears EOC", fields: [{ name: "DATA", hi: 15, lo: 0, desc: "Result" }] },
+    ],
+  },
+  {
+    name: "I2C1", base: 0x40005400, kind: "I2C",
+    clock: { reg: "APB1ENR", bit: 21 },
+    registers: [
+      {
+        name: "CR1", offset: 0x00, reset: 0, access: "rw", desc: "Control register 1",
+        fields: [
+          { name: "PE", hi: 0, lo: 0, desc: "Peripheral enable" },
+          { name: "TXIE", hi: 1, lo: 1, desc: "TX interrupt enable" },
+          { name: "RXIE", hi: 2, lo: 2, desc: "RX interrupt enable" },
+          { name: "NACKIE", hi: 4, lo: 4, desc: "NACK interrupt enable" },
+          { name: "STOPIE", hi: 5, lo: 5, desc: "STOP interrupt enable" },
+        ],
+      },
+      {
+        name: "CR2", offset: 0x04, reset: 0, access: "rw", desc: "Control register 2: who to talk to, how many bytes, and START/STOP",
+        fields: [
+          { name: "SADD", hi: 9, lo: 0, desc: "Slave address. For a 7-bit address put it in bits 7:1" },
+          { name: "RD_WRN", hi: 10, lo: 10, desc: "Direction: 0 write, 1 read" },
+          { name: "START", hi: 13, lo: 13, desc: "Generate a START (or repeated START) and send the address" },
+          { name: "STOP", hi: 14, lo: 14, desc: "Generate a STOP after the current byte" },
+          { name: "NBYTES", hi: 23, lo: 16, desc: "Number of bytes in this transfer" },
+          { name: "AUTOEND", hi: 25, lo: 25, desc: "1: send STOP automatically after NBYTES" },
+        ],
+      },
+      { name: "TIMINGR", offset: 0x10, reset: 0, access: "rw", desc: "Bus timing. 0x00303D5B gives 100 kHz from a 16 MHz clock", fields: [{ name: "PRESC", hi: 31, lo: 28, desc: "Timing prescaler" }, { name: "SCLL", hi: 7, lo: 0, desc: "SCL low period" }] },
+      {
+        name: "ISR", offset: 0x18, reset: 0x00000001, access: "r", desc: "Interrupt and status flags",
+        fields: [
+          { name: "TXE", hi: 0, lo: 0, desc: "Transmit data register empty" },
+          { name: "TXIS", hi: 1, lo: 1, desc: "Write the next byte to TXDR now" },
+          { name: "RXNE", hi: 2, lo: 2, desc: "A received byte is waiting in RXDR" },
+          { name: "NACKF", hi: 4, lo: 4, desc: "The slave did not acknowledge (wrong address?)" },
+          { name: "STOPF", hi: 5, lo: 5, desc: "A STOP was sent: the transfer is over" },
+          { name: "TC", hi: 6, lo: 6, desc: "Transfer complete, waiting for a repeated START or STOP" },
+          { name: "BUSY", hi: 15, lo: 15, desc: "Bus busy" },
+        ],
+      },
+      { name: "ICR", offset: 0x1c, reset: 0, access: "w", desc: "Interrupt clear", fields: [{ name: "NACKCF", hi: 4, lo: 4, desc: "Clear NACKF" }, { name: "STOPCF", hi: 5, lo: 5, desc: "Clear STOPF" }] },
+      { name: "RXDR", offset: 0x24, reset: 0, access: "r", desc: "Received byte", fields: [{ name: "RXDATA", hi: 7, lo: 0, desc: "Byte" }] },
+      { name: "TXDR", offset: 0x28, reset: 0, access: "rw", desc: "Byte to send", fields: [{ name: "TXDATA", hi: 7, lo: 0, desc: "Byte" }] },
+    ],
+  },
+  {
+    name: "SPI1", base: 0x40013000, kind: "SPI",
+    clock: { reg: "APB2ENR", bit: 12 },
+    registers: [
+      {
+        name: "CR1", offset: 0x00, reset: 0, access: "rw", desc: "Control register 1",
+        fields: [
+          { name: "CPHA", hi: 0, lo: 0, desc: "Clock phase" },
+          { name: "CPOL", hi: 1, lo: 1, desc: "Clock polarity" },
+          { name: "MSTR", hi: 2, lo: 2, desc: "1: master" },
+          { name: "BR", hi: 5, lo: 3, desc: "Baud rate: PCLK / 2^(BR+1)" },
+          { name: "SPE", hi: 6, lo: 6, desc: "SPI enable" },
+          { name: "LSBFIRST", hi: 7, lo: 7, desc: "0: MSB first" },
+          { name: "SSI", hi: 8, lo: 8, desc: "Internal slave select level (with SSM)" },
+          { name: "SSM", hi: 9, lo: 9, desc: "Software slave management: you drive CS with a GPIO" },
+        ],
+      },
+      {
+        name: "CR2", offset: 0x04, reset: 0x00000700, access: "rw", desc: "Control register 2",
+        fields: [
+          { name: "DS", hi: 11, lo: 8, desc: "Data size minus 1: 0111 = 8 bits" },
+          { name: "FRXTH", hi: 12, lo: 12, desc: "RXNE when 1 byte arrives (set it for 8-bit frames)" },
+        ],
+      },
+      {
+        name: "SR", offset: 0x08, reset: 0x00000002, access: "r", desc: "Status",
+        fields: [
+          { name: "RXNE", hi: 0, lo: 0, desc: "Receive buffer not empty" },
+          { name: "TXE", hi: 1, lo: 1, desc: "Transmit buffer empty" },
+          { name: "MODF", hi: 5, lo: 5, desc: "Mode fault: NSS went low while master" },
+          { name: "OVR", hi: 6, lo: 6, desc: "Overrun" },
+          { name: "BSY", hi: 7, lo: 7, desc: "Busy" },
+          { name: "FRLVL", hi: 10, lo: 9, desc: "Bytes waiting in the receive FIFO" },
+        ],
+      },
+      { name: "DR", offset: 0x0c, reset: 0, access: "rw", desc: "Data. Use an 8-bit access for 8-bit frames: *(volatile uint8_t *)&SPI1->DR", fields: [{ name: "DR", hi: 15, lo: 0, desc: "Data" }] },
     ],
   },
   {
@@ -390,6 +473,33 @@ export const CMSIS_MACROS: Record<string, number> = {
   ADC_CR2_ADON: 1 << 0,
   ADC_CR2_CONT: 1 << 1,
   ADC_CR2_SWSTART: 1 << 30,
+  RCC_APB1ENR_I2C1EN: 1 << 21,
+  RCC_APB2ENR_SPI1EN: 1 << 12,
+  I2C_CR1_PE: 1 << 0,
+  I2C_CR2_RD_WRN: 1 << 10,
+  I2C_CR2_START: 1 << 13,
+  I2C_CR2_STOP: 1 << 14,
+  I2C_CR2_AUTOEND: 1 << 25,
+  I2C_CR2_NBYTES_Pos: 16,
+  I2C_ISR_TXE: 1 << 0,
+  I2C_ISR_TXIS: 1 << 1,
+  I2C_ISR_RXNE: 1 << 2,
+  I2C_ISR_NACKF: 1 << 4,
+  I2C_ISR_STOPF: 1 << 5,
+  I2C_ISR_TC: 1 << 6,
+  I2C_ISR_BUSY: 1 << 15,
+  I2C_ICR_NACKCF: 1 << 4,
+  I2C_ICR_STOPCF: 1 << 5,
+  SPI_CR1_CPHA: 1 << 0,
+  SPI_CR1_CPOL: 1 << 1,
+  SPI_CR1_MSTR: 1 << 2,
+  SPI_CR1_SPE: 1 << 6,
+  SPI_CR1_SSI: 1 << 8,
+  SPI_CR1_SSM: 1 << 9,
+  SPI_CR2_FRXTH: 1 << 12,
+  SPI_SR_RXNE: 1 << 0,
+  SPI_SR_TXE: 1 << 1,
+  SPI_SR_BSY: 1 << 7,
   TIM_CR1_CEN: 1 << 0,
   TIM_CR1_ARPE: 1 << 7,
   TIM_DIER_UIE: 1 << 0,

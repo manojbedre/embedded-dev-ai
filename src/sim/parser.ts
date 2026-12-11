@@ -111,7 +111,7 @@ export type Expr =
   | { k: "num"; v: number; line: number }
   | { k: "str"; v: string; line: number }
   | { k: "id"; name: string; line: number }
-  | { k: "reg"; periph: string; reg: string; index?: Expr; line: number }
+  | { k: "reg"; periph: string; reg: string; index?: Expr; line: number; width?: 8 | 16 }
   | { k: "member"; obj: Expr; name: string; line: number }
   | { k: "index"; obj: Expr; index: Expr; line: number }
   | { k: "call"; name: string; args: Expr[]; line: number }
@@ -154,6 +154,7 @@ const TYPE_WORDS = new Set([
   "volatile", "const", "static", "extern", "register", "inline", "struct",
   "GPIO_InitTypeDef", "UART_HandleTypeDef", "GPIO_TypeDef", "USART_TypeDef", "HAL_StatusTypeDef", "GPIO_PinState",
   "TIM_HandleTypeDef", "TIM_OC_InitTypeDef", "TIM_TypeDef", "ADC_HandleTypeDef", "ADC_ChannelConfTypeDef", "ADC_TypeDef",
+  "I2C_HandleTypeDef", "I2C_TypeDef", "SPI_HandleTypeDef", "SPI_TypeDef",
 ]);
 
 export class Parser {
@@ -380,7 +381,27 @@ export class Parser {
       if (["!", "~", "-", "+"].includes(t.value)) { this.next(); return { k: "unary", op: t.value, e: this.unary(), line: t.line }; }
       if (t.value === "++" || t.value === "--") { this.next(); return { k: "incdec", op: t.value, prefix: true, e: this.unary(), line: t.line }; }
       if (t.value === "&") { this.next(); return { k: "addr", e: this.unary(), line: t.line }; }
-      if (t.value === "*") throw new CompileError(t.line, "Pointer dereference (*p) is not supported yet. Use array indexing p[i] instead.");
+      if (t.value === "*") {
+        // The one pointer form embedded code needs: a narrow access to a register,
+        // *(volatile uint8_t *)&SPI1->DR, which sends one byte instead of two.
+        if (this.peek(1).kind === "op" && this.peek(1).value === "(" && this.isTypeStart(2)) {
+          this.next();
+          this.next();
+          let width: 8 | 16 | undefined;
+          while (!(this.peek().kind === "op" && this.peek().value === ")") && this.peek().kind !== "eof") {
+            const w = this.next().value;
+            if (w === "uint8_t" || w === "char") width = 8;
+            else if (w === "uint16_t" || w === "short") width = 16;
+          }
+          this.eat(")");
+          if (this.is("&")) {
+            this.next();
+            const e = this.unary();
+            if (e.k === "reg") return { ...e, width };
+          }
+        }
+        throw new CompileError(t.line, "Pointer dereference (*p) is not supported yet, except *(volatile uint8_t *)&PERIPH->REG. Use array indexing p[i] instead.");
+      }
       if (t.value === "(" && this.isTypeStart(1)) {
         // cast: (uint32_t)x or (uint8_t*)msg
         this.next();
