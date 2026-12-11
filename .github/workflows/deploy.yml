@@ -23,10 +23,12 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: carlosperate/arm-none-eabi-gcc-action@v1
+        with:
+          release: "13.2.Rel1"
       - name: Build bridge firmware
+        timeout-minutes: 5
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q gcc-arm-none-eabi
           make -C firmware/bridge test all
           mkdir -p public/firmware
           cp firmware/bridge/build/eda-bridge-f767zi.bin public/firmware/

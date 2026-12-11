@@ -1,6 +1,6 @@
 CC = arm-none-eabi-gcc
 OBJCOPY = arm-none-eabi-objcopy
-CFLAGS = -mcpu=cortex-m7 -mthumb -Os -Wall -Wextra -Werror -ffunction-sections -fdata-sections -std=c11
+CFLAGS = -mcpu=cortex-m7 -mthumb -ffreestanding -Os -Wall -Wextra -Werror -ffunction-sections -fdata-sections -std=c11
 LDFLAGS = -T stm32f767zi.ld -nostdlib -Wl,--gc-sections -Wl,-Map=build/bridge.map
 OUT = build/eda-bridge-f767zi
 
