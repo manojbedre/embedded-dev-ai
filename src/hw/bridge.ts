@@ -19,6 +19,8 @@ class Bridge {
   sent = 0;
   /** Input frames ('I') received since connecting: proves the board is reporting its pins. */
   inputFrames = 0;
+  /** Latest real ADC1 result per channel (12-bit), from 'A' frames. */
+  adc: Record<number, number> = {};
   /** Where lessons run: the simulator alone, or mirrored to the real board. Shared by every page. */
   target: "sim" | "board" = typeof localStorage !== "undefined" && localStorage.getItem("eda.target.v1") === "board" ? "board" : "sim";
   private port: SerialPort | null = null;
@@ -28,7 +30,7 @@ class Bridge {
   private pumping = false;
   private listeners = new Set<() => void>();
   private pong: (() => void) | null = null;
-  private version = 0;
+  version = 0;
 
   get supported() {
     return typeof navigator !== "undefined" && !!navigator.serial;
@@ -86,6 +88,7 @@ class Bridge {
         return this.set("error", "The board answered nothing. Flash the bridge firmware (step 1), then press the black RESET button and connect again.");
       }
       this.inputFrames = 0;
+      this.adc = {};
       this.refused = [];
       this.sent = 0;
       // Connecting means the learner wants the real board, so switch every lesson to it.
@@ -137,6 +140,8 @@ class Bridge {
       for (let i = 0; i < 7; i++) v.push(p[i * 2] | (p[i * 2 + 1] << 8));
       this.inputs = v;
       this.inputFrames++;
+    } else if (cmd === "A" && p.length === 3) {
+      this.adc[p[0]] = p[1] | (p[2] << 8);
     } else if (cmd === "x" && p.length === 4) {
       this.refused.push(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
     }

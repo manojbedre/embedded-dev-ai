@@ -59,17 +59,22 @@ export function Workbench({
   const onBoardRef = useRef(onBoard);
   onBoardRef.current = onBoard;
   const { runner, run: runSim, stop, speed, setSpeed, paused, setPaused } = useRunner((r) => {
-    if (onBoardRef.current) r.mcu.setExternalInputs(bridge.inputs);
+    if (onBoardRef.current) {
+      r.mcu.setExternalInputs(bridge.inputs);
+      r.mcu.externalAdc = bridge.adc;
+    }
     onFrame?.(r);
   });
   const [tab, setTab] = useState<Tab>("registers");
 
   // Mirror every register change to the real board while it is the target.
   useEffect(() => {
-    // Only GPIO and RCC are copied to the chip. EXTI, SYSCFG and NVIC are emulated here from the real pin levels.
-    const mirrored = (a: number) => (a >= 0x40020000 && a < 0x40021c00) || (a >= 0x40023830 && a <= 0x40023844);
+    // GPIO, RCC and timers are copied to the chip. EXTI, SYSCFG, NVIC and interrupts are emulated here from the real pin levels.
+    // TIM2..TIM4 are copied too, so PWM runs in the real timer and the LED really dims.
+    const mirrored = (a: number) =>
+      (a >= 0x40020000 && a < 0x40021c00) || (a >= 0x40023830 && a <= 0x40023844) || (a >= 0x40000000 && a < 0x40000c00) || (a >= 0x40012000 && a < 0x40012050);
     runner.mcu.onWrite = onBoard ? (addr, value) => { if (mirrored(addr)) bridge.write(addr, value); } : null;
-    if (!onBoard) runner.mcu.setExternalInputs(null);
+    if (!onBoard) { runner.mcu.setExternalInputs(null); runner.mcu.externalAdc = {}; }
     if (onBoard) setSpeed(1);
   }, [onBoard, runner, setSpeed]);
 
@@ -165,6 +170,9 @@ function LinkStats() {
       {" · "}real B1: {b1 == null ? "no report yet" : b1 ? <b>PRESSED</b> : "released"}
       {" · "}real LEDs reading high: {leds}
       {bridge.refused.length > 0 && <span className="err-text"> · {bridge.refused.length} writes refused by the board</span>}
+      {bridge.version < 2 && (
+        <span className="err-text"> · Your board has bridge firmware v{bridge.version}. Timers and the ADC need v2: download it again on the <Link href="/board/">Real board</Link> page and drag it onto the board.</span>
+      )}
       {bridge.inputFrames === 0 && <span className="err-text"> · No pin reports yet: press RESET on the board, then reconnect.</span>}
     </div>
   );

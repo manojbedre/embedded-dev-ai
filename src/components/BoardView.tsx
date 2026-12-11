@@ -1,4 +1,8 @@
 "use client";
+import { useState } from "react";
+import { ADC_PINS, TIMER_PINS } from "@/sim/registers";
+
+const timerOf = (port: string, pin: number) => TIMER_PINS.find((t) => t.port === port && t.pin === pin)?.tim ?? "TIM3";
 import type { Runner } from "@/sim/runtime";
 
 const LED_COLORS: Record<string, string> = { LD1: "#22c55e", LD2: "#3b82f6", LD3: "#ef4444" };
@@ -20,11 +24,16 @@ export function BoardView({ runner, onReset, realBoard = false }: { runner: Runn
   // On the real board B1 is read from the chip, so the drawn button only shows the real state.
   const press = (down: boolean) => { if (!realBoard) mcu.setButton(down); };
   const led = (id: string, x: number, y: number) => {
-    const on = mcu.ledOn(id);
+    const b = mcu.ledBrightness(id);
+    const on = b > 0;
+    // Perceived brightness is closer to the square root of the duty cycle than to the duty cycle itself.
+    const look = Math.sqrt(b);
     return (
       <g key={id}>
-        {on && <circle cx={x} cy={y} r={16} fill={LED_COLORS[id]} opacity={0.35} filter="url(#glow)" />}
-        <rect x={x - 6} y={y - 4} width={12} height={8} rx={2} fill={on ? LED_COLORS[id] : "#d4d4d8"} stroke="#71717a" strokeWidth={0.8} />
+        {on && <circle cx={x} cy={y} r={16} fill={LED_COLORS[id]} opacity={0.35 * look} filter="url(#glow)" />}
+        <rect x={x - 6} y={y - 4} width={12} height={8} rx={2} fill="#d4d4d8" stroke="#71717a" strokeWidth={0.8} />
+        {on && <rect x={x - 6} y={y - 4} width={12} height={8} rx={2} fill={LED_COLORS[id]} opacity={0.25 + 0.75 * look} />}
+        {on && b < 0.995 && <text x={x} y={y - 9} textAnchor="middle" className="silk">{Math.round(b * 100)}%</text>}
         <text x={x} y={y + 18} textAnchor="middle" className="silk">{id}</text>
       </g>
     );
@@ -112,6 +121,7 @@ export function BoardView({ runner, onReset, realBoard = false }: { runner: Runn
         </g>
         <text x={470} y={60} className="silk strong">NUCLEO-F767ZI</text>
       </svg>
+      <AnalogKnobs runner={runner} realBoard={realBoard} />
       <table className="pins">
         <thead>
           <tr><th>Pin</th><th>Mode</th><th>Level</th><th>Wired to</th></tr>
@@ -119,17 +129,50 @@ export function BoardView({ runner, onReset, realBoard = false }: { runner: Runn
         <tbody>
           {PINS.map((p) => {
             const lvl = mcu.pinLevel(p.port, p.pin);
+            const duty = mcu.pwmDuty(p.port, p.pin);
             return (
               <tr key={`${p.port}${p.pin}`}>
                 <td className="mono">P{p.port}{p.pin}</td>
                 <td>{MODE_NAMES[mcu.pinMode(p.port, p.pin)]}</td>
-                <td><span className={`lvl ${lvl ? "hi" : "lo"}`}>{lvl ? "HIGH" : "LOW"}</span></td>
+                <td>
+                  {duty !== null && mcu.timerPeriodMs(timerOf(p.port, p.pin)) < 20
+                    ? <span className="lvl hi">PWM {Math.round(duty * 100)}%</span>
+                    : <span className={`lvl ${lvl ? "hi" : "lo"}`}>{lvl ? "HIGH" : "LOW"}</span>}
+                </td>
                 <td>{p.wired}</td>
               </tr>
             );
           })}
         </tbody>
       </table>
+    </div>
+  );
+}
+
+
+/** Knobs for the analog header pins A0..A2. On a real board the ADC reads the real pins instead. */
+function AnalogKnobs({ runner, realBoard }: { runner: Runner; realBoard: boolean }) {
+  const mcu = runner.mcu;
+  const [, redraw] = useState(0);
+  return (
+    <div className="knobs small">
+      {ADC_PINS.filter((a) => a.header).map((a) => {
+        const key = `P${a.port}${a.pin}`;
+        const real = realBoard ? mcu.externalAdc[a.ch] : undefined;
+        const volts = real !== undefined ? (real / 4095) * 3.3 : mcu.analog[key] ?? 0;
+        return (
+          <label key={key} className="knob">
+            <span className="mono">{a.header} · {key} · ADC ch {a.ch}</span>
+            <input
+              type="range" min={0} max={3.3} step={0.01} value={volts} disabled={realBoard}
+              onChange={(e) => { mcu.analog[key] = Number(e.target.value); redraw((n) => n + 1); }}
+              aria-label={`Voltage on ${a.header} (${key})`}
+            />
+            <span className="mono">{volts.toFixed(2)} V</span>
+            {realBoard && <span className="muted">{real === undefined ? "real pin, read when your code converts it" : "from the real pin"}</span>}
+          </label>
+        );
+      })}
     </div>
   );
 }

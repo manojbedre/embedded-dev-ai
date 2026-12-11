@@ -72,10 +72,23 @@ int main(void) {
   eda_feed(&p, &io, 0x13); /* junk */
   assert(feed_frame(&p, 'W', pl, 8) && writes == 1);
 
-  /* reset touches all 7 ports */
+  /* timers and ADC1 are accepted; SMCR and ADC DR are refused */
+  writes = 0;
+  put32(pl, TIM_BASE(1) + 0x3C); put32(pl + 4, 250);   /* TIM3->CCR3 */
+  feed_frame(&p, 'W', pl, 8);
+  assert(writes == 1 && last_addr == 0x4000043Cu && last_val == 250);
+  put32(pl, TIM_BASE(1) + 0x08); feed_frame(&p, 'W', pl, 8);
+  assert(writes == 1);
+  put32(pl, ADC1_BASE + 0x08); put32(pl + 4, 0x40000001u);   /* ADC1->CR2 ADON | SWSTART */
+  feed_frame(&p, 'W', pl, 8);
+  assert(writes == 2 && last_addr == 0x40012008u);
+  put32(pl, ADC1_BASE + 0x4C); feed_frame(&p, 'W', pl, 8);
+  assert(writes == 2);
+
+  /* reset touches all 7 ports, then stops 3 timers and the ADC */
   writes = 0;
   assert(feed_frame(&p, 'Z', NULL, 0));
-  assert(writes == 7 * 7);
+  assert(writes == 7 * 7 + 2 + 3 * 5 + 2);
 
   puts("bridge protocol tests passed");
   return 0;

@@ -8,6 +8,8 @@ import {
   findRegister,
   regKey,
   extiIrqForLine,
+  TIMER_PINS,
+  ADC_PINS,
   type PeripheralDef,
 } from "./registers";
 
@@ -55,6 +57,16 @@ export interface TracePoint {
 }
 
 const PORTS = "ABCDEFG";
+const TIMERS = ["TIM2", "TIM3", "TIM4"] as const;
+/** Timer kernel clock after reset: HSI 16 MHz, APB1 prescaler 1. */
+const TIM_TICKS_PER_MS = HSI_HZ / 1000;
+
+/** Where a running counter was at a known moment, so CNT can be worked out for any later time. */
+interface TimerState {
+  base: number;
+  t0: number;
+  wraps: number;
+}
 
 export class Mcu {
   regs = new Map<string, number>();
@@ -77,6 +89,12 @@ export class Mcu {
   private rxQueue: number[] = [];
   private rxNext = 0;
   private lastLevels: Record<string, 0 | 1> = {};
+  private tim: Record<string, TimerState> = {};
+  /** Voltage on each analog pin, keyed like "PA3". Set from the board view's knobs. */
+  analog: Record<string, number> = { PA3: 1.65, PC0: 0.8, PC3: 2.5 };
+  /** Raw 12-bit results from a real board's ADC, by channel. When present they replace the knobs. */
+  externalAdc: Record<number, number> = {};
+  private adcDoneAt = 0;
 
   constructor() {
     this.reset();
@@ -103,6 +121,9 @@ export class Mcu {
     this.rxNext = 0;
     this.traces = {};
     this.lastLevels = {};
+    this.tim = {};
+    this.adcDoneAt = 0;
+    for (const t of TIMERS) this.tim[t] = { base: 0, t0: 0, wraps: 0 };
     for (const s of SIGNALS) {
       const lvl = this.signalLevel(s.id);
       this.traces[s.id] = [{ t: 0, v: lvl }];
@@ -133,7 +154,10 @@ export class Mcu {
   // ---------- time ----------
 
   advance(to: number) {
+    this.drawPwm(this.now, to);
     this.now = to;
+    this.updateTimers();
+    if (this.adcDoneAt && this.now >= this.adcDoneAt) this.adcFinish();
     if (this.txBusyUntil && this.now >= this.txBusyUntil) {
       this.txBusyUntil = 0;
       this.isr |= 0xc0;
@@ -158,6 +182,14 @@ export class Mcu {
     }
     if (p.kind === "GPIO" && reg === "IDR") return this.computeIdr(periph.slice(4));
     if (p.kind === "GPIO" && reg === "BSRR") return 0;
+    if (p.kind === "ADC" && reg === "DR") {
+      this.setRaw(periph, "SR", this.raw(periph, "SR") & ~(1 << 1));
+      return this.raw(periph, "DR");
+    }
+    if (p.kind === "TIM") {
+      if (reg === "CNT") return this.timCnt(periph);
+      if (reg === "EGR") return 0;
+    }
     if (p.kind === "USART") {
       if (reg === "ISR") return this.isr >>> 0;
       if (reg === "RDR") {
@@ -213,6 +245,32 @@ export class Mcu {
     } else if (p.kind === "USART" && reg === "TDR") {
       this.transmit(value & 0x1ff);
       this.log(key, before, value & 0x1ff);
+    } else if (p.kind === "ADC" && reg === "SR") {
+      this.setRaw(periph, reg, before & value);
+      this.log(key, before, before & value);
+    } else if (p.kind === "ADC" && reg === "CR2") {
+      this.setRaw(periph, reg, value & ~(1 << 30));
+      this.log(key, before, value);
+      if (value & (1 << 30)) this.adcStart();
+      if (!(value & 1)) this.adcDoneAt = 0;
+    } else if (p.kind === "TIM" && reg === "SR") {
+      // rc_w0: writing 0 clears a flag, writing 1 leaves it alone.
+      this.setRaw(periph, reg, before & value);
+      this.log(key, before, before & value);
+    } else if (p.kind === "TIM" && reg === "EGR") {
+      if (value & 1) {
+        this.setRaw(periph, "CNT", 0);
+        this.tim[periph] = { base: 0, t0: this.now, wraps: 0 };
+        if (!(this.raw(periph, "CR1") & (1 << 2))) this.setRaw(periph, "SR", this.raw(periph, "SR") | 1);
+        this.log(key, 0, value & 1);
+      }
+    } else if (p.kind === "TIM") {
+      // Freeze the count at its current value before PSC, ARR, CNT or CEN change, then carry on from there.
+      const cnt = reg === "CNT" ? value : this.timCnt(periph);
+      this.setRaw(periph, reg, value, index);
+      this.setRaw(periph, "CNT", cnt);
+      this.tim[periph] = { base: cnt, t0: this.now, wraps: 0 };
+      this.log(key, before, value);
     } else if (p.kind === "USART" && reg === "ICR") {
       if (value & (1 << 6)) this.isr &= ~(1 << 6);
       if (value & (1 << 3)) this.isr &= ~(1 << 3);
@@ -269,6 +327,185 @@ export class Mcu {
     }
   }
 
+  // ---------- ADC ----------
+
+  private adcStart() {
+    const cr2 = this.raw("ADC1", "CR2");
+    if (!(cr2 & 1)) {
+      this.note("adc-off", "error", "SWSTART was set but the ADC is off. Set ADON (ADC1->CR2 bit 0) first, then start a conversion.");
+      return;
+    }
+    const ch = this.raw("ADC1", "SQR3") & 0x1f;
+    const smp = ch < 10 ? (this.raw("ADC1", "SMPR2") >>> (ch * 3)) & 7 : (this.raw("ADC1", "SMPR1") >>> ((ch - 10) * 3)) & 7;
+    const cycles = [3, 15, 28, 56, 84, 112, 144, 480][smp] + 12;
+    this.setRaw("ADC1", "SR", this.raw("ADC1", "SR") | (1 << 4));
+    this.adcDoneAt = this.now + cycles / 8000; // ADCCLK = 16 MHz / 2 after reset
+  }
+
+  /** Channel n's input as a 12-bit value. */
+  adcRaw(ch: number): number {
+    if (ch in this.externalAdc) return this.externalAdc[ch];
+    const m = ADC_PINS.find((a) => a.ch === ch);
+    if (!m) return 0;
+    const v = this.analog[`P${m.port}${m.pin}`] ?? 0;
+    return Math.max(0, Math.min(4095, Math.round((v / 3.3) * 4095)));
+  }
+
+  private adcFinish() {
+    this.adcDoneAt = 0;
+    const ch = this.raw("ADC1", "SQR3") & 0x1f;
+    const m = ADC_PINS.find((a) => a.ch === ch);
+    if (!m) this.note(`adc-ch-${ch}`, "warn", `ADC1 channel ${ch} is not wired to a pin this simulator models. Try channel 3 (PA3, header A0).`);
+    else if (this.pinMode(m.port, m.pin) !== 3) {
+      this.note(`adc-pin-${ch}`, "warn", `P${m.port}${m.pin} is not in analog mode (MODER = 11). The ADC still converts it, but the digital input buffer disturbs the reading on a real chip.`);
+    }
+    const res = (this.raw("ADC1", "CR1") >>> 24) & 3;
+    const value = this.adcRaw(ch) >> (res * 2);
+    let sr = this.raw("ADC1", "SR");
+    if (sr & (1 << 1)) sr |= 1 << 5; // previous result never read
+    this.setRaw("ADC1", "DR", value);
+    this.setRaw("ADC1", "SR", (sr | (1 << 1)) & ~(1 << 4));
+    if (this.raw("ADC1", "CR2") & 2) this.adcStart();
+  }
+
+  // ---------- timers ----------
+
+  private timRunning(name: string): boolean {
+    return this.clockOn(PERIPHERAL_BY_NAME[name]) && (this.raw(name, "CR1") & 1) === 1;
+  }
+
+  private timTicksPerMs(name: string): number {
+    return TIM_TICKS_PER_MS / ((this.raw(name, "PSC") & 0xffff) + 1);
+  }
+
+  private timPeriod(name: string): number {
+    return (this.raw(name, "ARR") >>> 0) + 1;
+  }
+
+  /** Counter ticks since the timer state was last rebased, counted from 0 at base. */
+  private timTicks(name: string, t: number): number {
+    const st = this.tim[name];
+    if (!this.timRunning(name)) return st.base;
+    return st.base + Math.floor((t - st.t0) * this.timTicksPerMs(name) + 1e-6);
+  }
+
+  timCnt(name: string, t = this.now): number {
+    if (!this.timRunning(name)) return this.raw(name, "CNT");
+    return this.timTicks(name, t) % this.timPeriod(name);
+  }
+
+  /** Set UIF for every wrap since the last look, like the hardware does on each update event. */
+  private updateTimers() {
+    for (const name of TIMERS) {
+      if (!this.timRunning(name)) continue;
+      const st = this.tim[name];
+      const wraps = Math.floor(this.timTicks(name, this.now) / this.timPeriod(name));
+      if (wraps > st.wraps) {
+        st.wraps = wraps;
+        this.setRaw(name, "SR", this.raw(name, "SR") | 1);
+      }
+    }
+  }
+
+  /** Time of the next counter wrap of a timer whose interrupt is enabled, so the scheduler never steps over it. */
+  nextEvent(): number {
+    let next = Infinity;
+    if (this.adcDoneAt > this.now && (this.raw("ADC1", "CR1") & (1 << 5))) next = this.adcDoneAt;
+    for (const name of TIMERS) {
+      if (!this.timRunning(name) || !(this.raw(name, "DIER") & 1)) continue;
+      const st = this.tim[name];
+      const at = st.t0 + ((st.wraps + 1) * this.timPeriod(name) - st.base) / this.timTicksPerMs(name);
+      if (at > this.now) next = Math.min(next, at + 1e-7);
+    }
+    return next;
+  }
+
+  /** Output level of a timer channel at time t (PWM modes 1 and 2, forced levels and toggle). */
+  private channelLevel(name: string, ch: number, t: number): 0 | 1 {
+    const ccer = this.raw(name, "CCER");
+    if (!((ccer >>> ((ch - 1) * 4)) & 1)) return 0;
+    const ccmr = this.raw(name, ch <= 2 ? "CCMR1" : "CCMR2");
+    const mode = (ccmr >>> (ch % 2 === 1 ? 4 : 12)) & 7;
+    const ccr = this.raw(name, `CCR${ch}`) >>> 0;
+    const cnt = this.timCnt(name, t);
+    let lvl: number;
+    if (mode === 6) lvl = cnt < ccr ? 1 : 0;
+    else if (mode === 7) lvl = cnt < ccr ? 0 : 1;
+    else if (mode === 5) lvl = 1;
+    else if (mode === 3) lvl = Math.floor(this.timTicks(name, t) / this.timPeriod(name)) & 1;
+    else lvl = 0;
+    if ((ccer >>> ((ch - 1) * 4 + 1)) & 1) lvl ^= 1;
+    return lvl as 0 | 1;
+  }
+
+  /** The timer channel driving a pin through its alternate function, if any. */
+  private pinTimer(port: string, pin: number) {
+    if (this.pinMode(port, pin) !== 2) return null;
+    const af = this.pinAf(port, pin);
+    const hit = TIMER_PINS.find((m) => m.port === port && m.pin === pin && m.af === af);
+    if (!hit || !this.clockOn(PERIPHERAL_BY_NAME[hit.tim])) return null;
+    return hit;
+  }
+
+  /** Fraction of time a PWM pin is high (0..1), or null when the pin is not a timer output. */
+  pwmDuty(port: string, pin: number): number | null {
+    const m = this.pinTimer(port, pin);
+    if (!m) return null;
+    const ccer = this.raw(m.tim, "CCER");
+    if (!((ccer >>> ((m.ch - 1) * 4)) & 1)) return 0;
+    const mode = (this.raw(m.tim, m.ch <= 2 ? "CCMR1" : "CCMR2") >>> (m.ch % 2 === 1 ? 4 : 12)) & 7;
+    const pol = (ccer >>> ((m.ch - 1) * 4 + 1)) & 1;
+    let d: number;
+    if (!this.timRunning(m.tim)) d = this.channelLevel(m.tim, m.ch, this.now);
+    else if (mode === 6 || mode === 7) {
+      d = Math.min(1, (this.raw(m.tim, `CCR${m.ch}`) >>> 0) / this.timPeriod(m.tim));
+      if (mode === 7) d = 1 - d;
+      if (pol) d = 1 - d;
+    } else if (mode === 3) d = 0.5;
+    else return this.channelLevel(m.tim, m.ch, this.now);
+    return d;
+  }
+
+  /** Timer period in ms, or Infinity when the timer is stopped. */
+  timerPeriodMs(name: string): number {
+    if (!this.timRunning(name)) return Infinity;
+    return this.timPeriod(name) / this.timTicksPerMs(name);
+  }
+
+  /** Draw PWM edges into the logic analyser for the time that is about to pass. */
+  private drawPwm(from: number, to: number) {
+    if (to <= from) return;
+    for (const s of SIGNALS) {
+      if (s.id === "PD8") continue;
+      const port = s.id[1];
+      const pin = Number(s.id.slice(2));
+      const m = this.pinTimer(port, pin);
+      if (!m || !this.timRunning(m.tim)) continue;
+      const tpm = this.timTicksPerMs(m.tim);
+      const P = this.timPeriod(m.tim);
+      const periodMs = P / tpm;
+      if (periodMs < 0.005) continue; // too fast to draw; the LED just looks dimmed
+      const st = this.tim[m.tim];
+      const ccr = this.raw(m.tim, `CCR${m.ch}`) >>> 0;
+      const tr = this.traces[s.id];
+      let k = Math.floor(this.timTicks(m.tim, from) / P);
+      const kEnd = Math.floor(this.timTicks(m.tim, to) / P);
+      if (kEnd - k > 2000) k = kEnd - 2000;
+      for (; k <= kEnd; k++) {
+        const ts = st.t0 + (k * P - st.base) / tpm;
+        for (const t of [ts, ts + Math.min(ccr, P) / tpm]) {
+          if (t <= from || t > to) continue;
+          const v = this.channelLevel(m.tim, m.ch, t + 1e-6);
+          if (v !== this.lastLevels[s.id]) {
+            tr.push({ t, v });
+            this.lastLevels[s.id] = v;
+          }
+        }
+      }
+      if (tr.length > 4000) tr.splice(0, tr.length - 4000);
+    }
+  }
+
   // ---------- GPIO ----------
 
   pinMode(port: string, pin: number): number {
@@ -294,6 +531,10 @@ export class Mcu {
     if (clk && mode === 2 && port === BOARD.uart.tx.port && pin === BOARD.uart.tx.pin) {
       return this.txLevel();
     }
+    if (clk && mode === 2) {
+      const m = this.pinTimer(port, pin);
+      if (m) return this.channelLevel(m.tim, m.ch, this.now);
+    }
     if (this.external) return ((this.external[PORTS.indexOf(port)] >>> pin) & 1) as 0 | 1;
     if (port === BOARD.button.port && pin === BOARD.button.pin) return this.buttonPressed ? 1 : 0;
     if (port === BOARD.uart.tx.port && pin === BOARD.uart.tx.pin) return 0;
@@ -315,7 +556,17 @@ export class Mcu {
   ledOn(id: string): boolean {
     const led = BOARD.leds.find((l) => l.id === id);
     if (!led) return false;
-    return this.pinMode(led.port, led.pin) === 1 && this.pinLevel(led.port, led.pin) === 1;
+    const mode = this.pinMode(led.port, led.pin);
+    return (mode === 1 || mode === 2) && this.pinLevel(led.port, led.pin) === 1;
+  }
+
+  /** How bright an LED looks (0..1). A fast PWM signal looks dimmed rather than blinking. */
+  ledBrightness(id: string): number {
+    const led = BOARD.leds.find((l) => l.id === id);
+    if (!led) return 0;
+    const m = this.pinTimer(led.port, led.pin);
+    if (m && this.timerPeriodMs(m.tim) < 20) return this.pwmDuty(led.port, led.pin) ?? 0;
+    return this.ledOn(id) ? 1 : 0;
   }
 
   // ---------- button and EXTI ----------
@@ -382,6 +633,10 @@ export class Mcu {
       ((cr1 & (1 << 7)) && (this.isr & (1 << 7))) ||
       ((cr1 & (1 << 6)) && (this.isr & (1 << 6)));
     if (usartPending && this.clockOn(PERIPHERAL_BY_NAME.USART3)) candidates.push(39);
+    if ((this.raw("ADC1", "CR1") & (1 << 5)) && (this.raw("ADC1", "SR") & (1 << 1))) candidates.push(18);
+    TIMERS.forEach((name, i) => {
+      if (this.raw(name, "DIER") & this.raw(name, "SR") & 0x1f) candidates.push(28 + i);
+    });
     const enabled = candidates.filter((irq) => this.irqEnabled(irq)).sort((a, b) => a - b);
     if (candidates.length && !enabled.length) {
       for (const irq of candidates) {
@@ -509,6 +764,7 @@ export class Mcu {
       const name = `GPIO${port}`;
       out[`${name}.IDR`] = this.clockOn(PERIPHERAL_BY_NAME[name]) ? this.computeIdr(port) : 0;
     }
+    for (const t of TIMERS) out[`${t}.CNT`] = this.timCnt(t);
     out["USART3.ISR"] = this.isr >>> 0;
     out["USART3.RDR"] = this.rdr;
     return out;

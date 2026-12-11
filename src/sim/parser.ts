@@ -153,6 +153,7 @@ const TYPE_WORDS = new Set([
   "uint8_t", "uint16_t", "uint32_t", "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "size_t",
   "volatile", "const", "static", "extern", "register", "inline", "struct",
   "GPIO_InitTypeDef", "UART_HandleTypeDef", "GPIO_TypeDef", "USART_TypeDef", "HAL_StatusTypeDef", "GPIO_PinState",
+  "TIM_HandleTypeDef", "TIM_OC_InitTypeDef", "TIM_TypeDef", "ADC_HandleTypeDef", "ADC_ChannelConfTypeDef", "ADC_TypeDef",
 ]);
 
 export class Parser {

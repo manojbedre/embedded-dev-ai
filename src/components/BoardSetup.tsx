@@ -39,12 +39,16 @@ export function BoardSetup() {
         LEDs, pins and button follow your code.
       </p>
 
-      <h2>1. Flash the bridge firmware (once)</h2>
+      <h2>1. Flash the bridge firmware (once, and again after updates)</h2>
+      <p className="small">
+        Current version: <b>v2</b> (adds timers, PWM and the ADC).
+        {status === "connected" && (bridge.version >= 2 ? " Your board is up to date." : ` Your board has v${bridge.version}: flash the new file below.`)}
+      </p>
       <ol>
         <li>Plug the board into your computer with the USB cable on the ST-LINK side (the end with the small debugger chip).</li>
         <li>A USB drive called <b>NODE_F767ZI</b> appears.</li>
         <li>
-          <a className="button primary" href={FIRMWARE} download>Download eda-bridge-f767zi.bin</a> (1.5 KB) and drag it onto that drive.
+          <a className="button primary" href={FIRMWARE} download>Download eda-bridge-f767zi.bin</a> (2 KB) and drag it onto that drive.
           The COM LED flickers while it programs, then the drive reappears.
         </li>
         <li>Press the black <b>RESET</b> button.</li>
@@ -109,7 +113,7 @@ export function BoardSetup() {
       <h2>How it works and its limits</h2>
       <ul>
         <li>The bridge firmware listens on USART3 (PD8/PD9), the ST-LINK virtual COM port, at 115200 baud.</li>
-        <li>Your program is interpreted in the browser. GPIO and clock-enable writes are copied to the chip; EXTI and NVIC are emulated in the browser using the real pin levels, so interrupts react to the real button.</li>
+        <li>Your program is interpreted in the browser. GPIO, clock-enable, timer (TIM2 to TIM4) and ADC1 writes are copied to the chip, so PWM really dims the LEDs and the ADC reads the real pins. EXTI, NVIC and interrupts are emulated in the browser using the real pin levels, so interrupts react to the real button.</li>
         <li>Each write takes about 1 ms over USB, so very fast loops are slowed down. Use delays when you toggle pins quickly.</li>
         <li>USART3 carries the link, so UART lessons print to the on-screen terminal. The bridge also refuses writes that would break the link (PD8/PD9, USART3) or the debugger pins (PA13/PA14).</li>
         <li>Flashing your own compiled code onto the board is the next step on the roadmap.</li>

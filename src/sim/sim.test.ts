@@ -310,3 +310,181 @@ describe("real board mirroring", () => {
     expect(r.mcu.ledOn("LD1")).toBe(true);
   });
 });
+
+describe("Timers", () => {
+  const timerBlink = `
+    volatile int ticks = 0;
+    void TIM2_IRQHandler(void) {
+      if (TIM2->SR & TIM_SR_UIF) {
+        TIM2->SR &= ~TIM_SR_UIF;
+        GPIOB->ODR ^= (1 << 0);
+        ticks++;
+      }
+    }
+    int main(void) {
+      RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN;
+      GPIOB->MODER = (GPIOB->MODER & ~3U) | 1U;
+      RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
+      TIM2->PSC = 15999;        // 16 MHz / 16000 = 1 kHz
+      TIM2->ARR = 499;          // 500 ticks = 500 ms
+      TIM2->EGR = TIM_EGR_UG;
+      TIM2->SR = 0;
+      TIM2->DIER |= TIM_DIER_UIE;
+      NVIC_EnableIRQ(TIM2_IRQn);
+      TIM2->CR1 |= TIM_CR1_CEN;
+      while (1) { }
+    }`;
+
+  it("fires the update interrupt every period", () => {
+    const r = new Runner();
+    r.load(timerBlink);
+    r.step(2100, 10_000_000);
+    expect(r.error).toBeNull();
+    expect(r.isrCount).toBe(4);
+    const tr = r.mcu.traces.PB0;
+    const gaps = tr.slice(2).map((p, i) => p.t - tr[i + 1].t);
+    for (const g of gaps) expect(g).toBeCloseTo(500, 0);
+  });
+
+  it("keeps time while main() sleeps in HAL_Delay", () => {
+    const r = new Runner();
+    r.load(timerBlink.replace("while (1) { }", "while (1) { HAL_Delay(1000); }"));
+    r.step(2100, 10_000_000);
+    expect(r.isrCount).toBe(4);
+  });
+
+  it("explains a storm when UIF is never cleared", () => {
+    const r = run(timerBlink.replace("TIM2->SR &= ~TIM_SR_UIF;", ""), 600);
+    expect(r.error).toMatch(/UIF/);
+  });
+
+  it("counts CNT up at the prescaled rate", () => {
+    const r = run(`int main(void) {
+      RCC->APB1ENR |= RCC_APB1ENR_TIM3EN;
+      TIM3->PSC = 15; TIM3->ARR = 0xFFFF; TIM3->CR1 |= 1;
+      while (1) { }
+    }`, 10);
+    const cnt = r.mcu.read("TIM3", "CNT");
+    expect(cnt).toBeGreaterThan(9900);
+    expect(cnt).toBeLessThan(10100);
+  });
+
+  it("dims LD1 with PWM on TIM3 channel 3", () => {
+    const r = run(`int main(void) {
+      RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN;
+      RCC->APB1ENR |= RCC_APB1ENR_TIM3EN;
+      GPIOB->MODER = (GPIOB->MODER & ~3U) | 2U;        // PB0 alternate function
+      GPIOB->AFR[0] = (GPIOB->AFR[0] & ~0xFU) | 2U;    // AF2 = TIM3_CH3
+      TIM3->PSC = 15;            // 1 MHz
+      TIM3->ARR = 999;           // 1 kHz PWM
+      TIM3->CCR3 = 250;          // 25 %
+      TIM3->CCMR2 |= (6U << 4) | TIM_CCMR2_OC3PE;
+      TIM3->CCER |= TIM_CCER_CC3E;
+      TIM3->CR1 |= TIM_CR1_CEN;
+      while (1) { }
+    }`, 20);
+    expect(r.error).toBeNull();
+    expect(r.mcu.ledBrightness("LD1")).toBeCloseTo(0.25, 2);
+    const tr = r.mcu.traces.PB0.filter((p) => p.t > 5 && p.t < 15);
+    expect(tr.length).toBeGreaterThan(15);
+    const highs = tr.filter((p) => p.v === 1).map((p) => p.t);
+    const lows = tr.filter((p) => p.v === 0).map((p) => p.t);
+    expect(lows.find((t) => t > highs[0])! - highs[0]).toBeCloseTo(0.25, 2);
+  });
+
+  it("runs the HAL PWM version too", () => {
+    const r = run(`
+      TIM_HandleTypeDef htim4;
+      int main(void) {
+        HAL_Init();
+        __HAL_RCC_GPIOB_CLK_ENABLE();
+        __HAL_RCC_TIM4_CLK_ENABLE();
+        GPIO_InitTypeDef g = {0};
+        g.Pin = GPIO_PIN_7; g.Mode = GPIO_MODE_AF_PP; g.Alternate = GPIO_AF2_TIM4;
+        HAL_GPIO_Init(GPIOB, &g);
+        htim4.Instance = TIM4;
+        htim4.Init.Prescaler = 15;
+        htim4.Init.Period = 999;
+        HAL_TIM_PWM_Init(&htim4);
+        TIM_OC_InitTypeDef oc = {0};
+        oc.OCMode = TIM_OCMODE_PWM1; oc.Pulse = 800; oc.OCPolarity = TIM_OCPOLARITY_HIGH;
+        HAL_TIM_PWM_ConfigChannel(&htim4, &oc, TIM_CHANNEL_2);
+        HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_2);
+        while (1) { }
+      }`, 10);
+    expect(r.error).toBeNull();
+    expect(r.mcu.ledBrightness("LD2")).toBeCloseTo(0.8, 2);
+  });
+});
+
+describe("ADC", () => {
+  const adcRead = `
+    volatile uint32_t value = 0;
+    int main(void) {
+      RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN;
+      RCC->APB2ENR |= RCC_APB2ENR_ADC1EN;
+      GPIOA->MODER |= (3U << (3 * 2));     // PA3 analog
+      ADC1->SQR3 = 3;                      // channel 3 first
+      ADC1->CR2 |= ADC_CR2_ADON;
+      while (1) {
+        ADC1->CR2 |= ADC_CR2_SWSTART;
+        while (!(ADC1->SR & ADC_SR_EOC)) { }
+        value = ADC1->DR;
+        delay_ms(10);
+      }
+    }`;
+
+  it("converts the voltage on PA3", () => {
+    const r = new Runner();
+    r.load(adcRead);
+    r.mcu.analog.PA3 = 1.0;
+    r.step(25, 1e6);
+    expect(r.error).toBeNull();
+    expect(r.mcu.read("ADC1", "DR")).toBe(Math.round((1.0 / 3.3) * 4095));
+    expect(r.mcu.notes.filter((n) => n.id.startsWith("adc"))).toEqual([]);
+  });
+
+  it("uses a real board's reading when one arrives", () => {
+    const r = new Runner();
+    r.load(adcRead);
+    r.mcu.externalAdc[3] = 1234;
+    r.step(25, 1e6);
+    expect(r.mcu.read("ADC1", "DR")).toBe(1234);
+  });
+
+  it("explains SWSTART with the ADC off", () => {
+    const r = run(adcRead.replace("ADC1->CR2 |= ADC_CR2_ADON;", ""), 5);
+    expect(r.mcu.notes.some((n) => n.id === "adc-off")).toBe(true);
+  });
+
+  it("runs the HAL polling version", () => {
+    const r = new Runner();
+    r.load(`
+      ADC_HandleTypeDef hadc1;
+      volatile uint32_t v = 0;
+      int main(void) {
+        HAL_Init();
+        __HAL_RCC_GPIOA_CLK_ENABLE();
+        __HAL_RCC_ADC1_CLK_ENABLE();
+        GPIO_InitTypeDef g = {0};
+        g.Pin = GPIO_PIN_3; g.Mode = GPIO_MODE_ANALOG;
+        HAL_GPIO_Init(GPIOA, &g);
+        hadc1.Instance = ADC1;
+        hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+        hadc1.Init.NbrOfConversion = 1;
+        HAL_ADC_Init(&hadc1);
+        ADC_ChannelConfTypeDef c = {0};
+        c.Channel = ADC_CHANNEL_3; c.Rank = 1; c.SamplingTime = ADC_SAMPLETIME_84CYCLES;
+        HAL_ADC_ConfigChannel(&hadc1, &c);
+        while (1) {
+          HAL_ADC_Start(&hadc1);
+          if (HAL_ADC_PollForConversion(&hadc1, 10) == HAL_OK) v = HAL_ADC_GetValue(&hadc1);
+          HAL_Delay(10);
+        }
+      }`);
+    r.mcu.analog.PA3 = 3.3;
+    r.step(25, 1e6);
+    expect(r.error).toBeNull();
+    expect(r.mcu.read("ADC1", "DR")).toBe(4095);
+  });
+});

@@ -86,6 +86,7 @@ int main(void) {
 
   uint16_t last[GPIO_PORTS] = {0};
   uint32_t last_sent = 0;
+  uint32_t last_adc = 0;
   for (;;) {
     while (rx_tail != rx_head) {
       uint8_t b = rx_buf[rx_tail];
@@ -101,6 +102,13 @@ int main(void) {
     if (changed || ms_ticks - last_sent >= 100u) {
       last_sent = ms_ticks;
       send_inputs();
+    }
+    /* A finished ADC conversion: send the result (channel, value) at most every 10 ms. */
+    if ((REG(ADC1_BASE + 0x00) & (1u << 1)) && ms_ticks - last_adc >= 10u) {
+      uint32_t v = REG(ADC1_BASE + 0x4C);             /* reading DR clears EOC */
+      uint8_t a[3] = {(uint8_t)(REG(ADC1_BASE + 0x34) & 0x1Fu), (uint8_t)v, (uint8_t)(v >> 8)};
+      last_adc = ms_ticks;
+      eda_send_frame(&io, 'A', a, sizeof a);
     }
   }
 }

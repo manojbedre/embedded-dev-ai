@@ -38,6 +38,43 @@ export const HAL_CONSTANTS: Record<string, number> = {
   UART_MODE_TX_RX: 0x0c,
   UART_HWCONTROL_NONE: 0,
   UART_OVERSAMPLING_16: 0,
+  GPIO_AF1_TIM2: 1,
+  GPIO_AF2_TIM3: 2,
+  GPIO_AF2_TIM4: 2,
+  TIM_COUNTERMODE_UP: 0,
+  TIM_CLOCKDIVISION_DIV1: 0,
+  TIM_AUTORELOAD_PRELOAD_DISABLE: 0,
+  TIM_AUTORELOAD_PRELOAD_ENABLE: 0x80,
+  TIM_OCMODE_TIMING: 0,
+  TIM_OCMODE_TOGGLE: 0x30,
+  TIM_OCMODE_PWM1: 0x60,
+  TIM_OCMODE_PWM2: 0x70,
+  TIM_OCPOLARITY_HIGH: 0,
+  TIM_OCPOLARITY_LOW: 2,
+  TIM_OCFAST_DISABLE: 0,
+  TIM_CHANNEL_1: 0,
+  TIM_CHANNEL_2: 4,
+  TIM_CHANNEL_3: 8,
+  TIM_CHANNEL_4: 12,
+  ENABLE: 1,
+  DISABLE: 0,
+  ...Object.fromEntries(Array.from({ length: 19 }, (_, i) => [`ADC_CHANNEL_${i}`, i])),
+  ADC_RESOLUTION_12B: 0,
+  ADC_RESOLUTION_10B: 0x01000000,
+  ADC_RESOLUTION_8B: 0x02000000,
+  ADC_RESOLUTION_6B: 0x03000000,
+  ADC_DATAALIGN_RIGHT: 0,
+  ADC_SOFTWARE_START: 0x0f000001,
+  ADC_CLOCK_SYNC_PCLK_DIV2: 0,
+  ADC_EOC_SINGLE_CONV: 1,
+  ADC_SAMPLETIME_3CYCLES: 0,
+  ADC_SAMPLETIME_15CYCLES: 1,
+  ADC_SAMPLETIME_28CYCLES: 2,
+  ADC_SAMPLETIME_56CYCLES: 3,
+  ADC_SAMPLETIME_84CYCLES: 4,
+  ADC_SAMPLETIME_112CYCLES: 5,
+  ADC_SAMPLETIME_144CYCLES: 6,
+  ADC_SAMPLETIME_480CYCLES: 7,
   HAL_OK: 0,
   HAL_ERROR: 1,
   HAL_BUSY: 2,
@@ -72,6 +109,30 @@ function clockEnable(reg: string, bit: number): Hal {
   };
 }
 
+/** TIM handle (&htim) to the peripheral name in htim.Instance. */
+function timInstance(h: Val, line: number): string {
+  if (!isObj(h)) throw new RuntimeError(line, "Expected &htim, a TIM_HandleTypeDef");
+  const inst = h.f.Instance;
+  if (!inst || typeof inst !== "object" || inst.t !== "periph" || !/^TIM[234]$/.test(inst.name)) {
+    throw new RuntimeError(line, "Set htim.Instance to TIM2, TIM3 or TIM4 first");
+  }
+  return inst.name;
+}
+
+function timChannel(c: number, line: number): number {
+  if (c !== 0 && c !== 4 && c !== 8 && c !== 12) throw new RuntimeError(line, "Use TIM_CHANNEL_1 to TIM_CHANNEL_4");
+  return c / 4 + 1;
+}
+
+function timBaseConfig(rt: Runtime, h: Val, tim: string, line: number) {
+  const init = isObj(h) ? h.f.Init : undefined;
+  const get = (n: string) => (init && isObj(init) ? num(init.f[n] ?? 0, line) : 0);
+  modify(rt, tim, "CR1", 0x80 | 0x70, get("AutoReloadPreload") & 0x80, line);
+  rt.regWrite(tim, "ARR", get("Period"), undefined, line);
+  rt.regWrite(tim, "PSC", get("Prescaler"), undefined, line);
+  rt.regWrite(tim, "EGR", 1, undefined, line);
+}
+
 const HAL: Record<string, Hal> = {
   *HAL_Init() {
     return 0;
@@ -83,6 +144,137 @@ const HAL: Record<string, Hal> = {
     "ABCDEFG".split("").map((p, i) => [`__HAL_RCC_GPIO${p}_CLK_ENABLE`, clockEnable("AHB1ENR", i)]),
   ),
   __HAL_RCC_USART3_CLK_ENABLE: clockEnable("APB1ENR", 18),
+  __HAL_RCC_ADC1_CLK_ENABLE: clockEnable("APB2ENR", 8),
+
+  *HAL_ADC_Init(rt, args, line) {
+    const h = args[0];
+    if (!isObj(h) || !h.f.Instance || typeof h.f.Instance !== "object" || h.f.Instance.t !== "periph" || h.f.Instance.name !== "ADC1") {
+      throw new RuntimeError(line, "Set hadc.Instance = ADC1 before HAL_ADC_Init");
+    }
+    const msp = rt.program.funcs.get("HAL_ADC_MspInit");
+    if (msp) yield* rt.call(msp, [h]);
+    const init = h.f.Init;
+    const get = (n: string) => (init && isObj(init) ? num(init.f[n] ?? 0, line) : 0);
+    modify(rt, "ADC1", "CR1", (3 << 24) | (1 << 8), (get("Resolution") & (3 << 24)) | (get("ScanConvMode") ? 1 << 8 : 0), line);
+    modify(rt, "ADC1", "CR2", (1 << 1) | (1 << 11), (get("ContinuousConvMode") ? 2 : 0) | (get("DataAlign") & (1 << 11)), line);
+    const n = Math.max(1, get("NbrOfConversion"));
+    modify(rt, "ADC1", "SQR1", 0xf << 20, (n - 1) << 20, line);
+    return 0;
+  },
+  *HAL_ADC_MspInit() { return 0; },
+  *HAL_ADC_ConfigChannel(rt, args, line) {
+    const ch = field(args[1], "Channel", line);
+    const rank = field(args[1], "Rank", line) || 1;
+    const smp = field(args[1], "SamplingTime", line) & 7;
+    if (ch < 10) modify(rt, "ADC1", "SMPR2", 7 << (ch * 3), smp << (ch * 3), line);
+    else modify(rt, "ADC1", "SMPR1", 7 << ((ch - 10) * 3), smp << ((ch - 10) * 3), line);
+    if (rank >= 1 && rank <= 6) modify(rt, "ADC1", "SQR3", 0x1f << ((rank - 1) * 5), ch << ((rank - 1) * 5), line);
+    return 0;
+  },
+  *HAL_ADC_Start(rt, _args, line) {
+    modify(rt, "ADC1", "CR2", 0, 1, line);
+    modify(rt, "ADC1", "CR2", 0, 1 << 30, line);
+    return 0;
+  },
+  *HAL_ADC_Stop(rt, _args, line) {
+    modify(rt, "ADC1", "CR2", 1, 0, line);
+    return 0;
+  },
+  *HAL_ADC_PollForConversion(rt, args, line) {
+    const timeout = num(args[1] ?? 0xffffffff, line);
+    const start = rt.mcu.now;
+    while (!(rt.regRead("ADC1", "SR", undefined, line) & 2)) {
+      if (timeout !== 0xffffffff && rt.mcu.now - start > timeout) return 3;
+      yield null;
+    }
+    return 0;
+  },
+  *HAL_ADC_GetValue(rt, _args, line) {
+    return rt.regRead("ADC1", "DR", undefined, line);
+  },
+  __HAL_RCC_TIM2_CLK_ENABLE: clockEnable("APB1ENR", 0),
+  __HAL_RCC_TIM3_CLK_ENABLE: clockEnable("APB1ENR", 1),
+  __HAL_RCC_TIM4_CLK_ENABLE: clockEnable("APB1ENR", 2),
+
+  *HAL_TIM_Base_Init(rt, args, line) {
+    const tim = timInstance(args[0], line);
+    const msp = rt.program.funcs.get("HAL_TIM_Base_MspInit");
+    if (msp) yield* rt.call(msp, [args[0]]);
+    timBaseConfig(rt, args[0], tim, line);
+    return 0;
+  },
+  *HAL_TIM_PWM_Init(rt, args, line) {
+    const tim = timInstance(args[0], line);
+    const msp = rt.program.funcs.get("HAL_TIM_PWM_MspInit") ?? rt.program.funcs.get("HAL_TIM_Base_MspInit");
+    if (msp) yield* rt.call(msp, [args[0]]);
+    timBaseConfig(rt, args[0], tim, line);
+    return 0;
+  },
+  *HAL_TIM_Base_MspInit() { return 0; },
+  *HAL_TIM_PWM_MspInit() { return 0; },
+  *HAL_TIM_Base_Start(rt, args, line) {
+    modify(rt, timInstance(args[0], line), "CR1", 0, 1, line);
+    return 0;
+  },
+  *HAL_TIM_Base_Start_IT(rt, args, line) {
+    const tim = timInstance(args[0], line);
+    modify(rt, tim, "DIER", 0, 1, line);
+    modify(rt, tim, "CR1", 0, 1, line);
+    return 0;
+  },
+  *HAL_TIM_Base_Stop_IT(rt, args, line) {
+    const tim = timInstance(args[0], line);
+    modify(rt, tim, "DIER", 1, 0, line);
+    modify(rt, tim, "CR1", 1, 0, line);
+    return 0;
+  },
+  *HAL_TIM_IRQHandler(rt, args, line) {
+    const tim = timInstance(args[0], line);
+    const sr = rt.regRead(tim, "SR", undefined, line);
+    const dier = rt.regRead(tim, "DIER", undefined, line);
+    if (sr & dier & 1) {
+      rt.regWrite(tim, "SR", ~1 >>> 0, undefined, line);
+      const cb = rt.program.funcs.get("HAL_TIM_PeriodElapsedCallback");
+      if (cb) yield* rt.call(cb, [args[0]]);
+    }
+    return 0;
+  },
+  *HAL_TIM_PWM_ConfigChannel(rt, args, line) {
+    const tim = timInstance(args[0], line);
+    const ch = timChannel(num(args[2], line), line);
+    const mode = field(args[1], "OCMode", line);
+    const pulse = field(args[1], "Pulse", line);
+    const pol = field(args[1], "OCPolarity", line);
+    const reg = ch <= 2 ? "CCMR1" : "CCMR2";
+    const sh = ch % 2 === 1 ? 0 : 8;
+    modify(rt, tim, "CCER", 1 << ((ch - 1) * 4), 0, line);
+    modify(rt, tim, reg, 0xff << sh, (mode | 0x08) << sh, line);
+    modify(rt, tim, "CCER", 2 << ((ch - 1) * 4), (pol & 2) << ((ch - 1) * 4), line);
+    rt.regWrite(tim, `CCR${ch}`, pulse, undefined, line);
+    return 0;
+  },
+  *HAL_TIM_PWM_Start(rt, args, line) {
+    const tim = timInstance(args[0], line);
+    const ch = timChannel(num(args[1], line), line);
+    modify(rt, tim, "CCER", 0, 1 << ((ch - 1) * 4), line);
+    modify(rt, tim, "CR1", 0, 1, line);
+    return 0;
+  },
+  *HAL_TIM_PWM_Stop(rt, args, line) {
+    const tim = timInstance(args[0], line);
+    const ch = timChannel(num(args[1], line), line);
+    modify(rt, tim, "CCER", 1 << ((ch - 1) * 4), 0, line);
+    return 0;
+  },
+  *__HAL_TIM_SET_COMPARE(rt, args, line) {
+    const tim = timInstance(args[0], line);
+    const ch = timChannel(num(args[1], line), line);
+    rt.regWrite(tim, `CCR${ch}`, num(args[2], line), undefined, line);
+    return 0;
+  },
+  *__HAL_TIM_GET_COUNTER(rt, args, line) {
+    return rt.regRead(timInstance(args[0], line), "CNT", undefined, line);
+  },
   __HAL_RCC_SYSCFG_CLK_ENABLE: clockEnable("APB2ENR", 14),
 
   *HAL_GPIO_Init(rt, args, line) {

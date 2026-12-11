@@ -19,7 +19,7 @@
 #include <stdint.h>
 
 #define EDA_SYNC 0xA5
-#define EDA_VERSION 1
+#define EDA_VERSION 2 /* 2: timers TIM2-4 and ADC1, 'A' frames */
 #define EDA_MAX_PAYLOAD 32
 
 typedef struct {
@@ -48,4 +48,7 @@ void eda_send_frame(const eda_io_t *io, uint8_t cmd, const uint8_t *payload, uin
 #define RCC_APB2ENR (RCC_BASE + 0x44u)
 #define GPIO_BASE(i) (0x40020000u + (uint32_t)(i) * 0x400u)
 #define GPIO_PORTS 7u /* A..G */
+#define TIM_BASE(i) (0x40000000u + (uint32_t)(i) * 0x400u) /* TIM2, TIM3, TIM4 */
+#define TIM_COUNT 3u
+#define ADC1_BASE 0x40012000u
 #endif

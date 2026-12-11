@@ -625,6 +625,428 @@ int main(void)
     ],
     tryNext: "Type in the terminal and make the board echo each character back, in capitals.",
   },
+  {
+    slug: "timer-interrupt",
+    title: "Blink with a hardware timer interrupt",
+    level: "Beginner",
+    track: "Timers",
+    minutes: 25,
+    summary: "Set a timer's prescaler and auto-reload so it overflows every 500 ms, then toggle an LED in its interrupt.",
+    goal: "Toggle LD1 (PB0) every 500 ms from the TIM2 interrupt, with no delay loop in main().",
+    realWorld: "Timers keep exact time while the CPU does other work: control loops, sensor sampling, timeouts, RTOS ticks and motor commutation all run from timer interrupts.",
+    steps: [
+      {
+        title: "Turn on the clocks",
+        detail: "TIM2 sits on the APB1 bus, so its clock is bit 0 (TIM2EN) of RCC->APB1ENR. You also need GPIOB for LD1.",
+        code: "RCC->AHB1ENR |= (1 << 1);   // GPIOBEN\nRCC->APB1ENR |= (1 << 0);   // TIM2EN\nGPIOB->MODER = (GPIOB->MODER & ~3U) | 1U;   // PB0 output",
+        ref: { doc: "RM0410", section: "RCC APB1 peripheral clock enable register (RCC_APB1ENR)" },
+      },
+      {
+        title: "Slow the counter down with PSC",
+        detail: "After reset the timer clock is 16 MHz. The prescaler divides it by PSC + 1. With PSC = 15999 the counter ticks 16 000 000 / 16 000 = 1000 times a second, so one tick is 1 ms.",
+        code: "TIM2->PSC = 16000 - 1;   // 1 tick = 1 ms",
+        ref: { doc: "RM0410", section: "TIMx prescaler (TIMx_PSC)" },
+      },
+      {
+        title: "Set the period with ARR",
+        detail: "The counter counts 0, 1, 2 ... ARR, then wraps to 0 and raises an update event. That is ARR + 1 ticks, so for 500 ms set ARR = 499. Then write UG in EGR: PSC only takes effect at an update event, and UG forces one now.",
+        code: "TIM2->ARR = 500 - 1;     // 500 ms\nTIM2->EGR = (1 << 0);    // UG: load PSC now\nTIM2->SR  = 0;           // UG also set UIF; clear it",
+        ref: { doc: "RM0410", section: "TIMx auto-reload register (TIMx_ARR)" },
+      },
+      {
+        title: "Enable the update interrupt and start",
+        detail: "UIE in DIER lets the update event raise an interrupt. TIM2 is IRQ 28 in the NVIC. CEN in CR1 starts the count.",
+        code: "TIM2->DIER |= (1 << 0);        // UIE\nNVIC_EnableIRQ(TIM2_IRQn);\nTIM2->CR1  |= (1 << 0);        // CEN",
+        ref: { doc: "RM0410", section: "TIMx DMA/Interrupt enable register (TIMx_DIER)" },
+      },
+      {
+        title: "Handle it and clear UIF",
+        detail: "The timer sets UIF in SR at every wrap. Unlike EXTI, timer flags clear when you write 0 to them. If you forget, the handler runs again immediately, forever.",
+        code: "void TIM2_IRQHandler(void) {\n  if (TIM2->SR & (1 << 0)) {\n    TIM2->SR &= ~(1U << 0);    // clear UIF\n    GPIOB->ODR ^= (1 << 0);\n  }\n}",
+        ref: { doc: "RM0410", section: "TIMx status register (TIMx_SR)" },
+      },
+    ],
+    hal: `TIM_HandleTypeDef htim2;
+
+void TIM2_IRQHandler(void)
+{
+  HAL_TIM_IRQHandler(&htim2);
+}
+
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  HAL_GPIO_TogglePin(GPIOB, GPIO_PIN_0);
+}
+
+int main(void)
+{
+  HAL_Init();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_TIM2_CLK_ENABLE();
+
+  GPIO_InitTypeDef init = {0};
+  init.Pin  = GPIO_PIN_0;
+  init.Mode = GPIO_MODE_OUTPUT_PP;
+  HAL_GPIO_Init(GPIOB, &init);
+
+  htim2.Instance = TIM2;
+  htim2.Init.Prescaler = 16000 - 1;
+  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim2.Init.Period = 500 - 1;
+  HAL_TIM_Base_Init(&htim2);
+
+  HAL_NVIC_EnableIRQ(TIM2_IRQn);
+  HAL_TIM_Base_Start_IT(&htim2);
+
+  while (1) { }
+}
+`,
+    solution: `#include "stm32f7xx.h"
+
+void TIM2_IRQHandler(void)
+{
+  if (TIM2->SR & (1 << 0)) {      // UIF: the counter wrapped
+    TIM2->SR &= ~(1U << 0);       // clear it by writing 0
+    GPIOB->ODR ^= (1 << 0);       // toggle LD1
+  }
+}
+
+int main(void)
+{
+  RCC->AHB1ENR |= (1 << 1);       // GPIOB
+  RCC->APB1ENR |= (1 << 0);       // TIM2
+  GPIOB->MODER = (GPIOB->MODER & ~3U) | 1U;   // PB0 output
+
+  TIM2->PSC = 16000 - 1;          // 16 MHz / 16000 = 1 kHz, 1 tick = 1 ms
+  TIM2->ARR = 500 - 1;            // wrap every 500 ticks = 500 ms
+  TIM2->EGR = (1 << 0);           // UG: load PSC now
+  TIM2->SR  = 0;                  // UG set UIF too; clear it
+
+  TIM2->DIER |= (1 << 0);         // UIE: interrupt on update
+  NVIC_EnableIRQ(TIM2_IRQn);
+  TIM2->CR1  |= (1 << 0);         // CEN: start counting
+
+  while (1) {
+    // Nothing here. The timer keeps time on its own.
+  }
+}
+`,
+    starter: `#include "stm32f7xx.h"
+
+// Step 5: TIM2_IRQHandler (check UIF, clear it, toggle LD1)
+
+
+int main(void)
+{
+  // Step 1: clocks for GPIOB and TIM2, PB0 as output
+
+  // Step 2: prescaler for a 1 ms tick
+
+  // Step 3: auto-reload for 500 ms, then UG
+
+  // Step 4: UIE, NVIC, CEN
+
+  while (1) { }
+}
+`,
+    mapping: [
+      { hal: "htim2.Init.Prescaler = 15999;\nhtim2.Init.Period = 499;\nHAL_TIM_Base_Init(&htim2);", registers: "TIM2->ARR = 499;\nTIM2->PSC = 15999;\nTIM2->EGR = UG;" },
+      { hal: "HAL_TIM_Base_Start_IT(&htim2);", registers: "TIM2->DIER |= UIE;\nTIM2->CR1 |= CEN;" },
+      { hal: "HAL_TIM_IRQHandler(&htim2);", registers: "if (TIM2->SR & UIF) {\n  TIM2->SR = ~UIF;\n  HAL_TIM_PeriodElapsedCallback(&htim2);\n}" },
+    ],
+    checks: [
+      { id: "period", label: "TIM2 is running with a 500 ms period", test: (r) => Math.abs(r.mcu.timerPeriodMs("TIM2") - 500) < 1 },
+      { id: "nvic", label: "TIM2 interrupt is enabled in the NVIC", test: (r) => r.mcu.irqEnabled(28) },
+      { id: "isr", label: "TIM2_IRQHandler ran", test: (r) => r.isrCount > 0 },
+      {
+        id: "blink", label: "LD1 toggles every 500 ms",
+        test: (r) => {
+          const tr = r.mcu.traces.PB0.filter((p) => p.t > 0);
+          if (tr.length < 2) return false;
+          const gap = tr[tr.length - 1].t - tr[tr.length - 2].t;
+          return Math.abs(gap - 500) < 2;
+        },
+      },
+      { id: "regs", label: "Done with registers only, no HAL calls", test: (r, code, p) => p.has("blink") && usesRegistersOnly(code) },
+    ],
+    tryNext: "Use TIM3 as a second timer at 125 ms for LD2, so two LEDs blink at different rates with an empty main().",
+  },
+  {
+    slug: "pwm-dimming",
+    title: "Dim an LED with PWM",
+    level: "Beginner",
+    track: "Timers",
+    minutes: 30,
+    summary: "Connect a timer channel to a pin through its alternate function and set the duty cycle to control brightness.",
+    goal: "Make LD1 (PB0) glow at about 25% brightness using TIM3 channel 3 in PWM mode.",
+    realWorld: "PWM sets motor speed, LED brightness, servo angle, heater power and buck converter output: anything where you control the average of a fast on/off signal.",
+    steps: [
+      {
+        title: "Find which timer reaches the pin",
+        detail: "A pin can only be driven by the timer channels wired to it. The datasheet's alternate function table shows PB0 can be TIM3_CH3 on AF2. So LD1 can be dimmed by TIM3 channel 3.",
+        ref: { doc: "DS11532", section: "Alternate function mapping, port B" },
+      },
+      {
+        title: "Clocks, and hand the pin to the timer",
+        detail: "Set PB0 to alternate function mode (MODER = 10), then choose AF2 in AFR[0] bits 3:0. Now the timer, not ODR, drives the pin.",
+        code: "RCC->AHB1ENR |= (1 << 1);   // GPIOB\nRCC->APB1ENR |= (1 << 1);   // TIM3\nGPIOB->MODER  = (GPIOB->MODER & ~3U) | 2U;     // PB0 AF mode\nGPIOB->AFR[0] = (GPIOB->AFR[0] & ~0xFU) | 2U;  // AF2 = TIM3_CH3",
+        ref: { doc: "RM0410", section: "GPIO alternate function low register (GPIOx_AFRL)" },
+      },
+      {
+        title: "Pick the PWM frequency",
+        detail: "Frequency = 16 MHz / (PSC + 1) / (ARR + 1). PSC = 15 gives a 1 MHz count, and ARR = 999 gives 1000 steps, so the PWM runs at 1 kHz. That is far too fast to see flicker.",
+        code: "TIM3->PSC = 16 - 1;     // 1 MHz\nTIM3->ARR = 1000 - 1;   // 1 kHz, 1000 brightness steps",
+        ref: { doc: "RM0410", section: "PWM mode" },
+      },
+      {
+        title: "Set PWM mode 1 and the duty cycle",
+        detail: "In PWM mode 1 (OC3M = 110 in CCMR2 bits 6:4) the output is high while CNT < CCR3. So CCR3 = 250 out of 1000 means high 25% of the time. OC3PE makes new CCR3 values apply cleanly at the next period.",
+        code: "TIM3->CCMR2 &= ~(7U << 4);\nTIM3->CCMR2 |= (6U << 4) | (1U << 3);   // OC3M = PWM1, OC3PE\nTIM3->CCR3   = 250;                     // 25 %",
+        ref: { doc: "RM0410", section: "TIMx capture/compare mode register 2 (TIMx_CCMR2)" },
+      },
+      {
+        title: "Enable the output and start",
+        detail: "CC3E in CCER connects channel 3 to its pin. Then UG loads the settings and CEN starts the counter.",
+        code: "TIM3->CCER |= (1 << 8);   // CC3E\nTIM3->EGR  = (1 << 0);    // UG\nTIM3->CR1  |= (1 << 0);   // CEN",
+        ref: { doc: "RM0410", section: "TIMx capture/compare enable register (TIMx_CCER)" },
+      },
+    ],
+    hal: `TIM_HandleTypeDef htim3;
+
+int main(void)
+{
+  HAL_Init();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_TIM3_CLK_ENABLE();
+
+  GPIO_InitTypeDef init = {0};
+  init.Pin = GPIO_PIN_0;
+  init.Mode = GPIO_MODE_AF_PP;
+  init.Alternate = GPIO_AF2_TIM3;
+  HAL_GPIO_Init(GPIOB, &init);
+
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 16 - 1;
+  htim3.Init.Period = 1000 - 1;
+  HAL_TIM_PWM_Init(&htim3);
+
+  TIM_OC_InitTypeDef oc = {0};
+  oc.OCMode = TIM_OCMODE_PWM1;
+  oc.Pulse = 250;
+  oc.OCPolarity = TIM_OCPOLARITY_HIGH;
+  HAL_TIM_PWM_ConfigChannel(&htim3, &oc, TIM_CHANNEL_3);
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3);
+
+  while (1) { }
+}
+`,
+    solution: `#include "stm32f7xx.h"
+
+int main(void)
+{
+  RCC->AHB1ENR |= (1 << 1);                       // GPIOB
+  RCC->APB1ENR |= (1 << 1);                       // TIM3
+
+  GPIOB->MODER  = (GPIOB->MODER & ~3U) | 2U;      // PB0 alternate function
+  GPIOB->AFR[0] = (GPIOB->AFR[0] & ~0xFU) | 2U;   // AF2 = TIM3_CH3
+
+  TIM3->PSC = 16 - 1;                             // 1 MHz count
+  TIM3->ARR = 1000 - 1;                           // 1 kHz PWM
+
+  TIM3->CCMR2 &= ~(7U << 4);
+  TIM3->CCMR2 |= (6U << 4) | (1U << 3);           // OC3M = PWM mode 1, preload
+  TIM3->CCR3 = 250;                               // 25 % duty
+
+  TIM3->CCER |= (1 << 8);                         // CC3E: output on
+  TIM3->EGR = (1 << 0);                           // UG: load everything
+  TIM3->CR1 |= (1 << 0);                          // CEN: start
+
+  while (1) { }
+}
+`,
+    starter: `#include "stm32f7xx.h"
+
+int main(void)
+{
+  // Step 2: clocks for GPIOB and TIM3, PB0 to AF2
+
+  // Step 3: PSC and ARR for 1 kHz
+
+  // Step 4: PWM mode 1 on channel 3, CCR3 for 25 %
+
+  // Step 5: CC3E, UG, CEN
+
+  while (1) { }
+}
+`,
+    mapping: [
+      { hal: "init.Mode = GPIO_MODE_AF_PP;\ninit.Alternate = GPIO_AF2_TIM3;", registers: "GPIOB->MODER bits 1:0 = 10;\nGPIOB->AFR[0] bits 3:0 = 2;" },
+      { hal: "HAL_TIM_PWM_ConfigChannel(&htim3, &oc, TIM_CHANNEL_3);", registers: "TIM3->CCMR2 OC3M = 110, OC3PE = 1;\nTIM3->CCR3 = oc.Pulse;" },
+      { hal: "HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3);", registers: "TIM3->CCER |= CC3E;\nTIM3->CR1 |= CEN;" },
+      { hal: "__HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, x);", registers: "TIM3->CCR3 = x;" },
+    ],
+    checks: [
+      { id: "af", label: "PB0 is handed to TIM3 (alternate function 2)", test: (r) => r.mcu.pinMode("B", 0) === 2 && (r.mcu.snapshot()["GPIOB.AFR[0]"] & 0xf) === 2 },
+      { id: "fast", label: "PWM is fast enough not to flicker (over 100 Hz)", test: (r) => r.mcu.timerPeriodMs("TIM3") < 10 },
+      { id: "dim", label: "LD1 glows dimmed, between 5% and 60%", test: (r) => { const b = r.mcu.ledBrightness("LD1"); return b > 0.05 && b < 0.6; } },
+      { id: "regs", label: "Done with registers only, no HAL calls", test: (r, code, p) => p.has("dim") && usesRegistersOnly(code) },
+    ],
+    tryNext: "Make LD1 breathe: in a loop, raise CCR3 from 0 to 999 and back with a short delay at each step.",
+  },
+  {
+    slug: "adc-read",
+    title: "Read a voltage with the ADC",
+    level: "Beginner",
+    track: "ADC",
+    minutes: 30,
+    summary: "Put a pin in analog mode, pick an ADC channel, start a conversion and read the result.",
+    goal: "Read the voltage on header pin A0 (PA3) and show it as a bar graph: LD1 above 1000, LD2 above 2000 and LD3 above 3000 (out of 4095).",
+    realWorld: "Potentiometers, light and temperature sensors, battery voltage and current-sense resistors all reach the MCU as a voltage that the ADC turns into a number.",
+    steps: [
+      {
+        title: "Find the channel for the pin",
+        detail: "Header pin A0 on the NUCLEO-F767ZI is PA3, which is ADC1 input channel 3 (ADC123_IN3). On the board, connect a potentiometer's middle leg to A0 and its outer legs to 3V3 and GND. In the simulator, turn the A0 knob under the board.",
+        ref: { doc: "UM1974", section: "ST Zio connectors (Arduino Uno V3)" },
+      },
+      {
+        title: "Clocks and analog mode",
+        detail: "ADC1 is on APB2, bit 8 of RCC->APB2ENR. Set PA3 to analog mode (MODER = 11) so the digital input circuitry lets go of the pin.",
+        code: "RCC->AHB1ENR |= (1 << 0);          // GPIOA\nRCC->AHB1ENR |= (1 << 1);          // GPIOB for the LEDs\nRCC->APB2ENR |= (1 << 8);          // ADC1\nGPIOA->MODER |= (3U << (3 * 2));   // PA3 analog",
+        ref: { doc: "RM0410", section: "RCC APB2 peripheral clock enable register (RCC_APB2ENR)" },
+      },
+      {
+        title: "Choose the channel and sample time",
+        detail: "The regular sequence decides which channels are converted. With one conversion (SQR1 L = 0), SQR3 bits 4:0 hold the channel. A longer sample time (SMPR2) gives a steadier reading from a high-impedance source like a potentiometer.",
+        code: "ADC1->SQR1 = 0;                  // 1 conversion\nADC1->SQR3 = 3;                  // first conversion = channel 3\nADC1->SMPR2 |= (4U << (3 * 3));  // channel 3: 84 cycles",
+        ref: { doc: "RM0410", section: "ADC regular sequence register 3 (ADC_SQR3)" },
+      },
+      {
+        title: "Switch the ADC on",
+        detail: "ADON in CR2 powers the converter. It needs a few microseconds to settle before the first conversion.",
+        code: "ADC1->CR2 |= (1 << 0);   // ADON",
+        ref: { doc: "RM0410", section: "ADC control register 2 (ADC_CR2)" },
+      },
+      {
+        title: "Start, wait for EOC, read DR",
+        detail: "Writing SWSTART starts one conversion. When it finishes, EOC in SR goes to 1. Reading DR gives the 12-bit result (0 = 0 V, 4095 = 3.3 V) and clears EOC.",
+        code: "ADC1->CR2 |= (1 << 30);              // SWSTART\nwhile (!(ADC1->SR & (1 << 1))) { }   // wait for EOC\nuint32_t value = ADC1->DR;",
+        ref: { doc: "RM0410", section: "ADC status register (ADC_SR)" },
+      },
+    ],
+    hal: `ADC_HandleTypeDef hadc1;
+
+int main(void)
+{
+  HAL_Init();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_ADC1_CLK_ENABLE();
+
+  GPIO_InitTypeDef init = {0};
+  init.Pin = GPIO_PIN_3;
+  init.Mode = GPIO_MODE_ANALOG;
+  HAL_GPIO_Init(GPIOA, &init);
+
+  init.Pin = GPIO_PIN_0 | GPIO_PIN_7 | GPIO_PIN_14;
+  init.Mode = GPIO_MODE_OUTPUT_PP;
+  HAL_GPIO_Init(GPIOB, &init);
+
+  hadc1.Instance = ADC1;
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+  hadc1.Init.ContinuousConvMode = DISABLE;
+  hadc1.Init.NbrOfConversion = 1;
+  HAL_ADC_Init(&hadc1);
+
+  ADC_ChannelConfTypeDef ch = {0};
+  ch.Channel = ADC_CHANNEL_3;
+  ch.Rank = 1;
+  ch.SamplingTime = ADC_SAMPLETIME_84CYCLES;
+  HAL_ADC_ConfigChannel(&hadc1, &ch);
+
+  while (1) {
+    HAL_ADC_Start(&hadc1);
+    HAL_ADC_PollForConversion(&hadc1, 10);
+    uint32_t value = HAL_ADC_GetValue(&hadc1);
+
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0,  value > 1000);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7,  value > 2000);
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, value > 3000);
+    HAL_Delay(20);
+  }
+}
+`,
+    solution: `#include "stm32f7xx.h"
+
+int main(void)
+{
+  RCC->AHB1ENR |= (1 << 0) | (1 << 1);   // GPIOA, GPIOB
+  RCC->APB2ENR |= (1 << 8);              // ADC1
+
+  GPIOA->MODER |= (3U << (3 * 2));       // PA3 (A0) analog
+  GPIOB->MODER = (GPIOB->MODER & ~((3U << 0) | (3U << 14) | (3U << 28)))
+               | (1U << 0) | (1U << 14) | (1U << 28);   // LD1, LD2, LD3 outputs
+
+  ADC1->SQR1 = 0;                        // one conversion
+  ADC1->SQR3 = 3;                        // channel 3 = PA3
+  ADC1->SMPR2 |= (4U << (3 * 3));        // 84-cycle sample time
+  ADC1->CR2 |= (1 << 0);                 // ADON
+
+  while (1) {
+    ADC1->CR2 |= (1 << 30);              // SWSTART
+    while (!(ADC1->SR & (1 << 1))) { }   // wait for EOC
+    uint32_t value = ADC1->DR;           // 0..4095, clears EOC
+
+    uint32_t on = 0;
+    if (value > 1000) on |= (1 << 0);
+    if (value > 2000) on |= (1 << 7);
+    if (value > 3000) on |= (1 << 14);
+    GPIOB->BSRR = on | (((1 << 0) | (1 << 7) | (1 << 14)) & ~on) << 16;
+
+    delay_ms(20);
+  }
+}
+`,
+    starter: `#include "stm32f7xx.h"
+
+int main(void)
+{
+  // Step 2: clocks for GPIOA, GPIOB and ADC1; PA3 analog; LEDs as outputs
+
+  // Step 3: one conversion of channel 3, 84-cycle sample time
+
+  // Step 4: ADON
+
+  while (1) {
+    // Step 5: SWSTART, wait for EOC, read DR
+
+    // Bar graph: LD1 > 1000, LD2 > 2000, LD3 > 3000
+
+    delay_ms(20);
+  }
+}
+`,
+    mapping: [
+      { hal: "init.Mode = GPIO_MODE_ANALOG;", registers: "GPIOA->MODER bits 7:6 = 11;" },
+      { hal: "HAL_ADC_ConfigChannel(&hadc1, &ch);", registers: "ADC1->SMPR2 channel 3 = 100;\nADC1->SQR3 SQ1 = 3;" },
+      { hal: "HAL_ADC_Start(&hadc1);", registers: "ADC1->CR2 |= ADON;\nADC1->CR2 |= SWSTART;" },
+      { hal: "HAL_ADC_PollForConversion(&hadc1, 10);\nHAL_ADC_GetValue(&hadc1);", registers: "while (!(ADC1->SR & EOC)) { }\nvalue = ADC1->DR;" },
+    ],
+    checks: [
+      { id: "analog", label: "PA3 is in analog mode", test: (r) => r.mcu.pinMode("A", 3) === 3 },
+      { id: "chan", label: "ADC1 converts channel 3", test: (r) => (r.mcu.snapshot()["ADC1.SQR3"] & 0x1f) === 3 && (r.mcu.snapshot()["ADC1.CR2"] & 1) === 1 },
+      { id: "read", label: "A conversion result was read", test: (r) => r.mcu.snapshot()["ADC1.DR"] > 0 },
+      {
+        id: "bar", label: "The LEDs show the A0 level as a bar graph",
+        test: (r) => {
+          const v = r.mcu.adcRaw(3);
+          if (Math.min(Math.abs(v - 1000), Math.abs(v - 2000), Math.abs(v - 3000)) < 40) return false;
+          return r.mcu.ledOn("LD1") === v > 1000 && r.mcu.ledOn("LD2") === v > 2000 && r.mcu.ledOn("LD3") === v > 3000;
+        },
+      },
+      { id: "regs", label: "Done with registers only, no HAL calls", test: (r, code, p) => p.has("bar") && usesRegistersOnly(code) },
+    ],
+    tryNext: "Combine it with the PWM lesson: set TIM3->CCR3 from the ADC value so the A0 knob controls LD1's brightness.",
+  },
 ];
 
 export const lessonBySlug = (slug: string) => LESSONS.find((l) => l.slug === slug);

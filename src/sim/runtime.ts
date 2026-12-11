@@ -485,7 +485,7 @@ export class Runner {
               throw new RuntimeError(0, `Interrupt ${irq} fired but there is no ${name}() in your code. On a real chip the CPU jumps to Default_Handler and hangs.`);
             }
             if (++this.stormCount > 500) {
-              throw new RuntimeError(handler.line, `${name} keeps firing without main() getting a turn. The pending flag is probably never cleared (for EXTI write 1 to EXTI->PR).`);
+              throw new RuntimeError(handler.line, `${name} keeps firing without main() getting a turn. The pending flag is probably never cleared (for EXTI write 1 to EXTI->PR, for a timer write 0 to TIMx->SR bit UIF, for the ADC read ADC1->DR).`);
             }
             this.isrCount++;
             this.isr = (function* () {
@@ -502,7 +502,7 @@ export class Runner {
         const inIsr = this.isr !== null;
         const wait = inIsr ? this.isrWait : this.mainWait;
         if (wait > this.mcu.now) {
-          this.mcu.advance(Math.min(wait, target));
+          this.mcu.advance(Math.min(wait, target, this.mcu.nextEvent()));
           continue;
         }
         const gen = inIsr ? this.isr! : this.main;

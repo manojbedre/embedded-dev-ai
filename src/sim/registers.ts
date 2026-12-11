@@ -24,7 +24,7 @@ export interface RegisterDef {
 export interface PeripheralDef {
   name: string;
   base: number;
-  kind: "RCC" | "GPIO" | "SYSCFG" | "EXTI" | "NVIC" | "USART";
+  kind: "RCC" | "GPIO" | "SYSCFG" | "EXTI" | "NVIC" | "USART" | "TIM" | "ADC";
   /** Which RCC enable register and bit gate this peripheral's clock. */
   clock?: { reg: "AHB1ENR" | "APB1ENR" | "APB2ENR"; bit: number };
   registers: RegisterDef[];
@@ -91,6 +91,64 @@ function gpioRegisters(port: string): RegisterDef[] {
 
 const ports = ["A", "B", "C", "D", "E", "F", "G"] as const;
 
+/** General-purpose timer registers (TIM2 to TIM5 share this layout). TIM2 is 32-bit, TIM3 and TIM4 are 16-bit. */
+function timRegisters(bits32: boolean): RegisterDef[] {
+  const top = bits32 ? 0xffffffff : 0xffff;
+  const ccmr = (a: number, b: number): FieldDef[] => [
+    { name: `CC${a}S`, hi: 1, lo: 0, desc: `Channel ${a} direction: 00 output` },
+    { name: `OC${a}PE`, hi: 3, lo: 3, desc: `Channel ${a} compare preload enable` },
+    { name: `OC${a}M`, hi: 6, lo: 4, desc: `Channel ${a} output mode: 110 PWM mode 1, 111 PWM mode 2, 011 toggle` },
+    { name: `CC${b}S`, hi: 9, lo: 8, desc: `Channel ${b} direction: 00 output` },
+    { name: `OC${b}PE`, hi: 11, lo: 11, desc: `Channel ${b} compare preload enable` },
+    { name: `OC${b}M`, hi: 14, lo: 12, desc: `Channel ${b} output mode: 110 PWM mode 1, 111 PWM mode 2, 011 toggle` },
+  ];
+  return [
+    {
+      name: "CR1", offset: 0x00, reset: 0, access: "rw", desc: "Control register 1",
+      fields: [
+        { name: "CEN", hi: 0, lo: 0, desc: "Counter enable: 1 starts counting" },
+        { name: "UDIS", hi: 1, lo: 1, desc: "Update disable" },
+        { name: "URS", hi: 2, lo: 2, desc: "Update request source" },
+        { name: "OPM", hi: 3, lo: 3, desc: "One-pulse mode" },
+        { name: "DIR", hi: 4, lo: 4, desc: "Direction: 0 up, 1 down" },
+        { name: "ARPE", hi: 7, lo: 7, desc: "Auto-reload preload enable" },
+      ],
+    },
+    {
+      name: "DIER", offset: 0x0c, reset: 0, access: "rw", desc: "DMA and interrupt enable",
+      fields: [
+        { name: "UIE", hi: 0, lo: 0, desc: "Update interrupt enable: interrupt each time the counter wraps" },
+        ...[1, 2, 3, 4].map((c) => ({ name: `CC${c}IE`, hi: c, lo: c, desc: `Channel ${c} compare interrupt enable` })),
+      ],
+    },
+    {
+      name: "SR", offset: 0x10, reset: 0, access: "rw", desc: "Status flags. Hardware sets them; clear one by writing 0 to its bit",
+      fields: [
+        { name: "UIF", hi: 0, lo: 0, desc: "Update interrupt flag: the counter wrapped" },
+        ...[1, 2, 3, 4].map((c) => ({ name: `CC${c}IF`, hi: c, lo: c, desc: `Channel ${c} compare match flag` })),
+      ],
+    },
+    { name: "EGR", offset: 0x14, reset: 0, access: "w", desc: "Event generation: write UG = 1 to reload PSC and ARR and restart the count", fields: [{ name: "UG", hi: 0, lo: 0, desc: "Update generation" }] },
+    { name: "CCMR1", offset: 0x18, reset: 0, access: "rw", desc: "Capture/compare mode for channels 1 and 2", fields: ccmr(1, 2) },
+    { name: "CCMR2", offset: 0x1c, reset: 0, access: "rw", desc: "Capture/compare mode for channels 3 and 4", fields: ccmr(3, 4) },
+    {
+      name: "CCER", offset: 0x20, reset: 0, access: "rw", desc: "Capture/compare enable: turns each channel's output on",
+      fields: [1, 2, 3, 4].flatMap((c) => [
+        { name: `CC${c}E`, hi: (c - 1) * 4, lo: (c - 1) * 4, desc: `Channel ${c} output enable` },
+        { name: `CC${c}P`, hi: (c - 1) * 4 + 1, lo: (c - 1) * 4 + 1, desc: `Channel ${c} polarity: 0 active high` },
+      ]),
+    },
+    { name: "CNT", offset: 0x24, reset: 0, access: "rw", desc: "The counter itself", fields: [{ name: "CNT", hi: bits32 ? 31 : 15, lo: 0, desc: "Counter value" }] },
+    { name: "PSC", offset: 0x28, reset: 0, access: "rw", desc: "Prescaler: the counter ticks at timer clock / (PSC + 1). The timer clock is 16 MHz after reset", fields: [{ name: "PSC", hi: 15, lo: 0, desc: "Prescaler value" }] },
+    { name: "ARR", offset: 0x2c, reset: top, access: "rw", desc: "Auto-reload: the counter counts 0..ARR, then wraps and raises an update", fields: [{ name: "ARR", hi: bits32 ? 31 : 15, lo: 0, desc: "Auto-reload value" }] },
+    ...[1, 2, 3, 4].map((c): RegisterDef => ({
+      name: `CCR${c}`, offset: 0x34 + (c - 1) * 4, reset: 0, access: "rw",
+      desc: `Channel ${c} compare value. In PWM mode 1 the output is high while CNT < CCR${c}`,
+      fields: [{ name: `CCR${c}`, hi: bits32 ? 31 : 15, lo: 0, desc: "Compare value" }],
+    })),
+  ];
+}
+
 export const PERIPHERALS: PeripheralDef[] = [
   {
     name: "RCC", base: 0x40023800, kind: "RCC",
@@ -107,6 +165,9 @@ export const PERIPHERALS: PeripheralDef[] = [
         name: "APB1ENR", offset: 0x40, reset: 0, access: "rw",
         desc: "APB1 peripheral clock enable (USART2-3, UART4-5, I2C, timers 2-7)",
         fields: [
+          { name: "TIM2EN", hi: 0, lo: 0, desc: "TIM2 clock enable" },
+          { name: "TIM3EN", hi: 1, lo: 1, desc: "TIM3 clock enable" },
+          { name: "TIM4EN", hi: 2, lo: 2, desc: "TIM4 clock enable" },
           { name: "USART2EN", hi: 17, lo: 17, desc: "USART2 clock enable" },
           { name: "USART3EN", hi: 18, lo: 18, desc: "USART3 clock enable" },
         ],
@@ -114,7 +175,10 @@ export const PERIPHERALS: PeripheralDef[] = [
       {
         name: "APB2ENR", offset: 0x44, reset: 0, access: "rw",
         desc: "APB2 peripheral clock enable (USART1/6, SPI1, SYSCFG, timers 1/8)",
-        fields: [{ name: "SYSCFGEN", hi: 14, lo: 14, desc: "SYSCFG clock enable" }],
+        fields: [
+          { name: "ADC1EN", hi: 8, lo: 8, desc: "ADC1 clock enable" },
+          { name: "SYSCFGEN", hi: 14, lo: 14, desc: "SYSCFG clock enable" },
+        ],
       },
     ],
   },
@@ -150,6 +214,48 @@ export const PERIPHERALS: PeripheralDef[] = [
     registers: [
       { name: "ISER", offset: 0x00, reset: 0, access: "rw", count: 8, desc: "Interrupt set-enable: write 1 to enable IRQ (32 per register)", fields: bitFields("SETENA", 32, 1, (i) => `IRQ ${i} (+32 per index) enable`) },
       { name: "ICER", offset: 0x80, reset: 0, access: "rw", count: 8, desc: "Interrupt clear-enable: write 1 to disable IRQ", fields: bitFields("CLRENA", 32, 1, (i) => `IRQ ${i} (+32 per index) disable`) },
+    ],
+  },
+  ...(["TIM2", "TIM3", "TIM4"] as const).map((name, i): PeripheralDef => ({
+    name, base: 0x40000000 + i * 0x400, kind: "TIM",
+    clock: { reg: "APB1ENR", bit: i },
+    registers: timRegisters(name === "TIM2"),
+  })),
+  {
+    name: "ADC1", base: 0x40012000, kind: "ADC",
+    clock: { reg: "APB2ENR", bit: 8 },
+    registers: [
+      {
+        name: "SR", offset: 0x00, reset: 0, access: "rw", desc: "Status flags. Clear one by writing 0; reading DR also clears EOC",
+        fields: [
+          { name: "EOC", hi: 1, lo: 1, desc: "End of conversion: a result is waiting in DR" },
+          { name: "STRT", hi: 4, lo: 4, desc: "A regular conversion has started" },
+          { name: "OVR", hi: 5, lo: 5, desc: "Overrun: a result was lost because DR was not read in time" },
+        ],
+      },
+      {
+        name: "CR1", offset: 0x04, reset: 0, access: "rw", desc: "Control register 1",
+        fields: [
+          { name: "EOCIE", hi: 5, lo: 5, desc: "Interrupt when EOC is set" },
+          { name: "SCAN", hi: 8, lo: 8, desc: "Scan mode: convert every channel in the sequence" },
+          { name: "RES", hi: 25, lo: 24, desc: "Resolution: 00 12-bit, 01 10-bit, 10 8-bit, 11 6-bit" },
+        ],
+      },
+      {
+        name: "CR2", offset: 0x08, reset: 0, access: "rw", desc: "Control register 2",
+        fields: [
+          { name: "ADON", hi: 0, lo: 0, desc: "ADC on" },
+          { name: "CONT", hi: 1, lo: 1, desc: "Continuous: start the next conversion as soon as one ends" },
+          { name: "ALIGN", hi: 11, lo: 11, desc: "Data alignment: 0 right" },
+          { name: "SWSTART", hi: 30, lo: 30, desc: "Start a regular conversion (cleared by hardware)" },
+        ],
+      },
+      { name: "SMPR1", offset: 0x0c, reset: 0, access: "rw", desc: "Sample time for channels 10 to 18, 3 bits each", fields: bitFields("SMP1", 9, 3, (i) => `Channel ${i + 10} sample time`) },
+      { name: "SMPR2", offset: 0x10, reset: 0, access: "rw", desc: "Sample time for channels 0 to 9, 3 bits each: 000 = 3 cycles ... 111 = 480 cycles", fields: bitFields("SMP", 10, 3, (i) => `Channel ${i} sample time`) },
+      { name: "SQR1", offset: 0x2c, reset: 0, access: "rw", desc: "Regular sequence: L (bits 23:20) is the number of conversions minus 1", fields: [{ name: "L", hi: 23, lo: 20, desc: "Sequence length - 1" }] },
+      { name: "SQR2", offset: 0x30, reset: 0, access: "rw", desc: "Regular sequence: conversions 7 to 12", fields: [] },
+      { name: "SQR3", offset: 0x34, reset: 0, access: "rw", desc: "Regular sequence: SQ1 (bits 4:0) is the first channel converted", fields: bitFields("SQ", 6, 5, (i) => `Conversion ${i + 1} channel`) },
+      { name: "DR", offset: 0x4c, reset: 0, access: "r", desc: "Conversion result. Reading it clears EOC", fields: [{ name: "DATA", hi: 15, lo: 0, desc: "Result" }] },
     ],
   },
   {
@@ -206,7 +312,11 @@ export const IRQN: Record<string, number> = {
   EXTI2_IRQn: 8,
   EXTI3_IRQn: 9,
   EXTI4_IRQn: 10,
+  ADC_IRQn: 18,
   EXTI9_5_IRQn: 23,
+  TIM2_IRQn: 28,
+  TIM3_IRQn: 29,
+  TIM4_IRQn: 30,
   USART3_IRQn: 39,
   EXTI15_10_IRQn: 40,
 };
@@ -217,10 +327,48 @@ export const IRQ_HANDLER: Record<number, string> = {
   8: "EXTI2_IRQHandler",
   9: "EXTI3_IRQHandler",
   10: "EXTI4_IRQHandler",
+  18: "ADC_IRQHandler",
   23: "EXTI9_5_IRQHandler",
+  28: "TIM2_IRQHandler",
+  29: "TIM3_IRQHandler",
+  30: "TIM4_IRQHandler",
   39: "USART3_IRQHandler",
   40: "EXTI15_10_IRQHandler",
 };
+
+/** Pins that can carry a timer channel, with the alternate function number that connects them (DS11532 table 13). */
+export const TIMER_PINS: { port: string; pin: number; af: number; tim: string; ch: number }[] = [
+  { port: "A", pin: 0, af: 1, tim: "TIM2", ch: 1 },
+  { port: "A", pin: 5, af: 1, tim: "TIM2", ch: 1 },
+  { port: "B", pin: 3, af: 1, tim: "TIM2", ch: 2 },
+  { port: "B", pin: 10, af: 1, tim: "TIM2", ch: 3 },
+  { port: "B", pin: 11, af: 1, tim: "TIM2", ch: 4 },
+  { port: "A", pin: 6, af: 2, tim: "TIM3", ch: 1 },
+  { port: "B", pin: 4, af: 2, tim: "TIM3", ch: 1 },
+  { port: "B", pin: 5, af: 2, tim: "TIM3", ch: 2 },
+  { port: "B", pin: 0, af: 2, tim: "TIM3", ch: 3 },
+  { port: "B", pin: 1, af: 2, tim: "TIM3", ch: 4 },
+  { port: "B", pin: 6, af: 2, tim: "TIM4", ch: 1 },
+  { port: "B", pin: 7, af: 2, tim: "TIM4", ch: 2 },
+  { port: "B", pin: 8, af: 2, tim: "TIM4", ch: 3 },
+  { port: "B", pin: 9, af: 2, tim: "TIM4", ch: 4 },
+  { port: "D", pin: 12, af: 2, tim: "TIM4", ch: 1 },
+  { port: "D", pin: 13, af: 2, tim: "TIM4", ch: 2 },
+  { port: "D", pin: 14, af: 2, tim: "TIM4", ch: 3 },
+  { port: "D", pin: 15, af: 2, tim: "TIM4", ch: 4 },
+];
+
+/** ADC1 input channels and their pins. A0, A1 and A2 are the Arduino header names on the NUCLEO-F767ZI (UM1974). */
+export const ADC_PINS: { ch: number; port: string; pin: number; header?: string }[] = [
+  { ch: 0, port: "A", pin: 0 },
+  { ch: 3, port: "A", pin: 3, header: "A0" },
+  { ch: 4, port: "A", pin: 4 },
+  { ch: 5, port: "A", pin: 5 },
+  { ch: 6, port: "A", pin: 6 },
+  { ch: 9, port: "B", pin: 1 },
+  { ch: 10, port: "C", pin: 0, header: "A1" },
+  { ch: 13, port: "C", pin: 3, header: "A2" },
+];
 
 export function extiIrqForLine(line: number): number {
   if (line <= 4) return 6 + line;
@@ -232,6 +380,37 @@ export function extiIrqForLine(line: number): number {
 export const CMSIS_MACROS: Record<string, number> = {
   ...Object.fromEntries(ports.map((p, i) => [`RCC_AHB1ENR_GPIO${p}EN`, 1 << i])),
   RCC_APB1ENR_USART3EN: 1 << 18,
+  RCC_APB1ENR_TIM2EN: 1 << 0,
+  RCC_APB1ENR_TIM3EN: 1 << 1,
+  RCC_APB1ENR_TIM4EN: 1 << 2,
+  RCC_APB2ENR_ADC1EN: 1 << 8,
+  ADC_SR_EOC: 1 << 1,
+  ADC_SR_OVR: 1 << 5,
+  ADC_CR1_EOCIE: 1 << 5,
+  ADC_CR2_ADON: 1 << 0,
+  ADC_CR2_CONT: 1 << 1,
+  ADC_CR2_SWSTART: 1 << 30,
+  TIM_CR1_CEN: 1 << 0,
+  TIM_CR1_ARPE: 1 << 7,
+  TIM_DIER_UIE: 1 << 0,
+  TIM_SR_UIF: 1 << 0,
+  TIM_EGR_UG: 1 << 0,
+  TIM_CCMR1_OC1M_1: 1 << 5,
+  TIM_CCMR1_OC1M_2: 1 << 6,
+  TIM_CCMR1_OC1PE: 1 << 3,
+  TIM_CCMR1_OC2M_1: 1 << 13,
+  TIM_CCMR1_OC2M_2: 1 << 14,
+  TIM_CCMR1_OC2PE: 1 << 11,
+  TIM_CCMR2_OC3M_1: 1 << 5,
+  TIM_CCMR2_OC3M_2: 1 << 6,
+  TIM_CCMR2_OC3PE: 1 << 3,
+  TIM_CCMR2_OC4M_1: 1 << 13,
+  TIM_CCMR2_OC4M_2: 1 << 14,
+  TIM_CCMR2_OC4PE: 1 << 11,
+  TIM_CCER_CC1E: 1 << 0,
+  TIM_CCER_CC2E: 1 << 4,
+  TIM_CCER_CC3E: 1 << 8,
+  TIM_CCER_CC4E: 1 << 12,
   RCC_APB2ENR_SYSCFGEN: 1 << 14,
   USART_CR1_UE: 1 << 0,
   USART_CR1_RE: 1 << 2,

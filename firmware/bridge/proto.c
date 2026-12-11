@@ -27,6 +27,16 @@ static int gpio_offset_ok(uint32_t off) {
   return off == 0x00 || off == 0x04 || off == 0x08 || off == 0x0C || off == 0x14 || off == 0x18 || off == 0x20 || off == 0x24;
 }
 
+/* Timer registers a learner may write: CR1..CCR4, except SMCR (slave mode) and DCR/DMAR. */
+static int tim_offset_ok(uint32_t off) {
+  return off <= 0x40u && (off & 3u) == 0 && off != 0x08u && off != 0x30u;
+}
+
+/* ADC1 registers a learner may write: SR, CR1, CR2, SMPR1/2, SQR1..3. DR is read-only. */
+static int adc_offset_ok(uint32_t off) {
+  return off <= 0x10u || (off >= 0x2Cu && off <= 0x34u);
+}
+
 int eda_write(const eda_io_t *io, uint32_t addr, uint32_t value) {
   if (addr == RCC_AHB1ENR) {
     value |= 0x7Fu; /* GPIOA..G stay clocked so the bridge can read every IDR */
@@ -49,6 +59,10 @@ int eda_write(const eda_io_t *io, uint32_t addr, uint32_t value) {
     if (port == 3 && off == 0x24) {
       value = (value & ~0xFFu) | 0x77u; /* AF7 on PD8/PD9 */
     }
+  } else if (addr >= TIM_BASE(0) && addr < TIM_BASE(TIM_COUNT)) {
+    if (!tim_offset_ok((addr - TIM_BASE(0)) % 0x400u)) return 0;
+  } else if (addr >= ADC1_BASE && addr < ADC1_BASE + 0x100u) {
+    if (!adc_offset_ok(addr - ADC1_BASE)) return 0;
   } else {
     return 0;
   }
@@ -70,6 +84,19 @@ void eda_reset_gpio(const eda_io_t *io) {
     eda_write(io, b + 0x20, 0);
     eda_write(io, b + 0x24, 0);
   }
+  /* Stop timers and the ADC left running by the last program. Their clocks stay on, which is harmless. */
+  io->reg_write(RCC_APB1ENR, io->reg_read(RCC_APB1ENR) | 0x7u | (1u << 18));
+  io->reg_write(RCC_APB2ENR, io->reg_read(RCC_APB2ENR) | (1u << 8));
+  for (uint32_t i = 0; i < TIM_COUNT; i++) {
+    uint32_t b = TIM_BASE(i);
+    io->reg_write(b + 0x00, 0); /* CR1: stop */
+    io->reg_write(b + 0x0C, 0); /* DIER */
+    io->reg_write(b + 0x20, 0); /* CCER: outputs off */
+    io->reg_write(b + 0x24, 0); /* CNT */
+    io->reg_write(b + 0x10, 0); /* SR */
+  }
+  io->reg_write(ADC1_BASE + 0x08, 0); /* CR2: ADC off */
+  io->reg_write(ADC1_BASE + 0x00, 0); /* SR */
 }
 
 static void handle(eda_parser_t *p, const eda_io_t *io) {
