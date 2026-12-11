@@ -178,3 +178,4 @@ h4 { font-size: 0.85rem; color: var(--muted); margin-top: 8px; }
 .d-missing { background: #0f2e1c; color: #bbf7d0; }
 .d-extra { background: #2a1f06; color: #fde68a; }
 .d-same { color: #8f9bb5; }
+.link-stats { margin: 4px 0 6px; line-height: 1.5; }

@@ -104,6 +104,13 @@ export function Workbench({
           </span>
         </div>
         <TargetBar target={target} setTarget={setTarget} status={hwStatus} />
+        {hwStatus === "connected" && target === "sim" && (
+          <div className="note warn small">
+            Your board is connected, but this lesson is running on the <b>Simulator</b>, so nothing is sent to it.{" "}
+            <button className="chip primary" onClick={() => setTarget("board")}>Run on the real board</button>
+          </div>
+        )}
+        {onBoard && <LinkStats />}
         <CodeEditor
           value={code}
           onChange={setCode}
@@ -121,7 +128,7 @@ export function Workbench({
             terminal below.{bridge.backlog > 32 ? ` ${bridge.backlog} writes are waiting for the USB link; add delays to slow your loop.` : ""}
           </div>
         )}
-        <BoardView runner={runner} onReset={() => run(code)} />
+        <BoardView runner={runner} onReset={() => run(code)} realBoard={onBoard} />
         <div className="tabs">
           {(["registers", "analyzer", "terminal", "messages"] as Tab[]).map((t) => (
             <button key={t} className={tab === t ? "tab active" : "tab"} onClick={() => setTab(t)}>
@@ -136,6 +143,23 @@ export function Workbench({
           {tab === "messages" && <Messages runner={runner} />}
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Live numbers that show whether the USB link really works in both directions. */
+function LinkStats() {
+  const idr = bridge.inputs;
+  const b1 = idr ? ((idr[2] >> 13) & 1) === 1 : null;
+  const pb = idr ? idr[1] : null;
+  const leds = pb == null ? "?" : ["LD1", "LD2", "LD3"].filter((_, i) => (pb >> [0, 7, 14][i]) & 1).join(" ") || "all off";
+  return (
+    <div className="small muted link-stats">
+      Board link: {bridge.sent} writes sent · {bridge.inputFrames} pin reports received
+      {" · "}real B1: {b1 == null ? "no report yet" : b1 ? <b>PRESSED</b> : "released"}
+      {" · "}real LEDs reading high: {leds}
+      {bridge.refused.length > 0 && <span className="err-text"> · {bridge.refused.length} writes refused by the board</span>}
+      {bridge.inputFrames === 0 && <span className="err-text"> · No pin reports yet: press RESET on the board, then reconnect.</span>}
     </div>
   );
 }

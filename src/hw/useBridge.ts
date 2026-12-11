@@ -1,18 +1,15 @@
 "use client";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useSyncExternalStore } from "react";
 import { bridge } from "./bridge";
 
 export function useBridgeStatus() {
   return useSyncExternalStore(bridge.subscribe, () => bridge.status, () => "disconnected" as const);
 }
 
-const TARGET_KEY = "eda.target.v1";
 export type Target = "sim" | "board";
 
+/** The run target is kept in the bridge, so every page and lesson agrees and connecting switches them all. */
 export function useTarget(): [Target, (t: Target) => void] {
-  const [t, setT] = useState<Target>("sim");
-  useEffect(() => {
-    if (localStorage.getItem(TARGET_KEY) === "board") setT("board");
-  }, []);
-  return [t, (n: Target) => { setT(n); localStorage.setItem(TARGET_KEY, n); }];
+  const t = useSyncExternalStore(bridge.subscribe, () => bridge.target, () => "sim" as const);
+  return [t, (n: Target) => bridge.setTarget(n)];
 }

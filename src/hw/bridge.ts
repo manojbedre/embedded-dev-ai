@@ -17,6 +17,10 @@ class Bridge {
   refused: number[] = [];
   dropped = 0;
   sent = 0;
+  /** Input frames ('I') received since connecting: proves the board is reporting its pins. */
+  inputFrames = 0;
+  /** Where lessons run: the simulator alone, or mirrored to the real board. Shared by every page. */
+  target: "sim" | "board" = typeof localStorage !== "undefined" && localStorage.getItem("eda.target.v1") === "board" ? "board" : "sim";
   private port: SerialPort | null = null;
   private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
@@ -37,6 +41,12 @@ class Bridge {
   private emit() {
     for (const fn of this.listeners) fn();
   }
+  setTarget(t: "sim" | "board") {
+    this.target = t;
+    try { localStorage.setItem("eda.target.v1", t); } catch { /* ignore */ }
+    this.emit();
+  }
+
   private set(status: BridgeStatus, error = "") {
     this.status = status;
     this.error = error;
@@ -58,6 +68,12 @@ class Bridge {
         await this.disconnect();
         return this.set("error", "The board answered nothing. Flash the bridge firmware (step 1), then press the black RESET button and connect again.");
       }
+      this.inputFrames = 0;
+      this.refused = [];
+      this.sent = 0;
+      // Connecting means the learner wants the real board, so switch every lesson to it.
+      this.target = "board";
+      try { localStorage.setItem("eda.target.v1", "board"); } catch { /* ignore */ }
       this.set("connected");
     } catch (e) {
       const msg = (e as Error).message || String(e);
@@ -102,6 +118,7 @@ class Bridge {
       const v: number[] = [];
       for (let i = 0; i < 7; i++) v.push(p[i * 2] | (p[i * 2 + 1] << 8));
       this.inputs = v;
+      this.inputFrames++;
     } else if (cmd === "x" && p.length === 4) {
       this.refused.push(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
     }

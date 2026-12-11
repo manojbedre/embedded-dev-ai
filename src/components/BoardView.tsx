@@ -15,9 +15,10 @@ const PINS = [
 ];
 
 /** A 2D top view of the NUCLEO-F767ZI with live LEDs and a pressable user button. */
-export function BoardView({ runner, onReset }: { runner: Runner; onReset: () => void }) {
+export function BoardView({ runner, onReset, realBoard = false }: { runner: Runner; onReset: () => void; realBoard?: boolean }) {
   const mcu = runner.mcu;
-  const press = (down: boolean) => mcu.setButton(down);
+  // On the real board B1 is read from the chip, so the drawn button only shows the real state.
+  const press = (down: boolean) => { if (!realBoard) mcu.setButton(down); };
   const led = (id: string, x: number, y: number) => {
     const on = mcu.ledOn(id);
     return (
@@ -97,11 +98,12 @@ export function BoardView({ runner, onReset }: { runner: Runner; onReset: () => 
           onKeyUp={() => press(false)}
           tabIndex={0}
           role="button"
-          aria-label="B1 user button, hold to press"
+          aria-label={realBoard ? "B1 user button, shows the real button" : "B1 user button, hold to press"}
         >
           <rect x={190} y={190} width={44} height={44} rx={6} fill="#d4d4d8" stroke="#71717a" />
           <circle cx={212} cy={212} r={mcu.buttonPressed ? 13 : 15} fill={mcu.buttonPressed ? "#1d4ed8" : "#2563eb"} />
           <text x={212} y={250} textAnchor="middle" className="silk strong">B1 USER</text>
+          {realBoard && <text x={212} y={262} textAnchor="middle" className="silk">press the real one</text>}
         </g>
         <g className="btn" onClick={onReset} role="button" aria-label="B2 reset button" tabIndex={0}>
           <rect x={250} y={196} width={34} height={34} rx={6} fill="#d4d4d8" stroke="#71717a" />
