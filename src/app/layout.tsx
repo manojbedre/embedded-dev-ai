@@ -1,0 +1,29 @@
+import type { Metadata } from "next";
+import Link from "next/link";
+import "./globals.css";
+
+export const metadata: Metadata = {
+  title: "Embedded Dev AI",
+  description: "Learn embedded firmware from HAL to bare metal on a live STM32 simulator.",
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <body>
+        <header className="site-head">
+          <Link href="/" className="logo">Embedded<span>Dev</span>AI</Link>
+          <nav>
+            <Link href="/learn/">Learn</Link>
+            <Link href="/playground/">Playground</Link>
+            <Link href="/settings/">Settings</Link>
+          </nav>
+        </header>
+        <main>{children}</main>
+        <footer className="site-foot small muted">
+          Simulator models the STM32F767ZI on a NUCLEO-F767ZI. Register details follow ST&apos;s RM0410 reference manual.
+        </footer>
+      </body>
+    </html>
+  );
+}

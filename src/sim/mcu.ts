@@ -1,0 +1,475 @@
+// A register-level model of the STM32F767ZI on a NUCLEO-F767ZI board.
+// It models only what the lessons use: RCC clock gates, GPIO, SYSCFG EXTI
+// routing, EXTI, NVIC enables and USART3 (the ST-Link virtual COM port).
+
+import {
+  PERIPHERALS,
+  PERIPHERAL_BY_NAME,
+  findRegister,
+  regKey,
+  extiIrqForLine,
+  type PeripheralDef,
+} from "./registers";
+
+export const HSI_HZ = 16_000_000;
+export const TERMINAL_BAUD = 115200;
+
+/** Board wiring on the NUCLEO-F767ZI (UM1974). */
+export const BOARD = {
+  leds: [
+    { id: "LD1", color: "green", port: "B", pin: 0 },
+    { id: "LD2", color: "blue", port: "B", pin: 7 },
+    { id: "LD3", color: "red", port: "B", pin: 14 },
+  ],
+  button: { id: "B1", port: "C", pin: 13 },
+  uart: { periph: "USART3", tx: { port: "D", pin: 8 }, rx: { port: "D", pin: 9 }, af: 7 },
+} as const;
+
+export const SIGNALS = [
+  { id: "PB0", label: "PB0 · LD1 green" },
+  { id: "PB7", label: "PB7 · LD2 blue" },
+  { id: "PB14", label: "PB14 · LD3 red" },
+  { id: "PC13", label: "PC13 · B1 button" },
+  { id: "PD8", label: "PD8 · USART3 TX" },
+] as const;
+
+export type NoteLevel = "info" | "warn" | "error";
+export interface Note {
+  id: string;
+  level: NoteLevel;
+  text: string;
+  time: number;
+}
+
+export interface WriteRecord {
+  time: number;
+  key: string;
+  before: number;
+  after: number;
+  source: string;
+}
+
+export interface TracePoint {
+  t: number;
+  v: 0 | 1;
+}
+
+const PORTS = "ABCDEFG";
+
+export class Mcu {
+  regs = new Map<string, number>();
+  now = 0;
+  buttonPressed = false;
+  uartOut = "";
+  notes: Note[] = [];
+  writes: WriteRecord[] = [];
+  traces: Record<string, TracePoint[]> = {};
+  /** Which source is writing right now (a line number or a HAL function). */
+  source = "";
+
+  private isr = 0xc0; // TXE and TC set after reset
+  private rdr = 0;
+  private txBusyUntil = 0;
+  private rxQueue: number[] = [];
+  private rxNext = 0;
+  private lastLevels: Record<string, 0 | 1> = {};
+
+  constructor() {
+    this.reset();
+  }
+
+  reset() {
+    this.regs.clear();
+    for (const p of PERIPHERALS) {
+      for (const r of p.registers) {
+        const n = r.count ?? 0;
+        if (n) for (let i = 0; i < n; i++) this.regs.set(regKey(p.name, r.name, i), r.reset);
+        else this.regs.set(regKey(p.name, r.name), r.reset);
+      }
+    }
+    this.now = 0;
+    this.buttonPressed = false;
+    this.uartOut = "";
+    this.notes = [];
+    this.writes = [];
+    this.isr = 0xc0;
+    this.rdr = 0;
+    this.txBusyUntil = 0;
+    this.rxQueue = [];
+    this.rxNext = 0;
+    this.traces = {};
+    this.lastLevels = {};
+    for (const s of SIGNALS) {
+      const lvl = this.signalLevel(s.id);
+      this.traces[s.id] = [{ t: 0, v: lvl }];
+      this.lastLevels[s.id] = lvl;
+    }
+  }
+
+  note(id: string, level: NoteLevel, text: string) {
+    if (this.notes.some((n) => n.id === id)) return;
+    this.notes.push({ id, level, text, time: this.now });
+  }
+
+  // ---------- clocks ----------
+
+  clockOn(p: PeripheralDef): boolean {
+    if (!p.clock) return true;
+    return ((this.raw("RCC", p.clock.reg) >>> p.clock.bit) & 1) === 1;
+  }
+
+  private raw(periph: string, reg: string, index?: number) {
+    return this.regs.get(regKey(periph, reg, index)) ?? 0;
+  }
+
+  private setRaw(periph: string, reg: string, value: number, index?: number) {
+    this.regs.set(regKey(periph, reg, index), value >>> 0);
+  }
+
+  // ---------- time ----------
+
+  advance(to: number) {
+    this.now = to;
+    if (this.txBusyUntil && this.now >= this.txBusyUntil) {
+      this.txBusyUntil = 0;
+      this.isr |= 0xc0;
+    }
+    if (this.rxQueue.length && this.now >= this.rxNext) {
+      this.deliver(this.rxQueue.shift()!);
+      this.rxNext = this.now + (10 * 1000) / TERMINAL_BAUD;
+    }
+  }
+
+  // ---------- register access ----------
+
+  read(periph: string, reg: string, index?: number): number {
+    const p = PERIPHERAL_BY_NAME[periph];
+    const def = findRegister(periph, reg);
+    if (!p || !def) throw new Error(`${periph}->${reg} is not modelled in this simulator`);
+    this.checkIndex(periph, def.name, def.count, index);
+    if (!this.clockOn(p)) {
+      this.note(`clk-read-${periph}`, "warn",
+        `Read ${periph}->${reg} returned 0 because the ${periph} clock is off. Enable it in RCC->${p.clock!.reg} bit ${p.clock!.bit}.`);
+      return 0;
+    }
+    if (p.kind === "GPIO" && reg === "IDR") return this.computeIdr(periph.slice(4));
+    if (p.kind === "GPIO" && reg === "BSRR") return 0;
+    if (p.kind === "USART") {
+      if (reg === "ISR") return this.isr >>> 0;
+      if (reg === "RDR") {
+        this.isr &= ~(1 << 5);
+        return this.rdr;
+      }
+      if (reg === "TDR" || reg === "ICR") return 0;
+    }
+    return this.raw(periph, reg, index);
+  }
+
+  write(periph: string, reg: string, value: number, index?: number) {
+    const p = PERIPHERAL_BY_NAME[periph];
+    const def = findRegister(periph, reg);
+    if (!p || !def) throw new Error(`${periph}->${reg} is not modelled in this simulator`);
+    this.checkIndex(periph, def.name, def.count, index);
+    value = value >>> 0;
+    const key = regKey(periph, reg, index);
+    if (!this.clockOn(p)) {
+      this.note(`clk-write-${periph}`, "error",
+        `Write to ${periph}->${reg} was ignored because the ${periph} clock is off. Enable it first: RCC->${p.clock!.reg} |= (1 << ${p.clock!.bit});`);
+      return;
+    }
+    if (def.access === "r") {
+      this.note(`ro-${key}`, "warn", `${periph}->${reg} is read-only. The write had no effect.`);
+      return;
+    }
+    const before = this.raw(periph, reg, index);
+
+    if (p.kind === "GPIO" && reg === "BSRR") {
+      const set = value & 0xffff;
+      const clr = (value >>> 16) & 0xffff;
+      const odr = this.raw(periph, "ODR");
+      const next = ((odr & ~clr) | set) & 0xffff;
+      this.setRaw(periph, "ODR", next);
+      this.log(regKey(periph, "ODR"), odr, next);
+    } else if (p.kind === "EXTI" && reg === "PR") {
+      this.setRaw(periph, reg, before & ~value);
+      this.log(key, before, before & ~value);
+    } else if (p.kind === "EXTI" && reg === "SWIER") {
+      this.setRaw(periph, reg, value);
+      const imr = this.raw("EXTI", "IMR");
+      const pr = this.raw("EXTI", "PR");
+      this.setRaw("EXTI", "PR", pr | (value & imr));
+      this.log(key, before, value);
+    } else if (p.kind === "NVIC" && reg === "ICER") {
+      const iser = this.raw("NVIC", "ISER", index);
+      this.setRaw("NVIC", "ISER", iser & ~value, index);
+      this.log(regKey("NVIC", "ISER", index), iser, iser & ~value);
+    } else if (p.kind === "NVIC" && reg === "ISER") {
+      this.setRaw("NVIC", "ISER", before | value, index);
+      this.log(key, before, before | value);
+    } else if (p.kind === "USART" && reg === "TDR") {
+      this.transmit(value & 0x1ff);
+      this.log(key, before, value & 0x1ff);
+    } else if (p.kind === "USART" && reg === "ICR") {
+      if (value & (1 << 6)) this.isr &= ~(1 << 6);
+      if (value & (1 << 3)) this.isr &= ~(1 << 3);
+    } else {
+      this.setRaw(periph, reg, value, index);
+      this.log(key, before, value);
+    }
+    this.afterWrite(periph, reg);
+    this.sampleSignals();
+  }
+
+  private checkIndex(periph: string, reg: string, count: number | undefined, index?: number) {
+    if (count && index === undefined) throw new Error(`${periph}->${reg} is an array: write ${periph}->${reg}[0] to ${periph}->${reg}[${count - 1}]`);
+    if (!count && index !== undefined) throw new Error(`${periph}->${reg} is not an array`);
+    if (count && index !== undefined && (index < 0 || index >= count)) throw new Error(`${periph}->${reg}[${index}] is out of range (0 to ${count - 1})`);
+  }
+
+  private log(key: string, before: number, after: number) {
+    if (before === after) return;
+    this.writes.push({ time: this.now, key, before, after: after >>> 0, source: this.source });
+    if (this.writes.length > 400) this.writes.splice(0, this.writes.length - 400);
+  }
+
+  private afterWrite(periph: string, reg: string) {
+    // Friendly checks for common mistakes.
+    if (periph.startsWith("GPIO") && reg === "MODER") {
+      const port = periph.slice(4);
+      for (const led of BOARD.leds) {
+        if (led.port !== port) continue;
+        const mode = this.pinMode(port, led.pin);
+        if (mode === 3) this.note(`analog-${led.id}`, "warn", `P${port}${led.pin} (${led.id}) is in analog mode (11). For an LED use output mode 01.`);
+      }
+    }
+  }
+
+  // ---------- GPIO ----------
+
+  pinMode(port: string, pin: number): number {
+    return (this.raw(`GPIO${port}`, "MODER") >>> (pin * 2)) & 3;
+  }
+
+  private pinAf(port: string, pin: number): number {
+    const idx = pin < 8 ? 0 : 1;
+    return (this.raw(`GPIO${port}`, "AFR", idx) >>> ((pin % 8) * 4)) & 0xf;
+  }
+
+  /** The electrical level on a pin, as the outside world would measure it. */
+  pinLevel(port: string, pin: number): 0 | 1 {
+    const gpio = PERIPHERAL_BY_NAME[`GPIO${port}`];
+    const mode = this.pinMode(port, pin);
+    const clk = this.clockOn(gpio);
+    if (clk && mode === 1) {
+      const odr = (this.raw(`GPIO${port}`, "ODR") >>> pin) & 1;
+      const od = (this.raw(`GPIO${port}`, "OTYPER") >>> pin) & 1;
+      if (!od || odr === 0) return odr as 0 | 1;
+      return this.pullLevel(port, pin);
+    }
+    if (clk && mode === 2 && port === BOARD.uart.tx.port && pin === BOARD.uart.tx.pin) {
+      return this.txLevel();
+    }
+    if (port === BOARD.button.port && pin === BOARD.button.pin) return this.buttonPressed ? 1 : 0;
+    if (port === BOARD.uart.tx.port && pin === BOARD.uart.tx.pin) return 0;
+    if (clk && mode === 2 && port === BOARD.uart.rx.port && pin === BOARD.uart.rx.pin) return 1; // ST-Link idles high
+    return clk ? this.pullLevel(port, pin) : 0;
+  }
+
+  private pullLevel(port: string, pin: number): 0 | 1 {
+    const pupd = (this.raw(`GPIO${port}`, "PUPDR") >>> (pin * 2)) & 3;
+    return pupd === 1 ? 1 : 0;
+  }
+
+  private computeIdr(port: string): number {
+    let v = 0;
+    for (let pin = 0; pin < 16; pin++) if (this.pinLevel(port, pin)) v |= 1 << pin;
+    return v >>> 0;
+  }
+
+  ledOn(id: string): boolean {
+    const led = BOARD.leds.find((l) => l.id === id);
+    if (!led) return false;
+    return this.pinMode(led.port, led.pin) === 1 && this.pinLevel(led.port, led.pin) === 1;
+  }
+
+  // ---------- button and EXTI ----------
+
+  setButton(pressed: boolean) {
+    if (pressed === this.buttonPressed) return;
+    const port = BOARD.button.port;
+    const pin = BOARD.button.pin;
+    const before = this.pinLevel(port, pin);
+    this.buttonPressed = pressed;
+    const after = this.pinLevel(port, pin);
+    if (before !== after) this.edge(port, pin, after === 1);
+    this.sampleSignals();
+  }
+
+  private edge(port: string, pin: number, rising: boolean) {
+    const line = pin;
+    const sel = (this.raw("SYSCFG", "EXTICR", line >> 2) >>> ((line & 3) * 4)) & 0xf;
+    if (PORTS[sel] !== port) {
+      if (this.raw("EXTI", "IMR") & (1 << line)) {
+        this.note(`exti-port-${line}`, "warn",
+          `EXTI line ${line} is listening to port ${PORTS[sel]}, not port ${port}. Set SYSCFG->EXTICR[${line >> 2}] bits ${(line & 3) * 4}-${(line & 3) * 4 + 3} to ${PORTS.indexOf(port)} (and enable the SYSCFG clock first).`);
+      }
+      return;
+    }
+    const trig = rising ? this.raw("EXTI", "RTSR") : this.raw("EXTI", "FTSR");
+    if (!(trig & (1 << line))) return;
+    if (this.raw("EXTI", "IMR") & (1 << line)) {
+      this.setRaw("EXTI", "PR", this.raw("EXTI", "PR") | (1 << line));
+    }
+  }
+
+  // ---------- NVIC ----------
+
+  irqEnabled(irq: number): boolean {
+    return ((this.raw("NVIC", "ISER", irq >> 5) >>> (irq & 31)) & 1) === 1;
+  }
+
+  /** The lowest-numbered IRQ that is both pending and enabled, or -1. */
+  pendingIrq(): number {
+    const candidates: number[] = [];
+    const pr = this.raw("EXTI", "PR") & this.raw("EXTI", "IMR");
+    for (let line = 0; line < 16; line++) {
+      if (pr & (1 << line)) candidates.push(extiIrqForLine(line));
+    }
+    const cr1 = this.raw("USART3", "CR1");
+    const usartPending =
+      ((cr1 & (1 << 5)) && (this.isr & (1 << 5))) ||
+      ((cr1 & (1 << 7)) && (this.isr & (1 << 7))) ||
+      ((cr1 & (1 << 6)) && (this.isr & (1 << 6)));
+    if (usartPending && this.clockOn(PERIPHERAL_BY_NAME.USART3)) candidates.push(39);
+    const enabled = candidates.filter((irq) => this.irqEnabled(irq)).sort((a, b) => a - b);
+    if (candidates.length && !enabled.length) {
+      for (const irq of candidates) {
+        this.note(`nvic-off-${irq}`, "info",
+          `IRQ ${irq} is pending but not enabled in the NVIC. Call NVIC_EnableIRQ() or set NVIC->ISER[${irq >> 5}] bit ${irq & 31}.`);
+      }
+    }
+    return enabled.length ? enabled[0] : -1;
+  }
+
+  // ---------- USART3 ----------
+
+  private uartReady(): string | null {
+    const cr1 = this.raw("USART3", "CR1");
+    if (!(cr1 & 1)) return "USART3 is not enabled (CR1 bit UE)";
+    const { tx, af } = BOARD.uart;
+    const gpio = PERIPHERAL_BY_NAME[`GPIO${tx.port}`];
+    if (!this.clockOn(gpio)) return `GPIO${tx.port} clock is off, so PD8 cannot drive TX`;
+    if (this.pinMode(tx.port, tx.pin) !== 2) return "PD8 is not in alternate function mode (MODER = 10)";
+    if (this.pinAf(tx.port, tx.pin) !== af) return "PD8 alternate function is not AF7 (GPIOD->AFR[1] bits 0-3)";
+    return null;
+  }
+
+  baud(): number {
+    const brr = this.raw("USART3", "BRR") & 0xffff;
+    if (!brr) return 0;
+    const over8 = (this.raw("USART3", "CR1") >>> 15) & 1;
+    if (over8) {
+      const div = (brr & 0xfff0) | ((brr & 0x7) << 1);
+      return (2 * HSI_HZ) / div;
+    }
+    return HSI_HZ / brr;
+  }
+
+  private transmit(byte: number) {
+    const cr1 = this.raw("USART3", "CR1");
+    if (!(cr1 & (1 << 3)) || !(cr1 & 1)) {
+      this.note("uart-te", "error", "TDR was written but USART3 is not enabled with TE and UE set in CR1. Nothing was sent.");
+      return;
+    }
+    if (!(this.isr & (1 << 7))) {
+      this.note("uart-overwrite", "warn", "TDR was written before TXE was set, so a byte was lost. Wait for USART3->ISR bit 7 (TXE) before each write.");
+      return;
+    }
+    const baud = this.baud();
+    if (!baud) {
+      this.note("uart-brr", "error", "USART3->BRR is 0, so no baud rate is set. For 115200 baud at 16 MHz use BRR = 139.");
+      return;
+    }
+    const bitMs = 1000 / baud;
+    this.isr &= ~((1 << 7) | (1 << 6));
+    this.txBusyUntil = this.now + bitMs * 10;
+    this.isr |= 0; // TXE comes back in advance()
+    const problem = this.uartReady();
+    if (problem) {
+      this.note("uart-pin", "error", `A byte was sent inside USART3, but it never left the chip: ${problem}.`);
+      return;
+    }
+    // Draw the frame on PD8: start bit, 8 data bits LSB first, stop bit.
+    const trace = this.traces.PD8;
+    const bits = [0, ...Array.from({ length: 8 }, (_, i) => (byte >> i) & 1), 1];
+    bits.forEach((b, i) => trace.push({ t: this.now + i * bitMs, v: b as 0 | 1 }));
+    this.lastLevels.PD8 = 1;
+    const err = Math.abs(baud - TERMINAL_BAUD) / TERMINAL_BAUD;
+    if (err > 0.03) {
+      this.note("uart-baud", "warn",
+        `USART3 is running at about ${Math.round(baud)} baud but the terminal expects ${TERMINAL_BAUD}. Characters arrive garbled. With a 16 MHz clock, BRR = 16000000 / 115200 = 139.`);
+      this.uartOut += "�";
+    } else {
+      this.uartOut += String.fromCharCode(byte & 0xff);
+    }
+  }
+
+  /** A byte typed into the terminal. Bytes arrive on PD9 one frame time apart, like a real line. */
+  receive(byte: number) {
+    this.rxQueue.push(byte & 0xff);
+  }
+
+  private deliver(byte: number) {
+    const cr1 = this.raw("USART3", "CR1");
+    const { rx, af } = BOARD.uart;
+    const ok =
+      this.clockOn(PERIPHERAL_BY_NAME.USART3) && (cr1 & 1) && (cr1 & (1 << 2)) &&
+      this.pinMode(rx.port, rx.pin) === 2 && this.pinAf(rx.port, rx.pin) === af;
+    if (!ok) {
+      this.note("uart-rx", "info", "A key was typed, but USART3 is not set up to receive (needs UE, RE, and PD9 in AF7).");
+      return;
+    }
+    if (this.isr & (1 << 5)) this.isr |= 1 << 3; // overrun
+    else this.rdr = byte & 0xff;
+    this.isr |= 1 << 5;
+  }
+
+  private txLevel(): 0 | 1 {
+    return 1; // idle high; frames are drawn into the trace directly
+  }
+
+  // ---------- logic analyser ----------
+
+  signalLevel(id: string): 0 | 1 {
+    const port = id[1];
+    const pin = Number(id.slice(2));
+    if (id === "PD8") return this.uartReady() === null ? 1 : 0;
+    return this.pinLevel(port, pin);
+  }
+
+  sampleSignals() {
+    for (const s of SIGNALS) {
+      if (s.id === "PD8" && this.txBusyUntil) continue;
+      const lvl = this.signalLevel(s.id);
+      if (lvl !== this.lastLevels[s.id]) {
+        this.lastLevels[s.id] = lvl;
+        const tr = this.traces[s.id];
+        tr.push({ t: this.now, v: lvl });
+        if (tr.length > 4000) tr.splice(0, tr.length - 4000);
+      }
+    }
+  }
+
+  /** Snapshot of every register, for the register viewer. */
+  snapshot(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const [k, v] of this.regs) out[k] = v;
+    for (const port of PORTS) {
+      const name = `GPIO${port}`;
+      out[`${name}.IDR`] = this.clockOn(PERIPHERAL_BY_NAME[name]) ? this.computeIdr(port) : 0;
+    }
+    out["USART3.ISR"] = this.isr >>> 0;
+    out["USART3.RDR"] = this.rdr;
+    return out;
+  }
+}

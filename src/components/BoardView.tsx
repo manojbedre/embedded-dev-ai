@@ -1,0 +1,133 @@
+"use client";
+import type { Runner } from "@/sim/runtime";
+
+const LED_COLORS: Record<string, string> = { LD1: "#22c55e", LD2: "#3b82f6", LD3: "#ef4444" };
+
+const MODE_NAMES = ["input", "output", "alt func", "analog"];
+
+const PINS = [
+  { port: "B", pin: 0, wired: "LD1 green LED" },
+  { port: "B", pin: 7, wired: "LD2 blue LED" },
+  { port: "B", pin: 14, wired: "LD3 red LED" },
+  { port: "C", pin: 13, wired: "B1 user button" },
+  { port: "D", pin: 8, wired: "USART3 TX to ST-Link" },
+  { port: "D", pin: 9, wired: "USART3 RX from ST-Link" },
+];
+
+/** A 2D top view of the NUCLEO-F767ZI with live LEDs and a pressable user button. */
+export function BoardView({ runner, onReset }: { runner: Runner; onReset: () => void }) {
+  const mcu = runner.mcu;
+  const press = (down: boolean) => mcu.setButton(down);
+  const led = (id: string, x: number, y: number) => {
+    const on = mcu.ledOn(id);
+    return (
+      <g key={id}>
+        {on && <circle cx={x} cy={y} r={16} fill={LED_COLORS[id]} opacity={0.35} filter="url(#glow)" />}
+        <rect x={x - 6} y={y - 4} width={12} height={8} rx={2} fill={on ? LED_COLORS[id] : "#d4d4d8"} stroke="#71717a" strokeWidth={0.8} />
+        <text x={x} y={y + 18} textAnchor="middle" className="silk">{id}</text>
+      </g>
+    );
+  };
+  const txActive = mcu.uartOut.length > 0 && runner.state === "running";
+
+  return (
+    <div className="board">
+      <svg viewBox="0 0 640 300" role="img" aria-label="NUCLEO-F767ZI board">
+        <defs>
+          <filter id="glow" x="-1" y="-1" width="3" height="3">
+            <feGaussianBlur stdDeviation="5" />
+          </filter>
+        </defs>
+        {/* PCB */}
+        <rect x={10} y={10} width={620} height={280} rx={14} fill="#f4f4f5" stroke="#a1a1aa" strokeWidth={1.5} />
+        {/* ST-LINK section */}
+        <rect x={10} y={10} width={150} height={280} rx={14} fill="#e4e4e7" />
+        <line x1={160} y1={14} x2={160} y2={286} stroke="#a1a1aa" strokeDasharray="4 4" />
+        <text x={85} y={36} textAnchor="middle" className="silk strong">ST-LINK V2-1</text>
+        <rect x={0} y={130} width={34} height={36} rx={4} fill="#a1a1aa" stroke="#52525b" />
+        <text x={40} y={182} className="silk">USB: power,</text>
+        <text x={40} y={194} className="silk">flash, UART</text>
+        <rect x={60} y={70} width={50} height={50} rx={4} fill="#27272a" />
+        <text x={85} y={99} textAnchor="middle" className="chip-text small">STM32F103</text>
+        <circle cx={60} cy={225} r={6} fill={txActive ? "#f59e0b" : "#d4d4d8"} stroke="#71717a" />
+        <text x={72} y={229} className="silk">COM</text>
+        {/* Morpho headers */}
+        {Array.from({ length: 34 }, (_, i) => (
+          <g key={i}>
+            <circle cx={185 + i * 12} cy={24} r={2.6} fill="#a16207" />
+            <circle cx={185 + i * 12} cy={32} r={2.6} fill="#a16207" />
+            <circle cx={185 + i * 12} cy={268} r={2.6} fill="#a16207" />
+            <circle cx={185 + i * 12} cy={276} r={2.6} fill="#a16207" />
+          </g>
+        ))}
+        {/* MCU */}
+        <g>
+          {Array.from({ length: 18 }, (_, i) => (
+            <g key={i} fill="#9ca3af">
+              <rect x={292 + i * 5} y={92} width={2} height={8} />
+              <rect x={292 + i * 5} y={196} width={2} height={8} />
+              <rect x={280} y={104 + i * 5} width={8} height={2} />
+              <rect x={384} y={104 + i * 5} width={8} height={2} />
+            </g>
+          ))}
+          <rect x={288} y={100} width={96} height={96} rx={4} fill="#18181b" />
+          <circle cx={298} cy={110} r={3} fill="#3f3f46" />
+          <text x={336} y={142} textAnchor="middle" className="chip-text">STM32</text>
+          <text x={336} y={158} textAnchor="middle" className="chip-text">F767ZI</text>
+          <text x={336} y={174} textAnchor="middle" className="chip-text small">Cortex-M7 · 216 MHz</text>
+        </g>
+        {/* Ethernet */}
+        <rect x={560} y={96} width={70} height={84} rx={4} fill="#a1a1aa" stroke="#52525b" />
+        <rect x={572} y={116} width={46} height={44} rx={2} fill="#3f3f46" />
+        <text x={595} y={196} textAnchor="middle" className="silk">ETHERNET</text>
+        {/* User USB */}
+        <rect x={600} y={210} width={30} height={30} rx={3} fill="#a1a1aa" stroke="#52525b" />
+        <text x={585} y={256} textAnchor="middle" className="silk">USB USER</text>
+        {/* LEDs */}
+        {led("LD1", 470, 210)}
+        {led("LD2", 500, 210)}
+        {led("LD3", 530, 210)}
+        {/* Buttons */}
+        <g
+          className="btn"
+          onPointerDown={(e) => { (e.target as Element).setPointerCapture?.(e.pointerId); press(true); }}
+          onPointerUp={() => press(false)}
+          onPointerCancel={() => press(false)}
+          onKeyDown={(e) => { if (e.key === " " || e.key === "Enter") press(true); }}
+          onKeyUp={() => press(false)}
+          tabIndex={0}
+          role="button"
+          aria-label="B1 user button, hold to press"
+        >
+          <rect x={190} y={190} width={44} height={44} rx={6} fill="#d4d4d8" stroke="#71717a" />
+          <circle cx={212} cy={212} r={mcu.buttonPressed ? 13 : 15} fill={mcu.buttonPressed ? "#1d4ed8" : "#2563eb"} />
+          <text x={212} y={250} textAnchor="middle" className="silk strong">B1 USER</text>
+        </g>
+        <g className="btn" onClick={onReset} role="button" aria-label="B2 reset button" tabIndex={0}>
+          <rect x={250} y={196} width={34} height={34} rx={6} fill="#d4d4d8" stroke="#71717a" />
+          <circle cx={267} cy={213} r={11} fill="#18181b" />
+          <text x={267} y={250} textAnchor="middle" className="silk">B2 RESET</text>
+        </g>
+        <text x={470} y={60} className="silk strong">NUCLEO-F767ZI</text>
+      </svg>
+      <table className="pins">
+        <thead>
+          <tr><th>Pin</th><th>Mode</th><th>Level</th><th>Wired to</th></tr>
+        </thead>
+        <tbody>
+          {PINS.map((p) => {
+            const lvl = mcu.pinLevel(p.port, p.pin);
+            return (
+              <tr key={`${p.port}${p.pin}`}>
+                <td className="mono">P{p.port}{p.pin}</td>
+                <td>{MODE_NAMES[mcu.pinMode(p.port, p.pin)]}</td>
+                <td><span className={`lvl ${lvl ? "hi" : "lo"}`}>{lvl ? "HIGH" : "LOW"}</span></td>
+                <td>{p.wired}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}

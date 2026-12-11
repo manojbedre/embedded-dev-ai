@@ -1,0 +1,165 @@
+"use client";
+import Link from "next/link";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { DOCS, LESSONS, type Lesson } from "@/content/lessons";
+import type { Runner } from "@/sim/runtime";
+import { loadProgress, saveLesson } from "@/lib/progress";
+import { CodeEditor, Workbench } from "./Workbench";
+import { TutorPanel } from "./TutorPanel";
+
+type View = "learn" | "compare" | "practice";
+
+export function LessonView({ slug }: { slug: string }) {
+  const lesson = LESSONS.find((l) => l.slug === slug)!;
+  const idx = LESSONS.indexOf(lesson);
+  const [view, setView] = useState<View>("learn");
+  const [code, setCodeState] = useState(lesson.starter);
+  const [passed, setPassed] = useState<Set<string>>(new Set());
+  const passedRef = useRef(passed);
+  const codeRef = useRef(code);
+  const runnerRef = useRef<Runner | null>(null);
+
+  useEffect(() => {
+    const saved = loadProgress()[slug];
+    if (saved?.code) { setCodeState(saved.code); codeRef.current = saved.code; }
+    if (saved?.passed) { const s = new Set(saved.passed); setPassed(s); passedRef.current = s; }
+  }, [slug]);
+
+  const setCode = (v: string) => {
+    setCodeState(v);
+    codeRef.current = v;
+    saveLesson(slug, { code: v });
+  };
+
+  const onFrame = useCallback((r: Runner) => {
+    runnerRef.current = r;
+    if (r.state === "idle") return;
+    const p = passedRef.current;
+    let changed = false;
+    for (const c of lesson.checks) {
+      if (!p.has(c.id) && c.test(r, codeRef.current, p)) { p.add(c.id); changed = true; }
+    }
+    if (changed) {
+      const s = new Set(p);
+      passedRef.current = s;
+      setPassed(s);
+      saveLesson(slug, { passed: [...s], done: lesson.checks.every((c) => s.has(c.id)) });
+    }
+  }, [lesson, slug]);
+
+  const getContext = () => {
+    const r = runnerRef.current;
+    const notes = r ? [r.error, ...r.mcu.notes.map((n) => n.text)].filter(Boolean).join("\n") : "";
+    return `Lesson: ${lesson.title}\nGoal: ${lesson.goal}\n\nLearner's code:\n\`\`\`c\n${codeRef.current}\n\`\`\`\n\nSimulator messages:\n${notes || "(none)"}\nChecks passed: ${[...passedRef.current].join(", ") || "none"}`;
+  };
+
+  const done = lesson.checks.every((c) => passed.has(c.id));
+
+  return (
+    <div className="lesson">
+      <div className="lesson-head">
+        <div className="crumbs small muted">
+          <Link href="/learn/">Learn</Link> / {lesson.level} / {lesson.track}
+        </div>
+        <h1>{lesson.title}</h1>
+        <p className="lead">{lesson.goal}</p>
+        <div className="view-tabs">
+          <button className={view === "learn" ? "tab active" : "tab"} onClick={() => setView("learn")}>1. The steps</button>
+          <button className={view === "compare" ? "tab active" : "tab"} onClick={() => setView("compare")}>2. HAL vs registers</button>
+          <button className={view === "practice" ? "tab active" : "tab"} onClick={() => setView("practice")}>3. Try it on the board</button>
+        </div>
+      </div>
+
+      {view === "learn" && <Steps lesson={lesson} onPractice={() => setView("practice")} />}
+      {view === "compare" && <Compare lesson={lesson} />}
+      {view === "practice" && (
+        <Workbench
+          code={code}
+          setCode={setCode}
+          onFrame={onFrame}
+          toolbarExtra={
+            <>
+              <button onClick={() => { if (confirmReplace()) setCode(lesson.solution); }}>Show solution</button>
+              <button onClick={() => { if (confirmReplace()) setCode(lesson.hal); }}>Load HAL version</button>
+              <button onClick={() => { if (confirmReplace()) setCode(lesson.starter); }}>Reset code</button>
+            </>
+          }
+          side={
+            <>
+              <div className="checks">
+                <h3>Checks {done && <span className="badge ok">Lesson complete</span>}</h3>
+                {lesson.checks.map((c) => (
+                  <div key={c.id} className={passed.has(c.id) ? "check ok" : "check"}>
+                    <span>{passed.has(c.id) ? "✓" : "○"}</span> {c.label}
+                  </div>
+                ))}
+                {done && <p className="small"><b>Try next:</b> {lesson.tryNext}</p>}
+              </div>
+              <TutorPanel getContext={getContext} />
+            </>
+          }
+        />
+      )}
+
+      <div className="lesson-nav">
+        {idx > 0 ? <Link href={`/learn/${LESSONS[idx - 1].slug}/`}>← {LESSONS[idx - 1].title}</Link> : <span />}
+        {idx < LESSONS.length - 1 && <Link href={`/learn/${LESSONS[idx + 1].slug}/`}>{LESSONS[idx + 1].title} →</Link>}
+      </div>
+    </div>
+  );
+}
+
+function confirmReplace() {
+  return typeof window === "undefined" || window.confirm("Replace the code in the editor?");
+}
+
+function Steps({ lesson, onPractice }: { lesson: Lesson; onPractice: () => void }) {
+  return (
+    <div className="steps-view">
+      <div className="callout">
+        <b>Where this is used:</b> {lesson.realWorld}
+      </div>
+      <ol className="steps">
+        {lesson.steps.map((s, i) => (
+          <li key={i}>
+            <h3>{s.title}</h3>
+            <p>{s.detail}</p>
+            {s.code && <pre className="mono code">{s.code}</pre>}
+            {s.ref && (
+              <p className="ref small">
+                Read more: <a href={DOCS[s.ref.doc].url} target="_blank" rel="noreferrer">{s.ref.doc}</a>, section “{s.ref.section}”
+              </p>
+            )}
+          </li>
+        ))}
+      </ol>
+      <button className="primary" onClick={onPractice}>Try it on the board →</button>
+    </div>
+  );
+}
+
+function Compare({ lesson }: { lesson: Lesson }) {
+  return (
+    <div className="compare">
+      <p className="muted">Each HAL call is a few register writes. Load the HAL version in “Try it” and open the Registers tab to watch them happen.</p>
+      <table className="map">
+        <thead><tr><th>HAL</th><th>What it does to the registers</th></tr></thead>
+        <tbody>
+          {lesson.mapping.map((m, i) => (
+            <tr key={i}><td><pre className="mono">{m.hal}</pre></td><td><pre className="mono">{m.registers}</pre></td></tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="side-by-side">
+        <div>
+          <h3>HAL version</h3>
+          <CodeEditor value={lesson.hal} readOnly />
+        </div>
+        <div>
+          <h3>Register version</h3>
+          <CodeEditor value={lesson.solution} readOnly />
+        </div>
+      </div>
+    </div>
+  );
+}
