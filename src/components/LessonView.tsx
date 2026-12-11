@@ -6,6 +6,7 @@ import type { Runner } from "@/sim/runtime";
 import { loadProgress, saveLesson } from "@/lib/progress";
 import { CodeEditor, Workbench } from "./Workbench";
 import { TutorPanel } from "./TutorPanel";
+import { HelpPanel, type HelpMode } from "./HelpPanel";
 
 type View = "learn" | "compare" | "practice";
 
@@ -18,6 +19,15 @@ export function LessonView({ slug }: { slug: string }) {
   const passedRef = useRef(passed);
   const codeRef = useRef(code);
   const runnerRef = useRef<Runner | null>(null);
+  const [help, setHelp] = useState<HelpMode>(null);
+  const [saved, setSaved] = useState<string | null>(null);
+
+  /** Replace the editor contents but keep the learner's code so it can be restored. */
+  const replaceCode = (next: string, what: string) => {
+    if (!window.confirm(`Replace your code with the ${what}? You can restore your code afterwards.`)) return;
+    if (codeRef.current !== next) setSaved(codeRef.current);
+    setCode(next);
+  };
 
   useEffect(() => {
     const saved = loadProgress()[slug];
@@ -79,13 +89,24 @@ export function LessonView({ slug }: { slug: string }) {
           onFrame={onFrame}
           toolbarExtra={
             <>
-              <button onClick={() => { if (confirmReplace()) setCode(lesson.solution); }}>Show solution</button>
-              <button onClick={() => { if (confirmReplace()) setCode(lesson.hal); }}>Load HAL version</button>
-              <button onClick={() => { if (confirmReplace()) setCode(lesson.starter); }}>Reset code</button>
+              <button onClick={() => setHelp(help === "hint" ? null : "hint")}>Hint</button>
+              <button onClick={() => setHelp(help === "compare" ? null : "compare")}>Compare with solution</button>
+              <button onClick={() => replaceCode(lesson.hal, "HAL version")}>Load HAL version</button>
+              <button onClick={() => replaceCode(lesson.starter, "starter code")}>Start over</button>
+              {saved !== null && (
+                <button onClick={() => { setCode(saved); setSaved(null); }}>Restore my code</button>
+              )}
             </>
           }
           side={
             <>
+              <HelpPanel
+                lesson={lesson}
+                code={code}
+                mode={help}
+                setMode={setHelp}
+                onUseSolution={() => replaceCode(lesson.solution, "full solution")}
+              />
               <div className="checks">
                 <h3>Checks {done && <span className="badge ok">Lesson complete</span>}</h3>
                 {lesson.checks.map((c) => (
@@ -107,10 +128,6 @@ export function LessonView({ slug }: { slug: string }) {
       </div>
     </div>
   );
-}
-
-function confirmReplace() {
-  return typeof window === "undefined" || window.confirm("Replace the code in the editor?");
 }
 
 function Steps({ lesson, onPractice }: { lesson: Lesson; onPractice: () => void }) {

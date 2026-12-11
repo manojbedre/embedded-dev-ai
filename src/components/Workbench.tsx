@@ -1,9 +1,12 @@
 "use client";
-import { useRef, useState, type ReactNode } from "react";
+import Link from "next/link";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Runner } from "@/sim/runtime";
 import { useRunner } from "@/lib/useRunner";
 import { BoardView } from "./BoardView";
 import { LogicAnalyzer, Messages, RegisterViewer, Terminal } from "./Instruments";
+import { bridge } from "@/hw/bridge";
+import { useBridgeStatus, useTarget } from "@/hw/useBridge";
 
 export function CodeEditor({
   value, onChange, activeLine, errorLine, readOnly,
@@ -50,8 +53,30 @@ export function Workbench({
   side?: ReactNode;
   toolbarExtra?: ReactNode;
 }) {
-  const { runner, run, stop, speed, setSpeed, paused, setPaused } = useRunner(onFrame);
+  const [target, setTarget] = useTarget();
+  const hwStatus = useBridgeStatus();
+  const onBoard = target === "board" && hwStatus === "connected";
+  const onBoardRef = useRef(onBoard);
+  onBoardRef.current = onBoard;
+  const { runner, run: runSim, stop, speed, setSpeed, paused, setPaused } = useRunner((r) => {
+    if (onBoardRef.current) r.mcu.setExternalInputs(bridge.inputs);
+    onFrame?.(r);
+  });
   const [tab, setTab] = useState<Tab>("registers");
+
+  // Mirror every register change to the real board while it is the target.
+  useEffect(() => {
+    // Only GPIO and RCC are copied to the chip. EXTI, SYSCFG and NVIC are emulated here from the real pin levels.
+    const mirrored = (a: number) => (a >= 0x40020000 && a < 0x40021c00) || (a >= 0x40023830 && a <= 0x40023844);
+    runner.mcu.onWrite = onBoard ? (addr, value) => { if (mirrored(addr)) bridge.write(addr, value); } : null;
+    if (!onBoard) runner.mcu.setExternalInputs(null);
+    if (onBoard) setSpeed(1);
+  }, [onBoard, runner, setSpeed]);
+
+  const run = (src: string) => {
+    if (onBoard) bridge.resetPins();
+    runSim(src);
+  };
   const running = runner.state === "running";
   const noteCount = runner.mcu.notes.length + (runner.error ? 1 : 0);
 
@@ -64,7 +89,7 @@ export function Workbench({
           <button onClick={() => setPaused(!paused)} disabled={!running}>{paused ? "Resume" : "Pause"}</button>
           <label className="small">
             Speed{" "}
-            <select value={speed} onChange={(e) => setSpeed(Number(e.target.value))}>
+            <select value={speed} disabled={onBoard} onChange={(e) => setSpeed(Number(e.target.value))}>
               <option value={0.1}>0.1x</option>
               <option value={0.25}>0.25x</option>
               <option value={1}>1x</option>
@@ -78,6 +103,7 @@ export function Workbench({
             {runner.mcu.now.toFixed(0)} ms
           </span>
         </div>
+        <TargetBar target={target} setTarget={setTarget} status={hwStatus} />
         <CodeEditor
           value={code}
           onChange={setCode}
@@ -88,6 +114,13 @@ export function Workbench({
         {side}
       </div>
       <div className="wb-right">
+        {onBoard && (
+          <div className="note info small">
+            Real board connected. Your code runs here in the browser and every register write is sent to your NUCLEO-F767ZI over USB,
+            so the real LEDs and pins follow it. Press the real blue B1 button. USART3 is used for the USB link, so UART output stays in the
+            terminal below.{bridge.backlog > 32 ? ` ${bridge.backlog} writes are waiting for the USB link; add delays to slow your loop.` : ""}
+          </div>
+        )}
         <BoardView runner={runner} onReset={() => run(code)} />
         <div className="tabs">
           {(["registers", "analyzer", "terminal", "messages"] as Tab[]).map((t) => (
@@ -103,6 +136,34 @@ export function Workbench({
           {tab === "messages" && <Messages runner={runner} />}
         </div>
       </div>
+    </div>
+  );
+}
+
+function TargetBar({ target, setTarget, status }: { target: "sim" | "board"; setTarget: (t: "sim" | "board") => void; status: string }) {
+  return (
+    <div className="target-bar">
+      <span className="small muted">Run on</span>
+      <button className={target === "sim" ? "chip active" : "chip"} onClick={() => setTarget("sim")}>Simulator</button>
+      <button className={target === "board" ? "chip active" : "chip"} onClick={() => setTarget("board")}>Real board</button>
+      {target === "board" && (
+        <>
+          {status === "connected" ? (
+            <>
+              <span className="badge ok">NUCLEO-F767ZI connected</span>
+              <button className="chip" onClick={() => bridge.disconnect()}>Disconnect</button>
+            </>
+          ) : (
+            <>
+              <button className="chip primary" onClick={() => bridge.connect()} disabled={status === "connecting"}>
+                {status === "connecting" ? "Connecting…" : "Connect board"}
+              </button>
+              <Link className="small" href="/board/">First time? Set up your board</Link>
+            </>
+          )}
+          {(status === "error" || status === "unsupported") && <span className="small err-text">{bridge.error}</span>}
+        </>
+      )}
     </div>
   );
 }

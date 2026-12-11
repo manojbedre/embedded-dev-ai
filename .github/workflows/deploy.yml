@@ -23,6 +23,13 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Build bridge firmware
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-arm-none-eabi
+          make -C firmware/bridge test all
+          mkdir -p public/firmware
+          cp firmware/bridge/build/eda-bridge-f767zi.bin public/firmware/
       - run: npm ci
       - run: npm test
       - run: npm run build

@@ -1,0 +1,163 @@
+"use client";
+// Connection to the bridge firmware on a real NUCLEO-F767ZI over Web Serial.
+// One connection is shared by every page, so it survives navigation.
+
+import { FrameParser, frame, writeFrame } from "./protocol";
+
+export type BridgeStatus = "unsupported" | "disconnected" | "connecting" | "connected" | "error";
+
+const ST_VENDOR_ID = 0x0483;
+const MAX_QUEUE = 256;
+
+class Bridge {
+  status: BridgeStatus = "disconnected";
+  error = "";
+  /** Latest IDR of ports A..G from the real chip. */
+  inputs: number[] | null = null;
+  refused: number[] = [];
+  dropped = 0;
+  sent = 0;
+  private port: SerialPort | null = null;
+  private writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  private reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  private queue: { addr: number; value: number }[] = [];
+  private pumping = false;
+  private listeners = new Set<() => void>();
+  private pong: (() => void) | null = null;
+  private version = 0;
+
+  get supported() {
+    return typeof navigator !== "undefined" && !!navigator.serial;
+  }
+
+  subscribe = (fn: () => void) => {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  };
+  private emit() {
+    for (const fn of this.listeners) fn();
+  }
+  private set(status: BridgeStatus, error = "") {
+    this.status = status;
+    this.error = error;
+    this.emit();
+  }
+
+  async connect() {
+    if (!this.supported) return this.set("unsupported", "This browser has no Web Serial. Use Chrome or Edge on a computer.");
+    if (this.status === "connected" || this.status === "connecting") return;
+    this.set("connecting");
+    try {
+      const port = await navigator.serial!.requestPort({ filters: [{ usbVendorId: ST_VENDOR_ID }] });
+      await port.open({ baudRate: 115200 });
+      this.port = port;
+      this.writer = port.writable!.getWriter();
+      this.readLoop(port);
+      const ok = await this.ping();
+      if (!ok) {
+        await this.disconnect();
+        return this.set("error", "The board answered nothing. Flash the bridge firmware (step 1), then press the black RESET button and connect again.");
+      }
+      this.set("connected");
+    } catch (e) {
+      const msg = (e as Error).message || String(e);
+      if (/No port selected/i.test(msg)) return this.set("disconnected");
+      this.set("error", msg.includes("Failed to open") ? "The port is busy. Close any other serial terminal (CubeIDE, PuTTY, Arduino) and try again." : msg);
+    }
+  }
+
+  private ping(): Promise<boolean> {
+    return new Promise((resolve) => {
+      const t = setTimeout(() => { this.pong = null; resolve(false); }, 1500);
+      this.pong = () => { clearTimeout(t); this.pong = null; resolve(true); };
+      void this.writer?.write(frame("P"));
+    });
+  }
+
+  private async readLoop(port: SerialPort) {
+    const parser = new FrameParser();
+    while (port.readable && this.port === port) {
+      this.reader = port.readable.getReader();
+      try {
+        for (;;) {
+          const { value, done } = await this.reader.read();
+          if (done) break;
+          if (!value) continue;
+          for (const f of parser.push(value)) this.onFrame(f.cmd, f.payload);
+        }
+      } catch {
+        if (this.port === port) this.set("error", "The USB link was lost. Is the board still plugged in?");
+        break;
+      } finally {
+        this.reader.releaseLock();
+      }
+    }
+  }
+
+  private onFrame(cmd: string, p: Uint8Array) {
+    if (cmd === "p" && p.length >= 4 && String.fromCharCode(...p.slice(0, 4)) === "EDA1") {
+      this.version = p[4] ?? 0;
+      this.pong?.();
+    } else if (cmd === "I" && p.length === 14) {
+      const v: number[] = [];
+      for (let i = 0; i < 7; i++) v.push(p[i * 2] | (p[i * 2 + 1] << 8));
+      this.inputs = v;
+    } else if (cmd === "x" && p.length === 4) {
+      this.refused.push(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
+    }
+  }
+
+  async disconnect() {
+    const port = this.port;
+    this.port = null;
+    this.queue = [];
+    this.inputs = null;
+    try { await this.reader?.cancel(); } catch { /* ignore */ }
+    try { this.writer?.releaseLock(); } catch { /* ignore */ }
+    try { await port?.close(); } catch { /* ignore */ }
+    this.writer = null;
+    this.set("disconnected");
+  }
+
+  /** Queue a register write. A newer value for the same register replaces a pending one at the end of the queue. */
+  write(addr: number, value: number) {
+    if (this.status !== "connected") return;
+    const last = this.queue[this.queue.length - 1];
+    if (last && last.addr === addr) last.value = value;
+    else if (this.queue.length >= MAX_QUEUE) { this.dropped++; this.queue.shift(); this.queue.push({ addr, value }); }
+    else this.queue.push({ addr, value });
+    void this.pump();
+  }
+
+  /** Put every pin on the real board back to its reset state. */
+  resetPins() {
+    if (this.status !== "connected") return;
+    this.queue = [];
+    this.dropped = 0;
+    void this.writer?.write(frame("Z"));
+  }
+
+  get backlog() {
+    return this.queue.length;
+  }
+
+  private async pump() {
+    if (this.pumping || !this.writer) return;
+    this.pumping = true;
+    try {
+      while (this.queue.length && this.writer) {
+        const batch = this.queue.splice(0, 8);
+        const bytes = new Uint8Array(batch.length * 12);
+        batch.forEach((w, i) => bytes.set(writeFrame(w.addr, w.value), i * 12));
+        await this.writer.write(bytes);
+        this.sent += batch.length;
+      }
+    } catch {
+      this.set("error", "Writing to the board failed. Unplug it, plug it back in and connect again.");
+    } finally {
+      this.pumping = false;
+    }
+  }
+}
+
+export const bridge = new Bridge();

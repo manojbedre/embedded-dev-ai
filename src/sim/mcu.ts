@@ -66,6 +66,10 @@ export class Mcu {
   traces: Record<string, TracePoint[]> = {};
   /** Which source is writing right now (a line number or a HAL function). */
   source = "";
+  /** Called with the bus address and new value of every register that changes (used to mirror to a real board). */
+  onWrite: ((addr: number, value: number, key: string) => void) | null = null;
+  /** Live IDR of ports A..G from a real board. When set, input pins read these levels. */
+  external: number[] | null = null;
 
   private isr = 0xc0; // TXE and TC set after reset
   private rdr = 0;
@@ -242,6 +246,12 @@ export class Mcu {
 
   private log(key: string, before: number, after: number) {
     if (before === after) return;
+    if (this.onWrite) {
+      const m = /^(\w+)\.(\w+)(?:\[(\d+)\])?$/.exec(key)!;
+      const p = PERIPHERAL_BY_NAME[m[1]];
+      const r = findRegister(m[1], m[2])!;
+      this.onWrite(p.base + r.offset + (m[3] ? Number(m[3]) * 4 : 0), after >>> 0, key);
+    }
     this.writes.push({ time: this.now, key, before, after: after >>> 0, source: this.source });
     if (this.writes.length > 400) this.writes.splice(0, this.writes.length - 400);
   }
@@ -284,6 +294,7 @@ export class Mcu {
     if (clk && mode === 2 && port === BOARD.uart.tx.port && pin === BOARD.uart.tx.pin) {
       return this.txLevel();
     }
+    if (this.external) return ((this.external[PORTS.indexOf(port)] >>> pin) & 1) as 0 | 1;
     if (port === BOARD.button.port && pin === BOARD.button.pin) return this.buttonPressed ? 1 : 0;
     if (port === BOARD.uart.tx.port && pin === BOARD.uart.tx.pin) return 0;
     if (clk && mode === 2 && port === BOARD.uart.rx.port && pin === BOARD.uart.rx.pin) return 1; // ST-Link idles high
@@ -317,6 +328,21 @@ export class Mcu {
     this.buttonPressed = pressed;
     const after = this.pinLevel(port, pin);
     if (before !== after) this.edge(port, pin, after === 1);
+    this.sampleSignals();
+  }
+
+  /** New input levels from a real board: update pins and fire EXTI edges like the real chip would. */
+  setExternalInputs(idr: number[] | null) {
+    if (!idr) { this.external = null; return; }
+    const before = PORTS.split("").map((port) => Array.from({ length: 16 }, (_, pin) => this.pinLevel(port, pin)));
+    this.external = idr.slice();
+    this.buttonPressed = ((idr[2] >>> 13) & 1) === 1;
+    PORTS.split("").forEach((port, i) => {
+      for (let pin = 0; pin < 16; pin++) {
+        const now = this.pinLevel(port, pin);
+        if (now !== before[i][pin] && this.pinMode(port, pin) === 0) this.edge(port, pin, now === 1);
+      }
+    });
     this.sampleSignals();
   }
 

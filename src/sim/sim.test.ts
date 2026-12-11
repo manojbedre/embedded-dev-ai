@@ -277,3 +277,36 @@ describe("hints", () => {
     expect(hints[0].text).toContain("GPIOB->MODER |= (1U << 14)");
   });
 });
+
+describe("real board mirroring", () => {
+  it("reports bus addresses of changed registers", () => {
+    const r = new Runner();
+    const seen: string[] = [];
+    r.mcu.onWrite = (a, v) => seen.push(`${a.toString(16)}=${v.toString(16)}`);
+    r.load(`int main(void) {
+      RCC->AHB1ENR |= (1 << 1);
+      GPIOB->MODER = (GPIOB->MODER & ~3U) | 1U;
+      GPIOB->BSRR = 1;
+      GPIOD->AFR[1] = 0x77;
+      while (1); }`);
+    r.step(5, 1e6);
+    expect(seen).toEqual(["40023830=100002", "40020400=281", "40020414=1"]);
+  });
+
+  it("takes real button levels and fires EXTI from them", () => {
+    const r = new Runner();
+    r.load(`
+      void EXTI15_10_IRQHandler(void) { EXTI->PR = 1 << 13; GPIOB->ODR ^= 1; }
+      int main(void) {
+        RCC->AHB1ENR |= 6; RCC->APB2ENR |= 1 << 14; GPIOB->MODER |= 1;
+        SYSCFG->EXTICR[3] = 0x20; EXTI->IMR = 1 << 13; EXTI->RTSR = 1 << 13;
+        NVIC_EnableIRQ(EXTI15_10_IRQn); while (1); }`);
+    r.step(2, 1e6);
+    r.mcu.setExternalInputs([0, 0, 0, 0, 0, 0, 0]);
+    r.mcu.setExternalInputs([0, 0, 1 << 13, 0, 0, 0, 0]);
+    r.step(1, 1e6);
+    expect(r.error).toBeNull();
+    expect(r.isrCount).toBe(1);
+    expect(r.mcu.ledOn("LD1")).toBe(true);
+  });
+});

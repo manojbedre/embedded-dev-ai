@@ -9,6 +9,8 @@ Learn embedded firmware from HAL down to bare-metal registers, with a live STM32
 - **HAL subset**: `HAL_GPIO_Init`, `HAL_GPIO_WritePin/TogglePin/ReadPin`, EXTI callbacks, `HAL_UART_Init/Transmit/Receive` and more. Every HAL call performs real register writes, so you can watch what it does.
 - **Instruments**: 2D board with clickable user button, register bit viewer with a write log, logic analyser (including UART frames) and a serial terminal.
 - **AI tutor**: each learner can add their own Anthropic API key in Settings. The key stays in their browser. The site works without it.
+- **Real board mode**: flash the 1.5 KB bridge firmware (`firmware/bridge`) onto a NUCLEO-F767ZI once by drag and drop, connect from Chrome or Edge (Web Serial), and every lesson can drive the real LEDs and read the real button and pins. GPIO and RCC writes are mirrored to the chip; EXTI and NVIC are emulated in the browser from the real pin levels. See the "Real board" page on the site.
+- **Hints and solution compare**: learners get step-by-step hints and a line diff against the solution. Their code is only replaced if they ask, and can be restored.
 - Progress and code are saved in the browser (no accounts yet).
 
 ## Run it locally
@@ -36,6 +38,8 @@ npm run build      # static site in ./out
 | `src/content/lessons.ts` | All lesson content, starter code, solutions and checks |
 | `src/components/` | Board view, instruments, editor, lesson and tutor UI |
 | `src/app/` | Next.js pages |
+| `src/hw/` | Web Serial link to the bridge firmware |
+| `firmware/bridge/` | Bridge firmware for the NUCLEO-F767ZI (`make` builds the .bin, `make test` runs host tests of the protocol) |
 
 ## Add a lesson
 
