@@ -220,6 +220,20 @@ export class Mcu {
     this.sampleSignals();
   }
 
+  /** Hint when an LED pin is driven high in ODR but its MODER still says input. */
+  private checkLedOutputs(port: string) {
+    const odr = this.raw(`GPIO${port}`, "ODR");
+    for (const led of BOARD.leds) {
+      if (led.port !== port || !((odr >>> led.pin) & 1)) continue;
+      const mode = this.pinMode(port, led.pin);
+      if (mode !== 1) {
+        const hi = led.pin * 2 + 1;
+        this.note(`led-not-output-${led.id}`, "warn",
+          `ODR bit ${led.pin} is 1, but P${port}${led.pin} (${led.id}) is still in ${["input", "output", "alternate function", "analog"][mode]} mode, so the pin is not driven and the LED stays off. Set MODER bits ${hi}:${hi - 1} to 01: GPIO${port}->MODER |= (1U << ${led.pin * 2});`);
+      }
+    }
+  }
+
   private checkIndex(periph: string, reg: string, count: number | undefined, index?: number) {
     if (count && index === undefined) throw new Error(`${periph}->${reg} is an array: write ${periph}->${reg}[0] to ${periph}->${reg}[${count - 1}]`);
     if (!count && index !== undefined) throw new Error(`${periph}->${reg} is not an array`);
@@ -234,6 +248,7 @@ export class Mcu {
 
   private afterWrite(periph: string, reg: string) {
     // Friendly checks for common mistakes.
+    if (periph.startsWith("GPIO") && (reg === "ODR" || reg === "BSRR")) this.checkLedOutputs(periph.slice(4));
     if (periph.startsWith("GPIO") && reg === "MODER") {
       const port = periph.slice(4);
       for (const led of BOARD.leds) {

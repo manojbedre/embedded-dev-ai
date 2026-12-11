@@ -262,3 +262,18 @@ describe("USART3 receive", () => {
     expect(r.mcu.uartOut).toBe("abc");
   });
 });
+
+describe("hints", () => {
+  it("explains why an LED with ODR set but MODER input stays off", () => {
+    const r = run(`int main(void) {
+      RCC->AHB1ENR |= (1 << 1);
+      GPIOB->MODER |= 1;
+      GPIOB->ODR |= (1 << 0) | (1 << 7) | (1 << 14);
+      while (1) { } }`);
+    expect(r.mcu.ledOn("LD1")).toBe(true);
+    expect(r.mcu.ledOn("LD2")).toBe(false);
+    const hints = r.mcu.notes.filter((n) => n.id.startsWith("led-not-output"));
+    expect(hints.map((n) => n.id)).toEqual(["led-not-output-LD2", "led-not-output-LD3"]);
+    expect(hints[0].text).toContain("GPIOB->MODER |= (1U << 14)");
+  });
+});
