@@ -1,8 +1,9 @@
 "use client";
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { bridge } from "./bridge";
 
 export function useBridgeStatus() {
+  useEffect(() => { void bridge.autoConnect(); }, []);
   return useSyncExternalStore(bridge.subscribe, () => bridge.status, () => "disconnected" as const);
 }
 

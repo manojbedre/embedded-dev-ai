@@ -53,12 +53,28 @@ class Bridge {
     this.emit();
   }
 
-  async connect() {
+  private triedAuto = false;
+
+  /**
+   * Reconnect without a prompt to a board this site was already allowed to use.
+   * A page reload or a new tab closes the USB link, so without this a lesson would silently fall back to the simulator.
+   */
+  async autoConnect() {
+    if (this.triedAuto || !this.supported || this.status !== "disconnected") return;
+    this.triedAuto = true;
+    try {
+      const ports = await navigator.serial!.getPorts();
+      const port = ports.find((p) => p.getInfo().usbVendorId === ST_VENDOR_ID);
+      if (port) await this.connect(port, true);
+    } catch { /* stay disconnected; the Connect button still works */ }
+  }
+
+  async connect(known?: SerialPort, quiet = false) {
     if (!this.supported) return this.set("unsupported", "This browser has no Web Serial. Use Chrome or Edge on a computer.");
     if (this.status === "connected" || this.status === "connecting") return;
     this.set("connecting");
     try {
-      const port = await navigator.serial!.requestPort({ filters: [{ usbVendorId: ST_VENDOR_ID }] });
+      const port = known ?? await navigator.serial!.requestPort({ filters: [{ usbVendorId: ST_VENDOR_ID }] });
       await port.open({ baudRate: 115200 });
       this.port = port;
       this.writer = port.writable!.getWriter();
@@ -66,6 +82,7 @@ class Bridge {
       const ok = await this.ping();
       if (!ok) {
         await this.disconnect();
+        if (quiet) return;
         return this.set("error", "The board answered nothing. Flash the bridge firmware (step 1), then press the black RESET button and connect again.");
       }
       this.inputFrames = 0;
@@ -77,6 +94,7 @@ class Bridge {
       this.set("connected");
     } catch (e) {
       const msg = (e as Error).message || String(e);
+      if (quiet) return this.set("disconnected");
       if (/No port selected/i.test(msg)) return this.set("disconnected");
       this.set("error", msg.includes("Failed to open") ? "The port is busy. Close any other serial terminal (CubeIDE, PuTTY, Arduino) and try again." : msg);
     }

@@ -111,6 +111,12 @@ export function Workbench({
           </div>
         )}
         {onBoard && <LinkStats />}
+        {target === "board" && hwStatus !== "connected" && (
+          <div className="note warn small">
+            <b>The board is not connected</b>, so this run only happens in the simulator and the real LEDs and B1 do nothing.
+            Press <b>Connect board</b> above. Reloading the page or opening a new tab closes the USB link.
+          </div>
+        )}
         <CodeEditor
           value={code}
           onChange={setCode}
