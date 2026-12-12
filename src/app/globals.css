@@ -183,3 +183,17 @@ h4 { font-size: 0.85rem; color: var(--muted); margin-top: 8px; }
 .knob { display: grid; grid-template-columns: 190px 1fr 60px; align-items: center; gap: 8px; }
 .knob .muted { grid-column: 1 / -1; padding-left: 4px; }
 .bus { font-size: 12px; color: #a1a1aa; padding: 2px 4px; }
+.configurator section { border-bottom: 1px solid #27272a; padding: 8px 0 10px; }
+.configurator h3 { font-size: 14px; margin: 0 0 6px; }
+.configurator .row { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+.check-label { display: inline-flex; gap: 6px; align-items: center; font-size: 14px; }
+.issues { display: grid; gap: 6px; margin-top: 10px; }
+.file-tabs { display: flex; gap: 6px; margin: 6px 0; }
+.api { font-size: 13px; }
+.api td { padding: 3px 8px 3px 0; vertical-align: top; }
+.flow { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.flow .arrow { color: #71717a; }
+.two-col { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px; }
+@media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
+.brief { max-width: 820px; }
+.api-box { margin-top: 10px; }

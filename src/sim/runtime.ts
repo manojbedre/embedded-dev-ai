@@ -372,6 +372,23 @@ export class Runtime {
       case "__WFI":
         yield { delay: 0.01 };
         return 0;
+      case "HAL_GetTick":
+      case "millis":
+        return Math.floor(this.mcu.now);
+      case "strcmp":
+      case "strncmp": {
+        const a = args[0];
+        const b = args[1];
+        if (isNum(a) || a.t !== "arr" || isNum(b) || b.t !== "arr") throw new RuntimeError(e.line, `${e.name}() needs two strings`);
+        const lim = e.name === "strncmp" ? n(2) : Infinity;
+        for (let i = 0; i < lim; i++) {
+          const x = num(a.a[i] ?? 0, e.line) & 0xff;
+          const y = num(b.a[i] ?? 0, e.line) & 0xff;
+          if (x !== y) return x < y ? -1 : 1;
+          if (x === 0) return 0;
+        }
+        return 0;
+      }
       case "strlen": {
         const a = args[0];
         if (isNum(a) || a.t !== "arr") throw new RuntimeError(e.line, "strlen() needs a string");

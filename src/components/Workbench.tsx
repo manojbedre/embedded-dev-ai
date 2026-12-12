@@ -1,6 +1,6 @@
 "use client";
 import Link from "next/link";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
 import type { Runner } from "@/sim/runtime";
 import { useRunner } from "@/lib/useRunner";
 import { BoardView } from "./BoardView";
@@ -45,14 +45,20 @@ export function CodeEditor({
 type Tab = "registers" | "analyzer" | "terminal" | "messages";
 
 export function Workbench({
-  code, setCode, onFrame, side, toolbarExtra,
+  code, setCode, onFrame, side, toolbarExtra, prelude, runRef,
 }: {
   code: string;
   setCode: (v: string) => void;
   onFrame?: (r: Runner) => void;
   side?: ReactNode;
   toolbarExtra?: ReactNode;
+  /** Generated code that runs before the editor's code (Advanced level init.c). Shown read-only. */
+  prelude?: string;
+  /** Lets the page start a run itself, such as a Deploy button. */
+  runRef?: MutableRefObject<(() => void) | null>;
 }) {
+  const [file, setFile] = useState<"app" | "init">("app");
+  const preludeLines = prelude ? prelude.split("\n").length : 0;
   const [target, setTarget] = useTarget();
   const hwStatus = useBridgeStatus();
   const onBoard = target === "board" && hwStatus === "connected";
@@ -80,8 +86,13 @@ export function Workbench({
 
   const run = (src: string) => {
     if (onBoard) bridge.resetPins();
-    runSim(src);
+    runSim(prelude ? `${prelude}\n${src}` : src);
   };
+  if (runRef) runRef.current = () => run(code);
+  // Lines in the combined program: the prelude first, then the editor's code.
+  const toApp = (line: number) => (line > preludeLines ? line - preludeLines : undefined);
+  const toInit = (line: number) => (prelude && line > 0 && line <= preludeLines ? line : undefined);
+  const errInInit = runner.state === "error" && toInit(runner.errorLine) !== undefined;
   const running = runner.state === "running";
   const noteCount = runner.mcu.notes.length + (runner.error ? 1 : 0);
 
@@ -122,13 +133,32 @@ export function Workbench({
             Press <b>Connect board</b> above. Reloading the page or opening a new tab closes the USB link.
           </div>
         )}
-        <CodeEditor
-          value={code}
-          onChange={setCode}
-          activeLine={running ? runner.currentLine : undefined}
-          errorLine={runner.state === "error" ? runner.errorLine : undefined}
-        />
-        {runner.state === "error" && <div className="note error"><b>Stopped.</b> {runner.error}</div>}
+        {prelude && (
+          <div className="file-tabs">
+            <button className={file === "app" ? "chip active" : "chip"} onClick={() => setFile("app")}>app.c (yours)</button>
+            <button className={file === "init" ? "chip active" : "chip"} onClick={() => setFile("init")}>init.c (generated, read-only)</button>
+          </div>
+        )}
+        {prelude && file === "init" ? (
+          <CodeEditor
+            value={prelude}
+            readOnly
+            activeLine={running ? toInit(runner.currentLine) : undefined}
+            errorLine={runner.state === "error" ? toInit(runner.errorLine) : undefined}
+          />
+        ) : (
+          <CodeEditor
+            value={code}
+            onChange={setCode}
+            activeLine={running ? (prelude ? toApp(runner.currentLine) : runner.currentLine) : undefined}
+            errorLine={runner.state === "error" ? (prelude ? toApp(runner.errorLine) : runner.errorLine) : undefined}
+          />
+        )}
+        {runner.state === "error" && (
+          <div className="note error">
+            <b>Stopped{prelude ? (errInInit ? ` in init.c line ${runner.errorLine}` : runner.errorLine ? ` in app.c line ${runner.errorLine - preludeLines}` : "") : ""}.</b> {runner.error}
+          </div>
+        )}
         {side}
       </div>
       <div className="wb-right">

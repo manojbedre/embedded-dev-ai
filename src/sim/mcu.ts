@@ -82,6 +82,8 @@ export class Mcu {
   now = 0;
   buttonPressed = false;
   uartOut = "";
+  /** Every byte that reached USART3's receiver, as text. */
+  uartIn = "";
   notes: Note[] = [];
   writes: WriteRecord[] = [];
   traces: Record<string, TracePoint[]> = {};
@@ -131,6 +133,7 @@ export class Mcu {
     this.now = 0;
     this.buttonPressed = false;
     this.uartOut = "";
+    this.uartIn = "";
     this.notes = [];
     this.writes = [];
     this.isr = 0xc0;
@@ -990,6 +993,8 @@ export class Mcu {
       this.note("uart-rx", "info", "A key was typed, but USART3 is not set up to receive (needs UE, RE, and PD9 in AF7).");
       return;
     }
+    this.uartIn += String.fromCharCode(byte & 0xff);
+    if (this.uartIn.length > 2000) this.uartIn = this.uartIn.slice(-1000);
     if (this.isr & (1 << 5)) this.isr |= 1 << 3; // overrun
     else this.rdr = byte & 0xff;
     this.isr |= 1 << 5;

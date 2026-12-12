@@ -14,7 +14,8 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         <header className="site-head">
           <Link href="/" className="logo">Embedded<span>Dev</span>AI</Link>
           <nav>
-            <Link href="/learn/">Learn</Link>
+            <Link href="/learn/">Beginner</Link>
+            <Link href="/advanced/">Advanced</Link>
             <Link href="/playground/">Playground</Link>
             <Link href="/board/">Real board</Link>
             <Link href="/settings/">Settings</Link>

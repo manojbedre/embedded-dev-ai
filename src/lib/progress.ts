@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 
 const KEY = "eda.progress.v1";
 
-export type Progress = Record<string, { done: boolean; code?: string; passed?: string[] }>;
+export type Progress = Record<string, { done: boolean; code?: string; passed?: string[]; config?: unknown }>;
 
 export function loadProgress(): Progress {
   if (typeof window === "undefined") return {};
