@@ -9,6 +9,8 @@ import { bridge } from "@/hw/bridge";
 import { useBridgeStatus, useTarget } from "@/hw/useBridge";
 import { registerAt } from "@/sim/reference";
 import { RegisterRef } from "./RegisterRef";
+import { HelperChat } from "./HelperChat";
+import type { HelperContext } from "@/lib/helper";
 
 export function CodeEditor({
   value, onChange, activeLine, errorLine, readOnly, onCaret,
@@ -60,8 +62,10 @@ export function CodeEditor({
 type Tab = "registers" | "analyzer" | "terminal" | "messages";
 
 export function Workbench({
-  code, setCode, onFrame, side, toolbarExtra, prelude, runRef,
+  code, setCode, onFrame, side, toolbarExtra, prelude, runRef, helper,
 }: {
+  /** What the helper chat knows about the current lesson or project. */
+  helper?: Pick<HelperContext, "steps" | "mapping" | "goal">;
   code: string;
   setCode: (v: string) => void;
   onFrame?: (r: Runner) => void;
@@ -183,6 +187,7 @@ export function Workbench({
         )}
         <RegisterRef target={ref.target} line={ref.line} runner={runner} />
         {side}
+        <HelperChat runner={runner} ctx={{ code, preludeLines: prelude ? preludeLines : 0, ...helper }} />
       </div>
       <div className="wb-right">
         {onBoard && (

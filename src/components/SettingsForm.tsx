@@ -12,9 +12,10 @@ export function SettingsForm() {
       className="settings"
       onSubmit={(e) => { e.preventDefault(); saveSettings(s); setSaved(true); }}
     >
-      <h2>AI tutor</h2>
+      <h2>Claude for deeper answers (optional)</h2>
       <p className="muted">
-        The tutor uses your own Anthropic API key. It is stored only in this browser and sent only to Anthropic&apos;s API.
+        The Helper chat is free and works without this. If you add your own Anthropic API key, the Helper can also ask Claude for
+        longer explanations when you tick &quot;Ask Claude instead&quot;. The key is stored only in this browser and sent only to Anthropic&apos;s API.
         Get a key from the Claude Console. Usage is billed to your account.
       </p>
       <label>

@@ -156,3 +156,24 @@ export function registerAt(line: string, col: number): { periph: string; reg: st
   }
   return best ? { periph: best.periph, reg: best.reg, index: best.index } : null;
 }
+
+/** Bit positions a line of code shifts to, such as 28 in (1U << 28) or 6 in (3U << (3 * 2)). */
+export function shiftedBits(line: string): Set<number> {
+  const out = new Set<number>();
+  const re = /<<\s*(\(?[\d\s*+\-()]+\)?)/g;
+  for (let m = re.exec(line); m; m = re.exec(line)) {
+    const expr = m[1].trim();
+    if (!/^[\d\s*+\-()]+$/.test(expr)) continue;
+    let opens = 0;
+    let cut = expr.length;
+    for (let i = 0; i < expr.length; i++) {
+      if (expr[i] === "(") opens++;
+      else if (expr[i] === ")") { if (--opens < 0) { cut = i; break; } }
+    }
+    try {
+      const v = Function(`"use strict"; return (${expr.slice(0, cut)});`)();
+      if (Number.isInteger(v) && v >= 0 && v < 32) out.add(v);
+    } catch { /* not a plain number */ }
+  }
+  return out;
+}

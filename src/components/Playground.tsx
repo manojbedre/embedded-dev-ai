@@ -2,7 +2,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Runner } from "@/sim/runtime";
 import { Workbench } from "./Workbench";
-import { TutorPanel } from "./TutorPanel";
 
 const KEY = "eda.playground.v1";
 
@@ -50,15 +49,6 @@ export function Playground() {
         setCode={update}
         onFrame={(r) => { runnerRef.current = r; }}
         toolbarExtra={<button onClick={() => update(DEFAULT)}>Reset example</button>}
-        side={
-          <TutorPanel
-            getContext={() => {
-              const r = runnerRef.current;
-              const notes = r ? [r.error, ...r.mcu.notes.map((n) => n.text)].filter(Boolean).join("\n") : "";
-              return `Playground code:\n\`\`\`c\n${code}\n\`\`\`\nSimulator messages:\n${notes || "(none)"}`;
-            }}
-          />
-        }
       />
     </div>
   );

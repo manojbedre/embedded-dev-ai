@@ -151,6 +151,7 @@ export function ProjectView({ slug }: { slug: string }) {
           prelude={prelude}
           runRef={runRef}
           onFrame={onFrame}
+          helper={{ goal: project.goal, steps: project.build.map((b, i) => ({ title: `Part ${i + 1}`, detail: b })) }}
           toolbarExtra={
             <>
               <button onClick={doBuild}>Build</button>

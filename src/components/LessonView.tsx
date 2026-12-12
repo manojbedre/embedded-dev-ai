@@ -5,7 +5,6 @@ import { DOCS, LESSONS, type Lesson } from "@/content/lessons";
 import type { Runner } from "@/sim/runtime";
 import { loadProgress, saveLesson } from "@/lib/progress";
 import { CodeEditor, Workbench } from "./Workbench";
-import { TutorPanel } from "./TutorPanel";
 import { HelpPanel, type HelpMode } from "./HelpPanel";
 
 type View = "learn" | "compare" | "practice";
@@ -57,12 +56,6 @@ export function LessonView({ slug }: { slug: string }) {
     }
   }, [lesson, slug]);
 
-  const getContext = () => {
-    const r = runnerRef.current;
-    const notes = r ? [r.error, ...r.mcu.notes.map((n) => n.text)].filter(Boolean).join("\n") : "";
-    return `Lesson: ${lesson.title}\nGoal: ${lesson.goal}\n\nLearner's code:\n\`\`\`c\n${codeRef.current}\n\`\`\`\n\nSimulator messages:\n${notes || "(none)"}\nChecks passed: ${[...passedRef.current].join(", ") || "none"}`;
-  };
-
   const done = lesson.checks.every((c) => passed.has(c.id));
 
   return (
@@ -87,6 +80,7 @@ export function LessonView({ slug }: { slug: string }) {
           code={code}
           setCode={setCode}
           onFrame={onFrame}
+          helper={{ steps: lesson.steps, mapping: lesson.mapping, goal: lesson.goal }}
           toolbarExtra={
             <>
               <button onClick={() => setHelp(help === "hint" ? null : "hint")}>Hint</button>
@@ -116,7 +110,6 @@ export function LessonView({ slug }: { slug: string }) {
                 ))}
                 {done && <p className="small"><b>Try next:</b> {lesson.tryNext}</p>}
               </div>
-              <TutorPanel getContext={getContext} />
             </>
           }
         />
