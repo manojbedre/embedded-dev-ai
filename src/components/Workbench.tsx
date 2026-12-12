@@ -7,10 +7,23 @@ import { BoardView } from "./BoardView";
 import { LogicAnalyzer, Messages, RegisterViewer, Terminal } from "./Instruments";
 import { bridge } from "@/hw/bridge";
 import { useBridgeStatus, useTarget } from "@/hw/useBridge";
+import { registerAt } from "@/sim/reference";
+import { RegisterRef } from "./RegisterRef";
 
 export function CodeEditor({
-  value, onChange, activeLine, errorLine, readOnly,
-}: { value: string; onChange?: (v: string) => void; activeLine?: number; errorLine?: number; readOnly?: boolean }) {
+  value, onChange, activeLine, errorLine, readOnly, onCaret,
+}: {
+  value: string; onChange?: (v: string) => void; activeLine?: number; errorLine?: number; readOnly?: boolean;
+  /** Called with the caret's line text and column when the learner clicks or moves in the code. */
+  onCaret?: (line: string, col: number) => void;
+}) {
+  const caret = (t: HTMLTextAreaElement) => {
+    if (!onCaret) return;
+    const pos = t.selectionStart;
+    const start = value.lastIndexOf("\n", pos - 1) + 1;
+    const end = value.indexOf("\n", pos);
+    onCaret(value.slice(start, end < 0 ? undefined : end), pos - start);
+  };
   const gutter = useRef<HTMLDivElement>(null);
   const lines = value.split("\n").length;
   return (
@@ -27,6 +40,8 @@ export function CodeEditor({
         readOnly={readOnly}
         onScroll={(e) => { if (gutter.current) gutter.current.scrollTop = e.currentTarget.scrollTop; }}
         onChange={(e) => onChange?.(e.target.value)}
+        onClick={(e) => caret(e.currentTarget)}
+        onKeyUp={(e) => { if (e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") caret(e.currentTarget); }}
         onKeyDown={(e) => {
           if (e.key === "Tab" && onChange) {
             e.preventDefault();
@@ -58,6 +73,11 @@ export function Workbench({
   runRef?: MutableRefObject<(() => void) | null>;
 }) {
   const [file, setFile] = useState<"app" | "init">("app");
+  const [ref, setRef] = useState<{ target: { periph: string; reg: string; index?: number } | null; line: string }>({ target: null, line: "" });
+  const onCaret = (line: string, col: number) => {
+    const t = registerAt(line, col);
+    if (t) setRef({ target: t, line });
+  };
   const preludeLines = prelude ? prelude.split("\n").length : 0;
   const [target, setTarget] = useTarget();
   const hwStatus = useBridgeStatus();
@@ -143,6 +163,7 @@ export function Workbench({
           <CodeEditor
             value={prelude}
             readOnly
+            onCaret={onCaret}
             activeLine={running ? toInit(runner.currentLine) : undefined}
             errorLine={runner.state === "error" ? toInit(runner.errorLine) : undefined}
           />
@@ -150,6 +171,7 @@ export function Workbench({
           <CodeEditor
             value={code}
             onChange={setCode}
+            onCaret={onCaret}
             activeLine={running ? (prelude ? toApp(runner.currentLine) : runner.currentLine) : undefined}
             errorLine={runner.state === "error" ? (prelude ? toApp(runner.errorLine) : runner.errorLine) : undefined}
           />
@@ -159,6 +181,7 @@ export function Workbench({
             <b>Stopped{prelude ? (errInInit ? ` in init.c line ${runner.errorLine}` : runner.errorLine ? ` in app.c line ${runner.errorLine - preludeLines}` : "") : ""}.</b> {runner.error}
           </div>
         )}
+        <RegisterRef target={ref.target} line={ref.line} runner={runner} />
         {side}
       </div>
       <div className="wb-right">
