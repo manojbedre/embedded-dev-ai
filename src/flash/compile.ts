@@ -12,7 +12,10 @@ import { Asm, Label, type Cond } from "./thumb";
 import { MONITOR_SOURCE, monitorFits } from "./monitor";
 
 export const FLASH_BASE = 0x08000000;
-const RAM_BASE = 0x20000000;
+// Variables live in SRAM1, not in DTCM (0x20000000). A lesson line such as
+// RCC->AHB1ENR = (1 << 1) | (1 << 2); clears DTCMRAMEN (bit 20), and with the DTCM clock
+// off the chip silently ignores writes there: counters stop and the live view goes quiet.
+const RAM_BASE = 0x20020000;
 const STACK_TOP = 0x20080000;
 const VECTORS = 16 + 110;
 

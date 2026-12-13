@@ -42,6 +42,7 @@ void __eda_put(int i, int v) {
 void __eda_monitor(void) {
   RCC->AHB1ENR |= (1 << 3);
   RCC->APB1ENR |= (1 << 18);
+  if ((GPIOD->MODER & (0xF << 16)) != (0xA << 16)) __eda_monitor_init();
   // The website's ping (A5 50 00 50) arrives faster than this 1 ms loop can read it, so the
   // UART overruns and only the first byte survives. Any incoming byte therefore counts as a
   // ping: the website only ever sends to this program to ask who is there.
