@@ -13,6 +13,8 @@ export interface Module {
   /** Where the part sits on the wiring bench. */
   x: number;
   y: number;
+  /** Already on the NUCLEO board (B1, LD1..LD3): no wires needed. */
+  board?: boolean;
 }
 
 /** A wire from a part's terminal to a board header pin ("PA6", "GND", "3V3", "5V"). */
@@ -76,7 +78,7 @@ export const kindInfo = (k: ModuleKind) => KINDS.find((x) => x.kind === k)!;
 export const BOARD_LEDS: Record<string, string> = { PB0: "LD1 (green)", PB7: "LD2 (blue)", PB14: "LD3 (red)" };
 
 /** Digital header pins (Arduino D2..D8 on the Zio connector) for LEDs and buttons. */
-const DIGITAL = ["PF15", "PE13", "PF14", "PE11", "PF13", "PF12"];
+const DIGITAL = ["PF15", "PE13", "PF14", "PE11", "PF13", "PF12", "PA0"];
 
 /** Pins each kind's signal may use, in the order auto-wiring picks them. */
 export const PIN_CHOICES: Record<ModuleKind, string[]> = {
@@ -97,7 +99,7 @@ export const HEADER: { pin: string; label: string }[] = [
   { pin: "PF13", label: "D7" }, { pin: "PF12", label: "D8" }, { pin: "PD15", label: "D9" }, { pin: "PD14", label: "D10" },
   { pin: "PA6", label: "D12" }, { pin: "PA5", label: "D13" }, { pin: "PB9", label: "D14 SDA" }, { pin: "PB8", label: "D15 SCL" },
   { pin: "PD12", label: "" }, { pin: "PD13", label: "" }, { pin: "PB5", label: "" }, { pin: "PB1", label: "" },
-  { pin: "PB10", label: "" }, { pin: "PB11", label: "" },
+  { pin: "PB10", label: "" }, { pin: "PB11", label: "" }, { pin: "PA0", label: "" },
   { pin: "PB0", label: "LD1" }, { pin: "PB7", label: "LD2" }, { pin: "PB14", label: "LD3" },
 ];
 export const POWER_PINS = new Set(["5V", "3V3", "GND"]);
@@ -145,6 +147,8 @@ export function wireProblem(machine: Machine, mod: Module, term: Terminal, pin: 
     };
     return why[term.role];
   }
+  const boardUser = machine.modules.find((m) => m.board && m.pin === pin);
+  if (boardUser) return `${pin} is used by ${boardUser.name} on the board. Click it on the board drawing to stop using it.`;
   if (!POWER_PINS.has(pin)) {
     const taken = machine.wires.find((w) => w.pin === pin && !(w.mod === mod.id && w.term === term.id));
     if (taken) {
@@ -176,7 +180,7 @@ export function setWire(machine: Machine, modId: string, termId: string, pin: st
 export function autoWire(machine: Machine, modId?: string): Machine {
   let m = machine;
   for (const mod of machine.modules) {
-    if (modId && mod.id !== modId) continue;
+    if ((modId && mod.id !== modId) || mod.board) continue;
     for (const t of TERMINALS[mod.kind]) {
       if (m.wires.some((w) => w.mod === mod.id && w.term === t.id)) continue;
       const pin = allowedPins(mod.kind, t.role).find((p) => !wireProblem(m, mod, t, p));
@@ -199,7 +203,8 @@ export const KNOB_CH: Record<string, { ch: number; header: string }> = {
 
 const headerName = (pin: string) => HEADER.find((h) => h.pin === pin)?.label;
 export const pinLabel = (m: Module) =>
-  !m.pin ? "not wired"
+  m.board ? (m.kind === "button" ? "PC13 · B1 on the board" : `${m.pin} · ${BOARD_LEDS[m.pin]} on the board`)
+  : !m.pin ? "not wired"
   : m.kind === "temp" ? "I2C1 · PB8 SCL / PB9 SDA"
   : m.kind === "button" ? `${m.pin}${headerName(m.pin) ? ` (${headerName(m.pin)})` : ""} · to GND`
   : m.kind === "knob" ? `${m.pin} (${KNOB_CH[m.pin].header})`
@@ -259,6 +264,23 @@ export function describeCond(machine: Machine, c: Cond): string {
 
 /** Turn a list of steps into a straight flowchart. */
 export const stepsToFlow = (steps: Step[]): FlowNode[] => steps.map((step) => ({ id: newNodeId(), t: "do", step }));
+
+/** The parts already on the NUCLEO board. */
+export const BOARD_PARTS: { pin: string; kind: ModuleKind; name: string }[] = [
+  { pin: "PC13", kind: "button", name: "B1" },
+  { pin: "PB0", kind: "led", name: "LD1 green" },
+  { pin: "PB7", kind: "led", name: "LD2 blue" },
+  { pin: "PB14", kind: "led", name: "LD3 red" },
+];
+
+/** Use (or stop using) a part that is already on the board. */
+export function toggleBoardPart(machine: Machine, pin: string): Machine {
+  const have = machine.modules.find((m) => m.board && m.pin === pin);
+  if (have) return removeModule(machine, have.id);
+  const bp = BOARD_PARTS.find((b) => b.pin === pin)!;
+  if (machine.wires.some((w) => w.pin === pin)) return machine;
+  return { ...machine, modules: [...machine.modules, { id: `board${pin}`, kind: bp.kind, name: bp.name, pin, x: 0, y: 0, board: true }] };
+}
 
 export function removeModule(machine: Machine, id: string): Machine {
   return {
@@ -334,7 +356,7 @@ export function checkMachine(machine: Machine): string[] {
     if (n.t === "do" && n.step.k === "follow" && !ids.has(n.step.knob)) out.push("A Follow box uses a knob that was removed.");
     if (n.t === "if" && !ids.has(n.cond.mod)) out.push("A decision uses a part that was removed.");
   }
-  for (const m of machine.modules) {
+  for (const m of machine.modules.filter((x) => !x.board)) {
     for (const t of TERMINALS[m.kind]) {
       const w = machine.wires.find((x) => x.mod === m.id && x.term === t.id);
       if (!w) out.push(`Wire ${m.name}'s ${t.label} (to ${allowedPins(m.kind, t.role).length > 3 ? "a pin" : allowedPins(m.kind, t.role).join(" or ")}).`);
@@ -475,11 +497,13 @@ export function generateCodeMap(machine: Machine): { code: string; lineToNode: M
   }
   if (buttons.length) {
     out();
-    out("  // Buttons: input mode (MODER = 00) with the pull-up on (PUPDR = 01).");
-    out("  // The button connects the pin to GND, so pressed reads 0 and released reads 1.");
     for (const m of buttons) {
-      out(`  GPIO${port(m.pin)}->MODER &= ~(3U << ${bit(m.pin) * 2});   // ${m.name}`);
-      out(`  GPIO${port(m.pin)}->PUPDR = (GPIO${port(m.pin)}->PUPDR & ~(3U << ${bit(m.pin) * 2})) | (1U << ${bit(m.pin) * 2});`);
+      out(`  ${N(m)}_PORT->MODER &= ~(3U << (${N(m)}_PIN * 2));   // ${m.name}: input mode (MODER = 00)`);
+      if (m.board) out(`  // ${m.name} is the board's own button: it has a pull-down, so pressed reads 1.`);
+      else {
+        out(`  ${N(m)}_PORT->PUPDR = (${N(m)}_PORT->PUPDR & ~(3U << (${N(m)}_PIN * 2))) | (1U << (${N(m)}_PIN * 2));   // pull-up on`);
+        out(`  // ${m.name} connects its pin to GND, so pressed reads 0 and released reads 1.`);
+      }
     }
   }
   if (knobs.length) {
@@ -539,7 +563,10 @@ export function generateCodeMap(machine: Machine): { code: string; lineToNode: M
   const cond = (c: Cond): string => {
     const m = mods.find((x) => x.id === c.mod);
     if (!m || !m.pin) return "0";
-    if (c.c === "button") return c.state === "pressed" ? `!(${N(m)}_PORT->IDR & (1 << ${N(m)}_PIN))` : `(${N(m)}_PORT->IDR & (1 << ${N(m)}_PIN))`;
+    if (c.c === "button") {
+      const high = `(${N(m)}_PORT->IDR & (1 << ${N(m)}_PIN))`;
+      return (c.state === "pressed") === !!m.board ? high : `!${high}`;
+    }
     if (c.c === "knob") return `knob_read(${N(m)}_CH) ${c.cmp} ${Math.round(c.value)}`;
     return `temp_read() ${c.cmp} ${Math.round(c.value)}`;
   };
@@ -550,7 +577,8 @@ export function generateCodeMap(machine: Machine): { code: string; lineToNode: M
       if (node.t === "if") {
         const from = L.length;
         say(`// Decision: ${describeCond(machine, node.cond)}`);
-        say(`if (${cond(node.cond)}) {   // ${node.cond.c === "button" ? "a pressed button reads 0" : "yes"}`);
+        const bm = mods.find((x) => x.id === node.cond.mod);
+        say(`if (${cond(node.cond)}) {   // ${node.cond.c === "button" ? (bm?.board ? "B1 reads 1 when pressed" : "a pressed button reads 0") : "yes"}`);
         mark(from);
         emit(node.yes, ind + "  ");
         if (node.no.length) { say("} else {"); emit(node.no, ind + "  "); }
@@ -569,10 +597,13 @@ export function generateCodeMap(machine: Machine): { code: string; lineToNode: M
           else say(`${N(m!)}_PORT->ODR ^= (1 << ${N(m!)}_PIN);           // flip`);
           break;
         case "wait": say(`HAL_Delay(${Math.max(0, Math.round(s.ms))});`); break;
-        case "waitButton":
-          say(s.state === "pressed" ? `while (${N(m!)}_PORT->IDR & (1 << ${N(m!)}_PIN)) { }      // until it reads 0 (pressed)` : `while (!(${N(m!)}_PORT->IDR & (1 << ${N(m!)}_PIN))) { }   // until it reads 1 (released)`);
+        case "waitButton": {
+          const high = `(${N(m!)}_PORT->IDR & (1 << ${N(m!)}_PIN))`;
+          const waitFor = (s.state === "pressed") === !!m!.board ? "1" : "0";
+          say(`while (${waitFor === "1" ? `!${high}` : high}) { }   // until it reads ${waitFor} (${s.state})`);
           say("HAL_Delay(20);   // let the contacts stop bouncing");
           break;
+        }
         case "servo": {
           const a = Math.max(0, Math.min(180, Math.round(s.angle)));
           say(`${N(m!)}_PWM = ${1000 + Math.round((a * 1000) / 180)};          // ${a}° = ${1000 + Math.round((a * 1000) / 180)} µs pulse`);

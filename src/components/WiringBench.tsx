@@ -10,7 +10,7 @@ import {
 export const BENCH_W = 1000;
 export const BENCH_H = 620;
 const PIN_X = 262;
-const pinY = (i: number) => 22 + i * 22;
+const pinY = (i: number) => 16 + i * 21.4;
 const headerPoint = (pin: string) => {
   const i = HEADER.findIndex((h) => h.pin === pin);
   return { x: PIN_X + 5, y: pinY(i) + 5 };
@@ -171,8 +171,10 @@ function PartArt({ m, live, toneHz }: { m: Module; live?: Live; toneHz: number }
  * Run mode: wires are fixed; buttons can be pressed, knobs turned, and every part shows what the chip does.
  */
 export function WiringBench({
-  machine, onChange, onMessage, live, onDropPart,
+  machine, onChange, onMessage, live, onDropPart, onToggleBoard,
 }: {
+  /** Use or stop using B1 / LD1..LD3 (build mode). */
+  onToggleBoard?: (pin: string) => void;
   machine: Machine;
   onChange?: (m: Machine) => void;
   onMessage?: (text: string) => void;
@@ -286,15 +288,36 @@ export function WiringBench({
         <rect x="40" y="250" width="110" height="110" rx="4" fill="#111827" />
         <text x="95" y="300" textAnchor="middle" fontSize="10" fill="#e5e7eb">STM32</text>
         <text x="95" y="314" textAnchor="middle" fontSize="10" fill="#e5e7eb">F767ZI</text>
-        {[["PB0", "LD1", "#22c55e", 90], ["PB7", "LD2", "#3b82f6", 120], ["PB14", "LD3", "#ef4444", 150]].map(([pin, id, c, y]) => (
-          <g key={id as string}>
-            {boardLed(pin as string) && <circle cx="40" cy={y as number} r="12" fill={c as string} opacity="0.35" />}
-            <rect x="32" y={(y as number) - 5} width="16" height="10" rx="2" fill={boardLed(pin as string) ? (c as string) : "#cbd5e1"} stroke="#64748b" />
-            <text x="56" y={(y as number) + 4} fontSize="11" fill="#334155">{id}</text>
-          </g>
-        ))}
-        <circle cx="60" cy="440" r="16" fill="#2563eb" stroke="#1e3a8a" strokeWidth="3" />
-        <text x="84" y="444" fontSize="11" fill="#334155">B1 (on board)</text>
+        {[["PB0", "LD1", "#22c55e", 90], ["PB7", "LD2", "#3b82f6", 120], ["PB14", "LD3", "#ef4444", 150]].map(([pin, id, c, y]) => {
+          const used = machine.modules.find((m) => m.board && m.pin === pin);
+          return (
+            <g key={id as string} className={editing ? "editable" : ""} onClick={() => editing && onToggleBoard?.(pin as string)}>
+              <title>{editing ? (used ? `Stop using ${id}` : `Use ${id} in the flowchart (no wires needed)`) : (id as string)}</title>
+              <rect x="22" y={(y as number) - 12} width="118" height="24" fill="transparent" />
+              {boardLed(pin as string) && <circle cx="40" cy={y as number} r="12" fill={c as string} opacity="0.35" />}
+              <rect x="32" y={(y as number) - 5} width="16" height="10" rx="2" fill={boardLed(pin as string) ? (c as string) : "#cbd5e1"} stroke={used ? "#0891b2" : "#64748b"} strokeWidth={used ? 2.5 : 1} />
+              <text x="56" y={(y as number) + 4} fontSize="11" fill="#334155" fontWeight={used ? "bold" : "normal"}>{used ? `${id} · "${used.name}"` : id}</text>
+            </g>
+          );
+        })}
+        {(() => {
+          const b1 = machine.modules.find((m) => m.board && m.pin === "PC13");
+          const down = !!mcu && mcu.pinLevel("C", 13) === 1;
+          return (
+            <g className={editing || (live && b1 && !live.realBoard) ? "editable" : ""}
+              onClick={() => editing && onToggleBoard?.("PC13")}
+              onPointerDown={() => { if (live && b1 && !live.realBoard) { mcu!.setButton(true); live.redraw(); } }}
+              onPointerUp={() => { if (live && b1 && !live.realBoard) { mcu!.setButton(false); live.redraw(); } }}
+              onPointerLeave={() => { if (live && b1 && !live.realBoard && mcu!.buttonPressed) { mcu!.setButton(false); live.redraw(); } }}>
+              <title>{editing ? (b1 ? "Stop using B1" : "Use B1 in the flowchart (no wires needed)") : live?.realBoard ? "Press the real B1" : "Press B1"}</title>
+              {b1 && <circle cx="60" cy="440" r="23" fill="none" stroke="#0891b2" strokeWidth="3" />}
+              <circle cx="60" cy={down ? 442 : 440} r="16" fill={down ? "#1e40af" : "#2563eb"} stroke="#1e3a8a" strokeWidth="3" />
+              <text x="84" y="436" fontSize="11" fill="#334155" fontWeight={b1 ? "bold" : "normal"}>{b1 ? `B1 · "${b1.name}"` : "B1 (on board)"}</text>
+              <text x="84" y="450" fontSize="9" fill="#64748b">{b1 ? "PC13, pressed = 1" : editing ? "click to use it" : ""}</text>
+            </g>
+          );
+        })()}
+        {editing && <text x="20" y="190" fontSize="9" fill="#64748b">Click LD1–LD3 or B1 to use them</text>}
         <text x="20" y={BENCH_H - 20} fontSize="9" fill="#64748b">Header pins →</text>
 
         {/* Header pins */}
@@ -320,7 +343,7 @@ export function WiringBench({
         {wires}
 
         {/* Parts */}
-        {machine.modules.map((m) => {
+        {machine.modules.filter((m) => !m.board).map((m) => {
           const p = at(m);
           const info = kindInfo(m.kind);
           return (

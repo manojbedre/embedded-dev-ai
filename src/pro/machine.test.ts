@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Runner } from "@/sim/runtime";
 import { compileForFlash } from "@/flash/compile";
-import { TEMPLATES, generateCode, checkMachine, addModule, autoWire, newStep, setWire, wireProblem, TERMINALS, STEP_KINDS, COND_KINDS, newCond, stepsToFlow, type Machine } from "./machine";
+import { TEMPLATES, generateCode, checkMachine, addModule, autoWire, newStep, setWire, wireProblem, TERMINALS, STEP_KINDS, COND_KINDS, toggleBoardPart, newCond, stepsToFlow, type Machine } from "./machine";
 
 const tpl = (id: string) => TEMPLATES.find((t) => t.id === id)!.machine;
 function run(m: Machine) {
@@ -92,6 +92,23 @@ describe("Pro machine builder", () => {
     expect(r.mcu.pinLevel("F", 12)).toBe(1);
     r.mcu.pressPin("F", 13, false); tick(50);
     expect(r.mcu.pinLevel("F", 12)).toBe(0);
+  });
+
+  it("uses B1 and LD1 on the board without wires", () => {
+    let m: Machine = { name: "b", modules: [], wires: [], flow: [], repeat: true };
+    m = toggleBoardPart(toggleBoardPart(m, "PC13"), "PB0");
+    const b1 = m.modules.find((x) => x.pin === "PC13")!, ld1 = m.modules.find((x) => x.pin === "PB0")!;
+    m = { ...m, flow: [{ id: "d", t: "if", cond: { c: "button", mod: b1.id, state: "pressed" }, yes: stepsToFlow([{ k: "led", mod: ld1.id, action: "on" }]), no: stepsToFlow([{ k: "led", mod: ld1.id, action: "off" }]) }] };
+    expect(checkMachine(m)).toEqual([]);
+    expect(() => compileForFlash(generateCode(m), { monitor: true })).not.toThrow();
+    const { r, tick } = run(m);
+    tick(50);
+    expect(r.mcu.pinLevel("B", 0)).toBe(0);
+    r.mcu.setButton(true); tick(50);
+    expect(r.mcu.pinLevel("B", 0)).toBe(1);
+    r.mcu.setButton(false); tick(50);
+    expect(r.mcu.pinLevel("B", 0)).toBe(0);
+    expect(toggleBoardPart(m, "PC13").modules.some((x) => x.pin === "PC13")).toBe(false);
   });
 
   it("explains wrong wires", () => {

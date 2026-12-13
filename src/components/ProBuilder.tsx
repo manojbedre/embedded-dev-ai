@@ -2,7 +2,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   KINDS, TEMPLATES, addModule, allNodes, autoWire, checkMachine, cloneMachine, describeCond, describeStep, generateCodeMap,
-  kindInfo, pinLabel, removeModule, type Machine, type Module, type ModuleKind,
+  kindInfo, pinLabel, removeModule, toggleBoardPart, type Machine, type Module, type ModuleKind,
 } from "@/pro/machine";
 import type { Runner } from "@/sim/runtime";
 import { Workbench } from "./Workbench";
@@ -109,7 +109,14 @@ export function ProBuilder() {
               <button onClick={() => { setMachine({ ...machine, wires: [], modules: machine.modules.map((m) => ({ ...m, pin: "" })) }); setMsg("All wires removed."); }} disabled={!machine.wires.length}>Remove all wires</button>
             </div>
             {msg && <div className="note info small">{msg}</div>}
-            <WiringBench machine={machine} onChange={setMachine} onMessage={setMsg} onDropPart={(k, at) => add(k, at)} />
+            <WiringBench machine={machine} onChange={setMachine} onMessage={setMsg} onDropPart={(k, at) => add(k, at)}
+              onToggleBoard={(pin) => {
+                const next = toggleBoardPart(machine, pin);
+                if (next === machine) { setMsg(`${pin} already has a wire. Remove it first.`); return; }
+                const on = next.modules.length > machine.modules.length;
+                setMsg(on ? `${pin === "PC13" ? "B1" : "The LED"} is now a part of your machine: use it in the flowchart. Rename it in the list below.` : "Stopped using it.");
+                setMachine(next);
+              }} />
             {machine.modules.length > 0 && (
               <ul className="pro-mods">
                 {machine.modules.map((m) => (
