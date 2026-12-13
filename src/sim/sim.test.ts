@@ -644,6 +644,6 @@ describe("real board inputs", () => {
     r.mcu.setExternalInputs([0, 0, 0, 0, 0, 0x1234, 0]);
     r.step(1, 1e5);
     expect(r.isrCount).toBe(1);
-    expect(r.mcu.raw("GPIOB", "ODR") & 1).toBe(1);
+    expect(r.mcu.read("GPIOB", "ODR") & 1).toBe(1);
   });
 });
