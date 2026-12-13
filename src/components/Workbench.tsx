@@ -1,6 +1,6 @@
 "use client";
 import Link from "next/link";
-import { useEffect, useRef, useState, type MutableRefObject, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
 import type { Runner } from "@/sim/runtime";
 import { useRunner } from "@/lib/useRunner";
 import { BoardView } from "./BoardView";
@@ -90,7 +90,8 @@ export function Workbench({
   const hwStatus = useBridgeStatus();
   // Only while "Real board" is chosen: picking Simulator gives the normal simulator back, even with the board plugged in.
   const watching = target === "board" && hwStatus === "connected" && bridge.monitor;
-  const onBoard = target === "board" && hwStatus === "connected" && !bridge.monitor;
+  const onBoard = target === "board" && hwStatus === "connected" && !bridge.monitor && !bridge.plain;
+  const plainSerial = hwStatus === "connected" && bridge.plain;
   const onBoardRef = useRef(onBoard);
   onBoardRef.current = onBoard;
   const { runner, run: runSim, stop, speed, setSpeed, paused, setPaused } = useRunner((r) => {
@@ -179,6 +180,7 @@ export function Workbench({
         )}
         {onBoard && <LinkStats isrCount={runner.isrCount} />}
         {watching && <LiveBoard />}
+        {plainSerial && <BoardSerial />}
         {target === "board" && hwStatus !== "connected" && (
           <div className="note warn small">
             <b>The board is not connected</b>, so this run only happens in the simulator and the real LEDs and B1 do nothing.
@@ -261,6 +263,35 @@ function LinkStats({ isrCount }: { isrCount: number }) {
         <span className="err-text"> · Your board has bridge firmware v{bridge.version}. This lesson needs v3, which fixes lost button presses: download it again on the <Link href="/board/">Real board</Link> page and drag it onto the board.</span>
       )}
       {bridge.inputFrames === 0 && <span className="err-text"> · No pin reports yet: press RESET on the board, then reconnect.</span>}
+    </div>
+  );
+}
+
+/** The board runs a program that talks plain text over the ST-LINK COM port (USART3, 115200). */
+function BoardSerial() {
+  const text = useSyncExternalStore(bridge.subscribe, () => bridge.rxText, () => "");
+  const [line, setLine] = useState("");
+  const [eol, setEol] = useState("\r\n");
+  const out = useRef<HTMLPreElement>(null);
+  useEffect(() => { if (out.current) out.current.scrollTop = out.current.scrollHeight; }, [text]);
+  const send = () => { void bridge.sendText(line + eol); setLine(""); };
+  return (
+    <div className="note small live-board">
+      <div>
+        <b>Board serial (COM port, 115200).</b> The board is running your own program, which talks plain text over USART3.
+        Press the black RESET button on the board to see its output from the start.
+      </div>
+      <pre ref={out} className="board-serial">{text || "(nothing received yet)"}</pre>
+      <div className="live-row">
+        <input value={line} onChange={(e) => setLine(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") send(); }} placeholder="Type and press Enter to send" style={{ flex: 1 }} />
+        <select value={eol} onChange={(e) => setEol(e.target.value)} title="Line ending sent after your text">
+          <option value={"\r\n"}>CR+LF</option>
+          <option value={"\n"}>LF</option>
+          <option value={""}>none</option>
+        </select>
+        <button className="chip" onClick={send}>Send</button>
+        <button className="chip" onClick={() => bridge.clearText()}>Clear</button>
+      </div>
     </div>
   );
 }

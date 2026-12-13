@@ -223,3 +223,4 @@ h4 { font-size: 0.85rem; color: var(--muted); margin-top: 8px; }
 .live-row { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; }
 .live-led { display: inline-flex; gap: 6px; align-items: center; }
 .live-led .dot { width: 14px; height: 14px; border-radius: 50%; border: 2px solid; display: inline-block; }
+.board-serial { max-height: 220px; min-height: 80px; overflow: auto; margin: 0; padding: 8px; background: #0b1220; color: #d1fae5; border-radius: 8px; white-space: pre-wrap; }

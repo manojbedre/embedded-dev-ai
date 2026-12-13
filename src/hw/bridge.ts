@@ -20,6 +20,10 @@ class Bridge {
   b1Presses = 0;
   /** The board runs your own flashed program and only reports its pins (no register writes). */
   monitor = false;
+  /** Neither the bridge nor a live-view program answered: the board is shown as a plain serial port (your own UART program). */
+  plain = false;
+  /** Text received in plain serial mode (most recent part). */
+  rxText = "";
   refused: number[] = [];
   dropped = 0;
   sent = 0;
@@ -88,6 +92,8 @@ class Bridge {
       this.writer = port.writable!.getWriter();
       this.inputFrames = 0;
       this.monitor = false;
+      this.plain = false;
+      this.rxText = "";
       this.readLoop(port);
       let ok = await this.ping();
       if (!ok && this.inputFrames > 0) {
@@ -97,9 +103,11 @@ class Bridge {
         this.version = 3;
       }
       if (!ok) {
-        await this.disconnect();
-        if (quiet) return;
-        return this.set("error", "The board answered nothing. Flash the bridge firmware (step 1), or a program from the ⚡ Flash to board button, then press the black RESET button and connect again.");
+        if (quiet) { await this.disconnect(); return; }
+        // Something else is running, such as your own UART program: keep the port open as a plain serial terminal.
+        this.plain = true;
+        this.set("connected");
+        return;
       }
       this.inputFrames = 0;
       this.b1Presses = 0;
@@ -136,6 +144,9 @@ class Bridge {
           const { value, done } = await this.reader.read();
           if (done) break;
           if (!value) continue;
+          // Keep the raw text too: text that arrives while we wait for a ping reply still shows up in plain mode.
+          this.rxText = (this.rxText + new TextDecoder().decode(value)).slice(-8000);
+          if (this.plain) { this.emit(); continue; }
           for (const f of parser.push(value)) this.onFrame(f.cmd, f.payload);
         }
       } catch {
@@ -191,6 +202,14 @@ class Bridge {
     this.set("disconnected");
   }
 
+  /** Plain serial mode: send typed text to the board. */
+  async sendText(text: string) {
+    if (!this.plain || !this.writer) return;
+    await this.writer.write(new TextEncoder().encode(text));
+  }
+
+  clearText() { this.rxText = ""; this.emit(); }
+
   /**
    * After a flash the ST-LINK restarts the chip and may drop the USB serial port for a moment.
    * Close the link now and reconnect quietly once the new program is up, so the live view returns by itself.
@@ -214,7 +233,7 @@ class Bridge {
 
   /** Queue a register write. A newer value for the same register replaces a pending one at the end of the queue. */
   write(addr: number, value: number) {
-    if (this.status !== "connected") return;
+    if (this.status !== "connected" || this.plain || this.monitor) return;
     const last = this.queue[this.queue.length - 1];
     if (last && last.addr === addr) last.value = value;
     else if (this.queue.length >= MAX_QUEUE) { this.dropped++; this.queue.shift(); this.queue.push({ addr, value }); }

@@ -63,7 +63,7 @@ export function BoardSetup() {
       <div className="row">
         {status === "connected" ? (
           <>
-            <span className="badge ok">Connected</span>
+            <span className="badge ok">Connected{bridge.monitor ? ": your flashed program (live view)" : bridge.plain ? ": plain serial (your own program)" : ": bridge firmware"}</span>
             <button onClick={() => bridge.disconnect()}>Disconnect</button>
           </>
         ) : (

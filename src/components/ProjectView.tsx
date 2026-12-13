@@ -83,6 +83,7 @@ export function ProjectView({ slug }: { slug: string }) {
     if (!doBuild()) return;
     if (bridge.status !== "connected") await bridge.connect();
     if (bridge.status !== "connected") { setBuild({ ok: false, text: "Could not connect to the board. Set it up on the Real board page first." }); return; }
+    if (bridge.plain || bridge.monitor) { setBuild({ ok: false, text: "The board is running a program you flashed, not the bridge firmware, so Deploy can't drive it. Use ⚡ Flash to board instead, or flash the bridge firmware on the Real board page." }); return; }
     bridge.setTarget("board");
     setTimeout(() => runRef.current?.(), 150);
   };
