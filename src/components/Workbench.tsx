@@ -180,7 +180,7 @@ export function Workbench({
         )}
         {onBoard && <LinkStats isrCount={runner.isrCount} />}
         {watching && <LiveBoard />}
-        {plainSerial && <BoardSerial />}
+        {(plainSerial || (watching && bridge.rxText !== "")) && <BoardSerial />}
         {target === "board" && hwStatus !== "connected" && (
           <div className="note warn small">
             <b>The board is not connected</b>, so this run only happens in the simulator and the real LEDs and B1 do nothing.

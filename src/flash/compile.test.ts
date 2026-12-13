@@ -35,9 +35,16 @@ describe("flash compiler", () => {
     expect(res).toEqual(PROJECTS.map((p) => `${p.slug}: ok`));
   });
 
-  it("links the live-view monitor unless the program uses USART3 or SysTick", () => {
+  it("links the live-view monitor, sharing USART3 with programs that use it", () => {
     const lesson = (slug: string) => LESSONS.find((l) => l.slug === slug)!.solution;
     expect(compileForFlash(lesson("exti-interrupt")).monitor).toBe(true);
+    expect(compileForFlash(lesson("exti-interrupt")).sharedUart).toBe(false);
+    const uart = compileForFlash(lesson("uart-hello"));
+    expect([uart.monitor, uart.sharedUart]).toEqual([true, true]);
+    for (const p of PROJECTS) {
+      const img = compileForFlash(`${generateInit(p.solutionConfig, p.solution)}\n${p.solution}`);
+      expect([p.slug, img.monitor, img.sharedUart]).toEqual([p.slug, true, true]);
+    }
     expect(compileForFlash(lesson("exti-interrupt"), { monitor: false }).monitor).toBe(false);
     expect(compileForFlash(`void SysTick_Handler(void) {}\nint main(void) { while (1) {} }`).monitor).toBe(false);
     expect(() => compileForFlash(`void __eda_monitor(void) {}\nint main(void) { while (1) {} }`)).toThrow(/reserved/);

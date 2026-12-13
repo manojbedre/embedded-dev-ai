@@ -17,24 +17,33 @@ export interface Frame { cmd: string; payload: Uint8Array }
 /** Incremental parser: feed bytes, get complete frames with valid checks. */
 export class FrameParser {
   private buf: number[] = [];
+  /** Bytes that were not part of any frame, such as a program's own text on a shared UART. */
+  text: number[] = [];
 
   push(bytes: Uint8Array): Frame[] {
     const out: Frame[] = [];
     for (const b of bytes) this.buf.push(b);
     for (;;) {
       const start = this.buf.indexOf(SYNC);
-      if (start < 0) { this.buf = []; break; }
-      if (start > 0) this.buf.splice(0, start);
+      if (start < 0) { this.text.push(...this.buf); this.buf = []; break; }
+      if (start > 0) this.text.push(...this.buf.splice(0, start));
       if (this.buf.length < 4) break;
       const len = this.buf[2];
-      if (len > 32) { this.buf.shift(); continue; }
+      if (len > 32) { this.text.push(this.buf.shift()!); continue; }
       if (this.buf.length < len + 4) break;
       let check = this.buf[1] ^ len;
       for (let i = 0; i < len; i++) check ^= this.buf[3 + i];
-      if (check !== this.buf[3 + len]) { this.buf.shift(); continue; }
+      if (check !== this.buf[3 + len]) { this.text.push(this.buf.shift()!); continue; }
       out.push({ cmd: String.fromCharCode(this.buf[1]), payload: Uint8Array.from(this.buf.slice(3, 3 + len)) });
       this.buf.splice(0, len + 4);
     }
     return out;
+  }
+
+  /** Take the non-frame bytes collected so far. */
+  takeText(): number[] {
+    const t = this.text;
+    this.text = [];
+    return t;
   }
 }

@@ -9,7 +9,7 @@ import { CompileError, parseProgram, type Expr, type FuncDef, type Program, type
 import { CMSIS_MACROS, IRQN, PERIPHERAL_BY_NAME } from "@/sim/registers";
 import { HAL_CONSTANTS } from "@/sim/hal";
 import { Asm, Label, type Cond } from "./thumb";
-import { MONITOR_SOURCE, monitorFits } from "./monitor";
+import { MONITOR_SOURCE, SHARED_MONITOR_SOURCE, monitorMode } from "./monitor";
 
 export const FLASH_BASE = 0x08000000;
 // Variables live in SRAM1, not in DTCM (0x20000000). A lesson line such as
@@ -49,6 +49,8 @@ export interface FlashImage {
   ramBytes: number;
   /** True when the live-view monitor is linked in (the website can watch the pins). */
   monitor: boolean;
+  /** The monitor shares USART3 with the program's own text. */
+  sharedUart: boolean;
 }
 
 type Elem = 1 | 2 | 4;
@@ -67,11 +69,12 @@ class Compiler {
   private retLabel: Label | null = null;
   private loops: { brk: Label; cont: Label }[] = [];
   private funcPos = new Map<string, number>();
+  private inMonitor = false;
   private tickAddr = 0;
   private strings: { at: number; reg: number; bytes: number[] }[] = [];
   needTick = false;
 
-  constructor(private prog: Program, private monitor: boolean) {}
+  constructor(private prog: Program, private monitor: boolean, private sharedUart = false) {}
 
   private alloc(bytes: number): number {
     const addr = this.ramTop;
@@ -241,6 +244,20 @@ class Compiler {
         return;
       }
       case "assign": {
+        if (this.sharedUart && e.op === "=" && e.target.k === "reg" && e.target.periph === "USART3" && e.target.reg === "TDR" && !this.inMonitor) {
+          // Shared UART: send with interrupts off and TXE re-checked, so a live-view frame
+          // can't start between the program's own TXE wait and this write.
+          this.expr(e.value);
+          a.mov(1, 0);
+          a.cpsid();
+          const wait = new Label();
+          a.bind(wait);
+          a.imm(3, 0x4000481c); a.ldr(2, 3); a.imm(3, 1 << 7); a.and(2, 2, 3); a.cmp0(2); a.bcond("EQ", wait);
+          a.imm(3, 0x40004828); a.str(1, 3);
+          a.cpsie();
+          a.mov(0, 1);
+          return;
+        }
         const w = this.addr(e.target);
         a.push([0]);
         this.expr(e.value);
@@ -476,6 +493,7 @@ class Compiler {
     const a = this.a;
     if (f.params.length > 4) fail(f.line, "Functions with more than 4 parameters can't be flashed yet");
     this.funcPos.set(f.name, a.pos);
+    this.inMonitor = f.name.startsWith("__eda_");
     this.frame = 0;
     this.scopes = [new Map()];
     this.retLabel = new Label();
@@ -538,6 +556,15 @@ class Compiler {
       if (prog.funcs.has("SysTick_Handler")) fail(prog.funcs.get("SysTick_Handler")!.line, "HAL_Delay/HAL_GetTick use SysTick, so this program can't also define SysTick_Handler");
       sysTick = a.pos;
       a.imm(3, this.tickAddr); a.ldr(0, 3); a.imm(1, 1); a.add(0, 0, 1); a.str(0, 3);
+      if (this.monitor && this.sharedUart) {
+        // A frame just took ~1.6 ms with this handler busy: add the tick that was missed.
+        const fix = this.globals.get("__eda_tick_fix") as Extract<Var, { where: "global" }>;
+        const skip = new Label();
+        a.imm(2, fix.addr); a.ldr(1, 2); a.cmp0(1); a.bcond("EQ", skip);
+        a.movi8(1, 0); a.str(1, 2);
+        a.ldr(0, 3); a.imm(1, 1); a.add(0, 0, 1); a.str(0, 3);
+        a.bind(skip);
+      }
       if (this.monitor) a.bTail("__eda_monitor", 1); else a.bx(14);
     }
 
@@ -595,7 +622,7 @@ class Compiler {
       }
     }
     const symbols = [{ name: "Reset_Handler", addr: FLASH_BASE + reset }, ...[...this.funcPos].map(([name, pos]) => ({ name, addr: FLASH_BASE + pos }))];
-    return { bin: img, symbols, ramBytes: ramWords * 4, monitor: this.monitor };
+    return { bin: img, symbols, ramBytes: ramWords * 4, monitor: this.monitor, sharedUart: this.monitor && this.sharedUart };
   }
 }
 
@@ -604,16 +631,17 @@ export function compileForFlash(src: string, opts: { monitor?: boolean } = {}): 
   const isPeriph = (n: string) => n in PERIPHERAL_BY_NAME;
   const prog = parseProgram(src, isPeriph);
   for (const name of prog.funcs.keys()) if (name.startsWith("__eda_")) fail(prog.funcs.get(name)!.line, "Names starting with __eda_ are reserved");
-  const withMonitor = (opts.monitor ?? true) && monitorFits(src, new Set(prog.funcs.keys()));
+  const mode = (opts.monitor ?? true) ? monitorMode(src, new Set(prog.funcs.keys())) : null;
+  const withMonitor = mode !== null;
   if (/\bstr(len|cmp|ncmp)\s*\(/.test(src)) {
     const lib = parseProgram(STRING_LIB, isPeriph);
     for (const [k, f] of lib.funcs) prog.funcs.set(k, f);
   }
   if (withMonitor) {
     // Link the monitor after the learner's code, so their line numbers stay the same.
-    const mon = parseProgram(MONITOR_SOURCE, isPeriph);
+    const mon = parseProgram(mode === "shared" ? SHARED_MONITOR_SOURCE : MONITOR_SOURCE, isPeriph);
     for (const [k, f] of mon.funcs) prog.funcs.set(k, f);
     prog.globals.push(...mon.globals);
   }
-  return new Compiler(prog, withMonitor).build();
+  return new Compiler(prog, withMonitor, mode === "shared").build();
 }

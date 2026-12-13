@@ -76,7 +76,81 @@ void __eda_monitor(void) {
 }
 `;
 
-/** The monitor shares USART3 and SysTick, so it stays out of programs that use either. */
-export function monitorFits(src: string, funcs: Set<string>): boolean {
-  return !/\bUSART3\b|\bHAL_UART|\bhuart/.test(src) && !funcs.has("SysTick_Handler") && !funcs.has("USART3_IRQHandler");
+/**
+ * Shared-UART version, for programs that use USART3 themselves (the UART lesson, the Advanced
+ * projects). It never reads the receiver, so every byte you type still reaches the program.
+ * Every 50 ms it sends a whole frame at once (about 1.6 ms) so frames never mix with the
+ * program's text, then adds the tick it missed. Every 500 ms it also announces itself, so
+ * the website can recognise it without sending a ping the program would receive.
+ * The compiler wraps the program's own USART3->TDR writes so they can't land inside a frame.
+ */
+export const SHARED_MONITOR_SOURCE = `
+int __eda_ms;
+int __eda_hello;
+int __eda_tick_fix;
+
+void __eda_monitor_init(void) {
+  RCC->AHB1ENR |= (1 << 3);
+  RCC->APB1ENR |= (1 << 18);
+  GPIOD->MODER = (GPIOD->MODER & ~(0xF << 16)) | (0xA << 16);
+  GPIOD->AFR[1] = (GPIOD->AFR[1] & ~0xFF) | 0x77;
+  USART3->BRR = 139;
+  USART3->CR1 = 0xD;
+}
+
+int __eda_sendb(int b, int check) {
+  while (!(USART3->ISR & (1 << 7))) { }
+  USART3->TDR = b & 0xFF;
+  return check ^ (b & 0xFF);
+}
+
+void __eda_sendw(int v) {
+  __eda_sendb(v, 0);
+  __eda_sendb(v >> 8, 0);
+}
+
+int __eda_x2(int v) { return (v & 0xFF) ^ ((v >> 8) & 0xFF); }
+
+void __eda_monitor(void) {
+  int x;
+  RCC->AHB1ENR |= (1 << 3);
+  RCC->APB1ENR |= (1 << 18);
+  if (!(USART3->CR1 & 1)) return;   // the program hasn't switched the UART on (yet)
+  __eda_ms++;
+  __eda_hello++;
+  if (__eda_hello >= 500) {
+    __eda_hello = 0;
+    __eda_sendb(0xA5, 0);
+    x = __eda_sendb(0x70, 0);
+    x = __eda_sendb(5, x);
+    x = __eda_sendb(0x45, x); x = __eda_sendb(0x44, x); x = __eda_sendb(0x41, x); x = __eda_sendb(0x31, x);
+    x = __eda_sendb(${MONITOR_VERSION}, x);
+    __eda_sendb(x, 0);
+    __eda_tick_fix = 1;
+  }
+  if (__eda_ms >= 50) {
+    int a = GPIOA->IDR & 0xFFFF;
+    int b = GPIOB->IDR & 0xFFFF;
+    int c = GPIOC->IDR & 0xFFFF;
+    int d = GPIOD->IDR & ~(3 << 8) & 0xFFFF;
+    int e = GPIOE->IDR & 0xFFFF;
+    int f = GPIOF->IDR & 0xFFFF;
+    int g = GPIOG->IDR & 0xFFFF;
+    __eda_ms = 0;
+    x = 0x49 ^ 14 ^ __eda_x2(a) ^ __eda_x2(b) ^ __eda_x2(c) ^ __eda_x2(d) ^ __eda_x2(e) ^ __eda_x2(f) ^ __eda_x2(g);
+    __eda_sendb(0xA5, 0);
+    __eda_sendb(0x49, 0);
+    __eda_sendb(14, 0);
+    __eda_sendw(a); __eda_sendw(b); __eda_sendw(c); __eda_sendw(d); __eda_sendw(e); __eda_sendw(f); __eda_sendw(g);
+    __eda_sendb(x, 0);
+    __eda_tick_fix = 1;
+  }
+}
+`;
+
+/** Shared mode: the program uses USART3 too. Not possible when it brings its own SysTick_Handler. */
+export function monitorMode(src: string, funcs: Set<string>): "own" | "shared" | null {
+  if (funcs.has("SysTick_Handler")) return null;
+  if (/\bHAL_UART|\bhuart/.test(src)) return null;
+  return /\bUSART3\b/.test(src) || funcs.has("USART3_IRQHandler") ? "shared" : "own";
 }

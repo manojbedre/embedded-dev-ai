@@ -95,7 +95,10 @@ class Bridge {
       this.plain = false;
       this.rxText = "";
       this.readLoop(port);
-      let ok = await this.ping();
+      // A flashed program that shares USART3 with its own text announces itself every 500 ms and must not
+      // receive ping bytes (they would land in the program's input), so listen first.
+      let ok = await this.waitForPong(700);
+      if (!ok) ok = await this.ping();
       if (!ok && this.inputFrames > 0) {
         // No answer to the ping, but pin reports are arriving: a flashed program with the live-view monitor.
         ok = true;
@@ -127,6 +130,13 @@ class Bridge {
     }
   }
 
+  private waitForPong(ms: number): Promise<boolean> {
+    return new Promise((resolve) => {
+      const t = setTimeout(() => { this.pong = null; resolve(false); }, ms);
+      this.pong = () => { clearTimeout(t); this.pong = null; resolve(true); };
+    });
+  }
+
   private ping(): Promise<boolean> {
     return new Promise((resolve) => {
       const t = setTimeout(() => { this.pong = null; resolve(false); }, 1500);
@@ -144,10 +154,18 @@ class Bridge {
           const { value, done } = await this.reader.read();
           if (done) break;
           if (!value) continue;
-          // Keep the raw text too: text that arrives while we wait for a ping reply still shows up in plain mode.
-          this.rxText = (this.rxText + new TextDecoder().decode(value)).slice(-8000);
-          if (this.plain) { this.emit(); continue; }
+          if (this.plain) {
+            this.rxText = (this.rxText + new TextDecoder().decode(value)).slice(-8000);
+            this.emit();
+            continue;
+          }
           for (const f of parser.push(value)) this.onFrame(f.cmd, f.payload);
+          // Bytes outside frames are the program's own text (shared UART) or text seen before plain mode starts.
+          const t = parser.takeText();
+          if (t.length) {
+            this.rxText = (this.rxText + new TextDecoder().decode(Uint8Array.from(t))).slice(-8000);
+            this.emit();
+          }
         }
       } catch {
         if (this.port === port) this.set("error", "The USB link was lost. Is the board still plugged in?");
@@ -204,7 +222,7 @@ class Bridge {
 
   /** Plain serial mode: send typed text to the board. */
   async sendText(text: string) {
-    if (!this.plain || !this.writer) return;
+    if (!(this.plain || this.monitor) || !this.writer) return;
     await this.writer.write(new TextEncoder().encode(text));
   }
 
