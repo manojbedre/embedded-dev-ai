@@ -13,7 +13,37 @@ export interface ProjectConfig {
   pwm: { enabled: boolean; led: "LD1" | "LD2"; freqHz: number };
   adc: { enabled: boolean; pin: AnalogPin };
   i2c: { enabled: boolean };
+  /** System clock. Older saved configurations have none, which means 16 MHz. */
+  clock?: { mhz: ClockMhz };
 }
+
+export type ClockMhz = 16 | 96 | 216;
+
+export interface ClockPlan {
+  mhz: ClockMhz;
+  sysclk: number; pclk1: number; pclk2: number; timclk1: number;
+  /** PLL settings from the Nucleo's 8 MHz HSE (ST-LINK clock, bypass). */
+  m: number; n: number; p: number; q: number; latency: number; apb1Div: number; apb2Div: number; overdrive: boolean;
+}
+
+/** The three clock setups the configurator offers. 96 and 216 MHz use the PLL from HSE. */
+export function clockPlan(c: ProjectConfig): ClockPlan {
+  const mhz = c.clock?.mhz ?? 16;
+  if (mhz === 96) return { mhz, sysclk: 96e6, pclk1: 48e6, pclk2: 96e6, timclk1: 96e6, m: 4, n: 192, p: 4, q: 8, latency: 3, apb1Div: 2, apb2Div: 1, overdrive: false };
+  if (mhz === 216) return { mhz, sysclk: 216e6, pclk1: 54e6, pclk2: 108e6, timclk1: 108e6, m: 4, n: 216, p: 2, q: 9, latency: 7, apb1Div: 4, apb2Div: 2, overdrive: true };
+  return { mhz: 16, sysclk: 16e6, pclk1: 16e6, pclk2: 16e6, timclk1: 16e6, m: 0, n: 0, p: 0, q: 0, latency: 0, apb1Div: 1, apb2Div: 1, overdrive: false };
+}
+
+/** I2C TIMINGR for 100 kHz standard mode, from the I2C kernel clock (APB1). Gives 0x00303D5B at 16 MHz. */
+export function i2cTiming(pclk1: number): number {
+  const presc = Math.max(0, Math.round(pclk1 / 16e6) - 1);
+  const t = (presc + 1) / pclk1;
+  const scll = Math.round(5.75e-6 / t) - 1, sclh = Math.round(3.875e-6 / t) - 1;
+  const scldel = Math.max(0, Math.ceil(250e-9 / t - 1e-9) - 1);
+  return ((presc << 28) | (scldel << 20) | (0 << 16) | (sclh << 8) | scll) >>> 0;
+}
+
+const MHZ = (hz: number) => `${hz / 1e6} MHz`;
 
 export const EMPTY_CONFIG: ProjectConfig = {
   leds: { LD1: false, LD2: false, LD3: false },
@@ -47,9 +77,11 @@ export function checkConfig(c: ProjectConfig): ConfigIssue[] {
   if (c.pwm.enabled && c.leds[c.pwm.led]) {
     out.push({ level: "error", text: `${c.pwm.led} is set as a plain output and as the PWM output. A pin can only have one job: untick it under LEDs.` });
   }
+  const clk = clockPlan(c);
+  if (clk.mhz !== 16) out.push({ level: "info", text: `Clock: HSE 8 MHz -> PLL (M ${clk.m}, N ${clk.n}, P ${clk.p}) = ${MHZ(clk.sysclk)}. APB1 ${MHZ(clk.pclk1)} (timers ${MHZ(clk.timclk1)}), APB2 ${MHZ(clk.pclk2)}, ${clk.latency} flash wait states${clk.overdrive ? ", over-drive on" : ""}.` });
   if (c.uart.enabled) {
-    const brr = Math.round(16_000_000 / c.uart.baud);
-    const real = 16_000_000 / brr;
+    const brr = Math.round(clk.pclk1 / c.uart.baud);
+    const real = clk.pclk1 / brr;
     const err = Math.abs(real - c.uart.baud) / c.uart.baud;
     out.push({ level: err > 0.02 ? "warn" : "info", text: `USART3: BRR = ${brr}, real baud ${Math.round(real)} (${(err * 100).toFixed(2)}% off).${err > 0.02 ? " Over 2% is likely to garble characters." : ""}` });
     if (c.uart.baud !== 115200) out.push({ level: "warn", text: "The on-screen terminal and the ST-LINK port listen at 115200 baud." });
@@ -97,6 +129,7 @@ export function generateInit(c: ProjectConfig, app = ""): string {
   const L: string[] = [];
   const out = (s = "") => L.push(s);
   const leds = (Object.keys(c.leds) as LedId[]).filter((l) => c.leds[l]);
+  const clk = clockPlan(c);
   const ahb = new Set<number>();
   if (leds.length || c.pwm.enabled || c.i2c.enabled) ahb.add(1);
   if (c.button !== "off") ahb.add(2);
@@ -239,10 +272,45 @@ export function generateInit(c: ProjectConfig, app = ""): string {
     out();
   }
 
+  // ---- system clock ----
+  if (clk.mhz !== 16) {
+    const pBits = clk.p / 2 - 1;
+    const ppre = (d: number) => (d === 1 ? 0 : 3 + Math.log2(d));
+    out(`void system_clock_config(void)`);
+    out("{");
+    out(`  // ${MHZ(clk.sysclk)} from the 8 MHz HSE that the ST-LINK supplies. Order matters: every step waits for the last.`);
+    out("  RCC->APB1ENR |= (1 << 28);                         // PWR clock (for over-drive)");
+    out("  RCC->CR |= (1 << 18) | (1 << 16);                  // HSEBYP + HSEON: take the ST-LINK's ready-made clock");
+    out("  while (!(RCC->CR & (1 << 17))) { }                 // HSERDY");
+    out(`  RCC->PLLCFGR = (${clk.m} << 0)                          // M: 8 MHz / ${clk.m} = ${8 / clk.m} MHz into the VCO`);
+    out(`               | (${clk.n} << 6)                        // N: x ${clk.n} = ${(8 / clk.m) * clk.n} MHz VCO`);
+    out(`               | (${pBits} << 16)                         // P: /${clk.p} = ${MHZ(clk.sysclk)} SYSCLK`);
+    out("               | (1 << 22)                         // source: HSE");
+    out(`               | (${clk.q} << 24);                       // Q: /${clk.q} = 48 MHz for USB`);
+    out("  RCC->CR |= (1 << 24);                              // PLLON");
+    out("  while (!(RCC->CR & (1 << 25))) { }                 // PLLRDY");
+    if (clk.overdrive) {
+      out("  PWR->CR1 |= (1 << 16);                             // over-drive: needed above 180 MHz");
+      out("  while (!(PWR->CSR1 & (1 << 16))) { }              // ODRDY");
+      out("  PWR->CR1 |= (1 << 17);                             // ODSWEN");
+      out("  while (!(PWR->CSR1 & (1 << 17))) { }              // ODSWRDY");
+    }
+    out(`  FLASH->ACR = ${clk.latency} | (1 << 8) | (1 << 9);                 // ${clk.latency} wait states BEFORE speeding up, prefetch + ART`);
+    out(`  RCC->CFGR = (${ppre(clk.apb1Div)} << 10)                       // APB1 = HCLK / ${clk.apb1Div} = ${MHZ(clk.pclk1)} (max 54)`);
+    out(`            | (${ppre(clk.apb2Div)} << 13)                       // APB2 = HCLK / ${clk.apb2Div} = ${MHZ(clk.pclk2)} (max 108)`);
+    out("            | (2 << 0);                        // SW = PLL");
+    out("  while (((RCC->CFGR >> 2) & 3) != 2) { }            // wait until SWS says PLL");
+    out("}");
+    out();
+  }
+
   // ---- system_init ----
   out("void system_init(void)");
   out("{");
-  out("  // Clock: 16 MHz HSI after reset (no PLL). Timers, USART3 and I2C1 all run from 16 MHz.");
+  if (clk.mhz === 16) out("  // Clock: 16 MHz HSI after reset (no PLL). Timers, USART3 and I2C1 all run from 16 MHz.");
+  else {
+    out(`  system_clock_config();                             // ${MHZ(clk.sysclk)}: do this first, everything below is timed from it`);
+  }
   if (ahb.size) {
     const bits = [...ahb].sort().map((i) => `(1 << ${i})`).join(" | ");
     out(`  RCC->AHB1ENR |= ${bits};   // GPIO ${[...ahb].sort().map((i) => "ABCDEFG"[i]).join(", ")}`);
@@ -269,12 +337,12 @@ export function generateInit(c: ProjectConfig, app = ""): string {
     }
   }
   if (c.uart.enabled) {
-    const brr = Math.round(16_000_000 / c.uart.baud);
+    const brr = Math.round(clk.pclk1 / c.uart.baud);
     out();
     out(`  // USART3 on PD8 (TX) / PD9 (RX), AF7, ${c.uart.baud} baud: the ST-LINK virtual COM port`);
     out("  GPIOD->MODER  = (GPIOD->MODER & ~(0xFU << 16)) | (0xAU << 16);");
     out("  GPIOD->AFR[1] = (GPIOD->AFR[1] & ~0xFFU) | 0x77U;");
-    out(`  USART3->BRR = ${brr};                                 // 16 MHz / ${c.uart.baud}`);
+    out(`  USART3->BRR = ${brr};                                 // APB1 ${MHZ(clk.pclk1)} / ${c.uart.baud}`);
     out(`  USART3->CR1 = (1 << 3) | (1 << 2)${c.uart.rxInterrupt ? " | (1 << 5)" : ""};   // TE, RE${c.uart.rxInterrupt ? ", RXNEIE" : ""}`);
     out("  USART3->CR1 |= (1 << 0);                           // UE");
     if (c.uart.rxInterrupt) out("  NVIC_EnableIRQ(USART3_IRQn);");
@@ -288,7 +356,7 @@ export function generateInit(c: ProjectConfig, app = ""): string {
     const sh = (m.pin % 8) * 4;
     out(`  GPIOB->MODER = (GPIOB->MODER & ~(3U << ${m.pin * 2})) | (2U << ${m.pin * 2});`);
     out(`  GPIOB->AFR[${afr}] = (GPIOB->AFR[${afr}] & ~(0xFU << ${sh})) | (2U << ${sh});`);
-    out(`  ${m.tim}->PSC = 16 - 1;                              // 1 MHz count`);
+    out(`  ${m.tim}->PSC = ${clk.timclk1 / 1e6} - 1;                              // timer clock ${MHZ(clk.timclk1)} / ${clk.timclk1 / 1e6} = 1 MHz count`);
     out(`  ${m.tim}->ARR = ${arr};                                // ${c.pwm.freqHz} Hz`);
     out(`  ${m.tim}->${m.ccmr} |= (6U << ${m.shift}) | (1U << ${m.shift - 1});   // PWM mode 1, preload`);
     out(`  ${m.tim}->CCR${m.ch} = 0;                                // start at 0 %`);
@@ -304,6 +372,7 @@ export function generateInit(c: ProjectConfig, app = ""): string {
     out(`  ADC1->SQR3 = ${a.ch};`);
     if (a.ch < 10) out(`  ADC1->SMPR2 |= (4U << ${a.ch * 3});                // 84-cycle sample time`);
     else out(`  ADC1->SMPR1 |= (4U << ${(a.ch - 10) * 3});                // 84-cycle sample time`);
+    if (clk.pclk2 / 2 > 36e6) out(`  ADC->CCR = (1 << 16);                              // ADC clock = APB2 ${MHZ(clk.pclk2)} / 4 = ${MHZ(clk.pclk2 / 4)} (max 36)`);
     out("  ADC1->CR2 |= 1;                                    // ADON");
   }
   if (c.i2c.enabled) {
@@ -313,14 +382,20 @@ export function generateInit(c: ProjectConfig, app = ""): string {
     out("  GPIOB->OTYPER |= (1 << 8) | (1 << 9);");
     out("  GPIOB->PUPDR  = (GPIOB->PUPDR & ~(0xFU << 16)) | (0x5U << 16);");
     out("  GPIOB->AFR[1] = (GPIOB->AFR[1] & ~0xFFU) | 0x44U;");
-    out("  I2C1->TIMINGR = 0x00303D5B;");
+    out(`  I2C1->TIMINGR = 0x${i2cTiming(clk.pclk1).toString(16).toUpperCase().padStart(8, "0")};                       // 100 kHz from APB1 ${MHZ(clk.pclk1)}`);
     out("  I2C1->CR1 |= 1;                                    // PE");
   }
   if (c.tick.enabled) {
     out();
-    out(`  // TIM2: 1 ms ticks, interrupt every ${c.tick.periodMs} ms -> on_tick()`);
-    out("  TIM2->PSC = 16000 - 1;");
-    out(`  TIM2->ARR = ${c.tick.periodMs} - 1;`);
+    if (clk.timclk1 / 1000 <= 65536) {
+      out(`  // TIM2: 1 ms ticks, interrupt every ${c.tick.periodMs} ms -> on_tick()`);
+      out(`  TIM2->PSC = ${clk.timclk1 / 1000} - 1;                            // ${MHZ(clk.timclk1)} / ${clk.timclk1 / 1000} = 1 kHz`);
+      out(`  TIM2->ARR = ${c.tick.periodMs} - 1;`);
+    } else {
+      out(`  // TIM2: 0.1 ms ticks (PSC is only 16 bits, so 1 ms ticks don't fit at ${MHZ(clk.timclk1)}), interrupt every ${c.tick.periodMs} ms -> on_tick()`);
+      out(`  TIM2->PSC = ${clk.timclk1 / 10000} - 1;                            // ${MHZ(clk.timclk1)} / ${clk.timclk1 / 10000} = 10 kHz`);
+      out(`  TIM2->ARR = ${c.tick.periodMs * 10} - 1;                           // TIM2 is 32-bit`);
+    }
     out("  TIM2->EGR = 1;");
     out("  TIM2->SR = 0;");
     out("  TIM2->DIER |= 1;                                   // UIE");

@@ -41,8 +41,8 @@ export function BoardSetup() {
 
       <h2>1. Flash the bridge firmware (once, and again after updates)</h2>
       <p className="small">
-        Current version: <b>v3</b> (button presses are never lost, even when unused pins flicker).
-        {status === "connected" && (bridge.version >= 2 ? " Your board is up to date." : ` Your board has v${bridge.version}: flash the new file below.`)}
+        Current version: <b>v4</b> (it can now switch the chip's clock up to 216 MHz for the clock project, and refuses any clock change that would crash the chip).
+        {status === "connected" && (bridge.version >= 4 ? " Your board is up to date." : ` Your board has v${bridge.version}: flash the new file below.`)}
       </p>
       <ol>
         <li>Plug the board into your computer with the USB cable on the ST-LINK side (the end with the small debugger chip).</li>

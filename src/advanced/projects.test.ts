@@ -28,6 +28,9 @@ const script: Record<string, (p: ReturnType<typeof play>) => void> = {
     r.mcu.analog.PA3 = 3.25; tick(300);
     r.mcu.analog.PA3 = 1.0; tick(2200);
   },
+  "full-speed-clock": ({ tick }) => {
+    tick(1600);
+  },
   "data-logger": ({ tick, press }) => {
     tick(2100); press(); tick(1200); press(); tick(1200);
   },
@@ -49,5 +52,15 @@ describe.each(PROJECTS)("project $slug", (project) => {
     const p = play(project.slug, project.starter, project.solutionConfig);
     p.tick(200);
     expect(p.r.error).toBeNull();
+  });
+});
+
+describe("full-speed-clock", () => {
+  it("does not pass on the 16 MHz default clock", () => {
+    const project = PROJECTS.find((x) => x.slug === "full-speed-clock")!;
+    const p = play(project.slug, project.solution, { ...project.solutionConfig, clock: { mhz: 16 } });
+    p.tick(1600);
+    expect(p.passed.has("pll")).toBe(false);
+    expect(p.r.mcu.uartOut).toContain("SYSCLK=16 MHz");
   });
 });

@@ -8,6 +8,8 @@ import { loadProgress, saveLesson } from "@/lib/progress";
 import { bridge } from "@/hw/bridge";
 import { Workbench } from "./Workbench";
 import { Configurator } from "./Configurator";
+import { TheoryView } from "./TheoryView";
+import { THEORY } from "@/content/theory";
 
 type View = "brief" | "configure" | "code";
 
@@ -122,6 +124,12 @@ export function ProjectView({ slug }: { slug: string }) {
             <span className="badge">Simulate</span><span className="arrow">→</span>
             <span className="badge">Deploy to board</span>
           </div>
+          {THEORY[project.slug] && (
+            <>
+              <h2>Understand it first</h2>
+              <TheoryView theory={THEORY[project.slug]} />
+            </>
+          )}
           <h2>Configure</h2>
           <ul>{project.configure.map((t) => <li key={t}>{t}</li>)}</ul>
           <h2>Then write the logic</h2>

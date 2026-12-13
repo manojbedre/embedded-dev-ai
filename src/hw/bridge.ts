@@ -276,11 +276,15 @@ class Bridge {
     this.pumping = true;
     try {
       while (this.queue.length && this.writer) {
-        const batch = this.queue.splice(0, 8);
+        // A clock switch (RCC->CFGR) retunes the board's UART: send it last in its batch and
+        // give the board a moment, so no byte arrives while the baud rate changes.
+        const cut = this.queue.slice(0, 8).findIndex((w) => w.addr >>> 0 === 0x40023808);
+        const batch = this.queue.splice(0, cut >= 0 ? cut + 1 : 8);
         const bytes = new Uint8Array(batch.length * 12);
         batch.forEach((w, i) => bytes.set(writeFrame(w.addr, w.value), i * 12));
         await this.writer.write(bytes);
         this.sent += batch.length;
+        if (cut >= 0) await new Promise((r) => setTimeout(r, 30));
       }
     } catch {
       this.set("error", "Writing to the board failed. Unplug it, plug it back in and connect again.");

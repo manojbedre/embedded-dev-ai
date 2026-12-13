@@ -1,4 +1,5 @@
 "use client";
+import { ClockTree } from "./ClockTree";
 import Link from "next/link";
 import { useEffect, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
 import type { Runner } from "@/sim/runtime";
@@ -60,7 +61,7 @@ export function CodeEditor({
   );
 }
 
-type Tab = "registers" | "analyzer" | "terminal" | "messages";
+type Tab = "registers" | "clocks" | "analyzer" | "terminal" | "messages";
 
 export function Workbench({
   code, setCode, onFrame, side, toolbarExtra, prelude, runRef, helper, flashName,
@@ -125,7 +126,9 @@ export function Workbench({
     // GPIO, RCC and timers are copied to the chip. EXTI, SYSCFG, NVIC and interrupts are emulated here from the real pin levels.
     // TIM2..TIM4 are copied too, so PWM runs in the real timer and the LED really dims.
     const mirrored = (a: number) =>
-      (a >= 0x40020000 && a < 0x40021c00) || (a >= 0x40023830 && a <= 0x40023844) || (a >= 0x40000000 && a < 0x40000c00) || (a >= 0x40012000 && a < 0x40012050);
+      (a >= 0x40020000 && a < 0x40021c00) || (a >= 0x40023830 && a <= 0x40023844) || (a >= 0x40000000 && a < 0x40000c00) || (a >= 0x40012000 && a < 0x40012050) ||
+      // Clock tree (bridge v4): RCC CR/PLLCFGR/CFGR, FLASH ACR, PWR CR1 and the ADC clock divider.
+      (a >= 0x40023800 && a <= 0x40023808) || a === 0x40023c00 || a === 0x40007000 || a === 0x40012304;
     runner.mcu.onWrite = onBoard ? (addr, value) => { if (mirrored(addr)) bridge.write(addr, value); } : null;
     if (!onBoard) { runner.mcu.setExternalInputs(null); runner.mcu.externalAdc = {}; }
     if (onBoard) setSpeed(1);
@@ -229,14 +232,15 @@ export function Workbench({
         )}
         <BoardView runner={runner} onReset={() => run(code)} realBoard={onBoard || watching} />
         <div className="tabs">
-          {(["registers", "analyzer", "terminal", "messages"] as Tab[]).map((t) => (
+          {(["registers", "clocks", "analyzer", "terminal", "messages"] as Tab[]).map((t) => (
             <button key={t} className={tab === t ? "tab active" : "tab"} onClick={() => setTab(t)}>
-              {t === "registers" ? "Registers" : t === "analyzer" ? "Logic analyser" : t === "terminal" ? "Serial terminal" : `Messages${noteCount ? ` (${noteCount})` : ""}`}
+              {t === "registers" ? "Registers" : t === "clocks" ? "Clocks" : t === "analyzer" ? "Logic analyser" : t === "terminal" ? "Serial terminal" : `Messages${noteCount ? ` (${noteCount})` : ""}`}
             </button>
           ))}
         </div>
         <div className="tab-body">
           {tab === "registers" && <RegisterViewer runner={runner} />}
+          {tab === "clocks" && <ClockTree runner={runner} />}
           {tab === "analyzer" && <LogicAnalyzer runner={runner} />}
           {tab === "terminal" && <Terminal runner={runner} />}
           {tab === "messages" && <Messages runner={runner} />}
@@ -259,6 +263,9 @@ function LinkStats({ isrCount }: { isrCount: number }) {
       {" · "}interrupts run: {isrCount}
       {" · "}real LEDs reading high: {leds}
       {bridge.refused.length > 0 && <span className="err-text"> · {bridge.refused.length} writes refused by the board</span>}
+      {bridge.version < 4 && bridge.refused.some((a) => (a >>> 0) === 0x40023808 || (a >>> 0) === 0x40023800 || (a >>> 0) === 0x40023c00) && (
+        <span className="err-text"> · Your board has bridge firmware v{bridge.version}, which can't change the clock. This lesson needs v4: download it again on the <Link href="/board/">Real board</Link> page and drag it onto the board.</span>
+      )}
       {bridge.version < 3 && (
         <span className="err-text"> · Your board has bridge firmware v{bridge.version}. This lesson needs v3, which fixes lost button presses: download it again on the <Link href="/board/">Real board</Link> page and drag it onto the board.</span>
       )}

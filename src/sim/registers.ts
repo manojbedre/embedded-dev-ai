@@ -24,7 +24,7 @@ export interface RegisterDef {
 export interface PeripheralDef {
   name: string;
   base: number;
-  kind: "RCC" | "GPIO" | "SYSCFG" | "EXTI" | "NVIC" | "USART" | "TIM" | "ADC" | "I2C" | "SPI";
+  kind: "RCC" | "GPIO" | "SYSCFG" | "EXTI" | "NVIC" | "USART" | "TIM" | "ADC" | "I2C" | "SPI" | "PWR" | "FLASH";
   /** Which RCC enable register and bit gate this peripheral's clock. */
   clock?: { reg: "AHB1ENR" | "APB1ENR" | "APB2ENR"; bit: number };
   registers: RegisterDef[];
@@ -139,7 +139,7 @@ function timRegisters(bits32: boolean): RegisterDef[] {
       ]),
     },
     { name: "CNT", offset: 0x24, reset: 0, access: "rw", desc: "The counter itself", fields: [{ name: "CNT", hi: bits32 ? 31 : 15, lo: 0, desc: "Counter value" }] },
-    { name: "PSC", offset: 0x28, reset: 0, access: "rw", desc: "Prescaler: the counter ticks at timer clock / (PSC + 1). The timer clock is 16 MHz after reset", fields: [{ name: "PSC", hi: 15, lo: 0, desc: "Prescaler value" }] },
+    { name: "PSC", offset: 0x28, reset: 0, access: "rw", desc: "Prescaler: the counter ticks at timer clock / (PSC + 1). The timer clock is 16 MHz after reset (APB1 timer clock: x2 when APB1 is divided)", fields: [{ name: "PSC", hi: 15, lo: 0, desc: "Prescaler value" }] },
     { name: "ARR", offset: 0x2c, reset: top, access: "rw", desc: "Auto-reload: the counter counts 0..ARR, then wraps and raises an update", fields: [{ name: "ARR", hi: bits32 ? 31 : 15, lo: 0, desc: "Auto-reload value" }] },
     ...[1, 2, 3, 4].map((c): RegisterDef => ({
       name: `CCR${c}`, offset: 0x34 + (c - 1) * 4, reset: 0, access: "rw",
@@ -153,6 +153,41 @@ export const PERIPHERALS: PeripheralDef[] = [
   {
     name: "RCC", base: 0x40023800, kind: "RCC",
     registers: [
+      {
+        name: "CR", offset: 0x00, reset: 0x00000083, access: "rw",
+        desc: "Clock control: switch the oscillators and the main PLL on, and see when each one is ready",
+        fields: [
+          { name: "HSION", hi: 0, lo: 0, desc: "Internal 16 MHz RC oscillator on (on after reset)" },
+          { name: "HSIRDY", hi: 1, lo: 1, desc: "HSI ready (read-only)" },
+          { name: "HSEON", hi: 16, lo: 16, desc: "External clock (HSE) on" },
+          { name: "HSERDY", hi: 17, lo: 17, desc: "HSE ready (read-only)" },
+          { name: "HSEBYP", hi: 18, lo: 18, desc: "HSE bypass: take a ready-made clock signal instead of driving a crystal. Needed on the Nucleo, where the ST-LINK supplies 8 MHz" },
+          { name: "PLLON", hi: 24, lo: 24, desc: "Main PLL on" },
+          { name: "PLLRDY", hi: 25, lo: 25, desc: "Main PLL locked (read-only)" },
+        ],
+      },
+      {
+        name: "PLLCFGR", offset: 0x04, reset: 0x24003010, access: "rw",
+        desc: "Main PLL settings: VCO in = source / M, VCO out = VCO in x N, SYSCLK = VCO out / P. Change only while the PLL is off",
+        fields: [
+          { name: "PLLM", hi: 5, lo: 0, desc: "Input divider M, 2 to 63. Aim for 1 to 2 MHz into the VCO" },
+          { name: "PLLN", hi: 14, lo: 6, desc: "Multiplier N, 50 to 432. VCO output must be 100 to 432 MHz" },
+          { name: "PLLP", hi: 17, lo: 16, desc: "Output divider P for SYSCLK: 00 = /2, 01 = /4, 10 = /6, 11 = /8" },
+          { name: "PLLSRC", hi: 22, lo: 22, desc: "PLL source: 0 = HSI, 1 = HSE" },
+          { name: "PLLQ", hi: 27, lo: 24, desc: "Divider Q for USB/SDMMC (48 MHz), 2 to 15" },
+        ],
+      },
+      {
+        name: "CFGR", offset: 0x08, reset: 0, access: "rw",
+        desc: "Clock configuration: which clock drives the CPU, and the bus dividers",
+        fields: [
+          { name: "SW", hi: 1, lo: 0, desc: "System clock switch: 00 = HSI, 01 = HSE, 10 = PLL" },
+          { name: "SWS", hi: 3, lo: 2, desc: "System clock actually in use (read-only), same coding as SW" },
+          { name: "HPRE", hi: 7, lo: 4, desc: "AHB divider (HCLK = SYSCLK / HPRE): 0xxx = /1, 1000 = /2 ... 1111 = /512" },
+          { name: "PPRE1", hi: 12, lo: 10, desc: "APB1 divider (max 54 MHz): 0xx = /1, 100 = /2, 101 = /4, 110 = /8, 111 = /16" },
+          { name: "PPRE2", hi: 15, lo: 13, desc: "APB2 divider (max 108 MHz), same coding as PPRE1" },
+        ],
+      },
       {
         name: "AHB1ENR", offset: 0x30, reset: 0x00100000, access: "rw",
         desc: "AHB1 peripheral clock enable (GPIO ports, DMA, Ethernet)",
@@ -171,6 +206,7 @@ export const PERIPHERALS: PeripheralDef[] = [
           { name: "USART2EN", hi: 17, lo: 17, desc: "USART2 clock enable" },
           { name: "USART3EN", hi: 18, lo: 18, desc: "USART3 clock enable" },
           { name: "I2C1EN", hi: 21, lo: 21, desc: "I2C1 clock enable" },
+          { name: "PWREN", hi: 28, lo: 28, desc: "Power controller clock enable (needed for over-drive)" },
         ],
       },
       {
@@ -180,6 +216,54 @@ export const PERIPHERALS: PeripheralDef[] = [
           { name: "ADC1EN", hi: 8, lo: 8, desc: "ADC1 clock enable" },
           { name: "SPI1EN", hi: 12, lo: 12, desc: "SPI1 clock enable" },
           { name: "SYSCFGEN", hi: 14, lo: 14, desc: "SYSCFG clock enable" },
+        ],
+      },
+    ],
+  },
+  {
+    name: "PWR", base: 0x40007000, kind: "PWR",
+    clock: { reg: "APB1ENR", bit: 28 },
+    registers: [
+      {
+        name: "CR1", offset: 0x00, reset: 0x0000c000, access: "rw",
+        desc: "Power control: over-drive lets the core run above 180 MHz",
+        fields: [
+          { name: "VOS", hi: 15, lo: 14, desc: "Voltage scaling: 11 = scale 1 (highest, needed for 216 MHz)" },
+          { name: "ODEN", hi: 16, lo: 16, desc: "Over-drive enable. Wait for CSR1.ODRDY" },
+          { name: "ODSWEN", hi: 17, lo: 17, desc: "Over-drive switching enable. Wait for CSR1.ODSWRDY" },
+        ],
+      },
+      {
+        name: "CSR1", offset: 0x04, reset: 0, access: "r",
+        desc: "Power status",
+        fields: [
+          { name: "ODRDY", hi: 16, lo: 16, desc: "Over-drive ready" },
+          { name: "ODSWRDY", hi: 17, lo: 17, desc: "Over-drive switching ready: now the core may go above 180 MHz" },
+        ],
+      },
+    ],
+  },
+  {
+    name: "ADC", base: 0x40012300, kind: "ADC",
+    clock: { reg: "APB2ENR", bit: 8 },
+    registers: [
+      {
+        name: "CCR", offset: 0x04, reset: 0, access: "rw",
+        desc: "Common ADC control (CMSIS name ADC123_COMMON, also ADC): the ADC clock divider",
+        fields: [{ name: "ADCPRE", hi: 17, lo: 16, desc: "ADC clock = APB2 / 2, 4, 6 or 8 (00..11). Keep it at or under 36 MHz" }],
+      },
+    ],
+  },
+  {
+    name: "FLASH", base: 0x40023c00, kind: "FLASH",
+    registers: [
+      {
+        name: "ACR", offset: 0x00, reset: 0, access: "rw",
+        desc: "Flash access control: how many extra CPU cycles (wait states) each flash read gets",
+        fields: [
+          { name: "LATENCY", hi: 3, lo: 0, desc: "Wait states: 0 up to 30 MHz, +1 for every 30 MHz more, 7 at 216 MHz" },
+          { name: "PRFTEN", hi: 8, lo: 8, desc: "Prefetch enable" },
+          { name: "ARTEN", hi: 9, lo: 9, desc: "ART accelerator enable" },
         ],
       },
     ],
@@ -463,6 +547,36 @@ export function extiIrqForLine(line: number): number {
 export const CMSIS_MACROS: Record<string, number> = {
   ...Object.fromEntries(ports.map((p, i) => [`RCC_AHB1ENR_GPIO${p}EN`, 1 << i])),
   RCC_APB1ENR_USART3EN: 1 << 18,
+  RCC_APB1ENR_PWREN: 1 << 28,
+  RCC_CR_HSION: 1 << 0,
+  RCC_CR_HSIRDY: 1 << 1,
+  RCC_CR_HSEON: 1 << 16,
+  RCC_CR_HSERDY: 1 << 17,
+  RCC_CR_HSEBYP: 1 << 18,
+  RCC_CR_PLLON: 1 << 24,
+  RCC_CR_PLLRDY: 1 << 25,
+  RCC_PLLCFGR_PLLSRC_HSE: 1 << 22,
+  RCC_PLLCFGR_PLLM_Pos: 0,
+  RCC_PLLCFGR_PLLN_Pos: 6,
+  RCC_PLLCFGR_PLLP_Pos: 16,
+  RCC_PLLCFGR_PLLQ_Pos: 24,
+  RCC_CFGR_SW: 3,
+  RCC_CFGR_SW_HSI: 0,
+  RCC_CFGR_SW_HSE: 1,
+  RCC_CFGR_SW_PLL: 2,
+  RCC_CFGR_SWS: 3 << 2,
+  RCC_CFGR_SWS_PLL: 2 << 2,
+  RCC_CFGR_PPRE1_DIV2: 4 << 10,
+  RCC_CFGR_PPRE1_DIV4: 5 << 10,
+  RCC_CFGR_PPRE2_DIV2: 4 << 13,
+  RCC_CFGR_PPRE2_DIV4: 5 << 13,
+  PWR_CR1_ODEN: 1 << 16,
+  PWR_CR1_ODSWEN: 1 << 17,
+  PWR_CSR1_ODRDY: 1 << 16,
+  PWR_CSR1_ODSWRDY: 1 << 17,
+  FLASH_ACR_LATENCY: 0xf,
+  FLASH_ACR_PRFTEN: 1 << 8,
+  FLASH_ACR_ARTEN: 1 << 9,
   RCC_APB1ENR_TIM2EN: 1 << 0,
   RCC_APB1ENR_TIM3EN: 1 << 1,
   RCC_APB1ENR_TIM4EN: 1 << 2,

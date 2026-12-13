@@ -256,6 +256,99 @@ int main(void)
     onBoard: "Works on the real board with bridge firmware v2: wire a potentiometer to A0, and the real LD1 dims with it.",
   },
   {
+    slug: "full-speed-clock",
+    title: "Full speed: 216 MHz",
+    track: "Clock tree + PLL",
+    minutes: 40,
+    summary: "Move the chip from its 16 MHz reset clock to 216 MHz with the PLL, and keep the UART and timers exactly on time.",
+    goal: "Run the CPU at 216 MHz from the PLL, print the clock speeds you read back from the RCC registers, and keep a 500 ms heartbeat on LD1.",
+    realWorld: "Every real product sets its clocks first thing in main(): motor controllers and audio need the speed, battery devices pick the slowest clock that does the job. Getting the order wrong is one of the classic ways to brick a board on the bench.",
+    configure: [
+      "System clock: 216 MHz. Then open init.c and read system_clock_config(): every step of the theory is there, in order.",
+      "LEDs: tick LD1.",
+      "USART3: enable it at 115200 baud. Look how BRR changed from 139 to 469.",
+      "Tick: every 500 ms. Look how TIM2's prescaler changed.",
+    ],
+    build: [
+      "on_tick() runs every 500 ms: toggle LD1.",
+      "In main(), after system_init(), read the clock back from the registers: SWS = (RCC->CFGR >> 2) & 3 tells you the source.",
+      "For the PLL, read M, N and P from RCC->PLLCFGR and work out SYSCLK = 8000000 / M * N / P (P = 2, 4, 6 or 8 from bits 17:16).",
+      "Read PPRE1 from RCC->CFGR bits 12:10 to get APB1: 0xx = /1, 100 = /2, 101 = /4, 110 = /8.",
+      "Print SYSCLK=216 MHz and APB1=54 MHz on separate lines. Open the Clocks tab to compare.",
+    ],
+    startConfig: cfg({}),
+    solutionConfig: cfg({
+      leds: { LD1: true, LD2: false, LD3: false },
+      uart: { enabled: true, baud: 115200, rxInterrupt: false },
+      tick: { enabled: true, periodMs: 500 },
+      clock: { mhz: 216 },
+    }),
+    starter: `// app.c: your logic. init.c (generated) sets up the hardware, clocks first.
+
+void on_tick(void)
+{
+  // heartbeat on LD1
+}
+
+int main(void)
+{
+  system_init();
+
+  // 1. Which clock runs the CPU? SWS = RCC->CFGR bits 3:2 (0 HSI, 1 HSE, 2 PLL)
+  // 2. If PLL: read M, N, P from RCC->PLLCFGR and compute SYSCLK
+  // 3. Read PPRE1 (RCC->CFGR bits 12:10) and compute APB1
+  // 4. Print "SYSCLK=... MHz" and "APB1=... MHz"
+
+  while (1) { }
+}
+`,
+    solution: `// app.c: your logic. init.c (generated) sets up the hardware, clocks first.
+
+void on_tick(void)                     // every 500 ms
+{
+  led_toggle(1);
+}
+
+int main(void)
+{
+  system_init();
+
+  int sws = (RCC->CFGR >> 2) & 3;      // which clock really runs the CPU
+  int sysclk = 16000000;               // HSI
+  if (sws == 1) sysclk = 8000000;      // HSE from the ST-LINK
+  if (sws == 2) {                      // PLL
+    int m = RCC->PLLCFGR & 0x3F;
+    int n = (RCC->PLLCFGR >> 6) & 0x1FF;
+    int p = (((RCC->PLLCFGR >> 16) & 3) + 1) * 2;
+    int src = (RCC->PLLCFGR & (1 << 22)) ? 8000000 : 16000000;
+    sysclk = src / m * n / p;
+  }
+
+  int ppre1 = (RCC->CFGR >> 10) & 7;   // 0xx = /1, 100 = /2, 101 = /4 ...
+  int apb1 = sysclk;
+  if (ppre1 >= 4) apb1 = sysclk >> (ppre1 - 3);
+
+  uart_send("SYSCLK=");
+  uart_send_int(sysclk / 1000000);
+  uart_send(" MHz\\r\\n");
+  uart_send("APB1=");
+  uart_send_int(apb1 / 1000000);
+  uart_send(" MHz\\r\\n");
+
+  while (1) { }
+}
+`,
+    checks: [
+      { id: "pll", label: "The CPU runs from the PLL at 216 MHz", test: (r) => { const c = r.mcu.clockInfo(); return c.source === "PLL" && c.sysclk === 216e6; } },
+      { id: "buses", label: "APB1 is at most 54 MHz and APB2 at most 108 MHz", test: (r) => { const c = r.mcu.clockInfo(); return c.sysclk === 216e6 && c.pclk1 <= 54e6 && c.pclk2 <= 108e6; } },
+      { id: "sysclk", label: "Prints SYSCLK=216 MHz, read back from the registers", test: (r) => linesOf(r.mcu.uartOut, /^SYSCLK=216 MHz$/).length > 0 },
+      { id: "apb1", label: "Prints APB1=54 MHz", test: (r) => linesOf(r.mcu.uartOut, /^APB1=54 MHz$/).length > 0 },
+      { id: "heartbeat", label: "LD1 still blinks every 500 ms at the new speed", test: (r) => { const t = r.mcu.traces.PB0.filter((p) => p.t > 0); return t.length >= 3 && Math.abs(t[t.length - 1].t - t[t.length - 2].t - 500) < 2; } },
+    ],
+    tryIt: "Run it, open the Clocks tab and the terminal. Then try 96 MHz in the configurator and run again: the numbers change and LD1 keeps its beat.",
+    onBoard: "On the real board the bridge firmware (version 4 or later) switches the chip's clock for real and keeps its USB link at 115200 baud.",
+  },
+  {
     slug: "data-logger",
     title: "A temperature data logger",
     track: "I2C + UART + interrupts",

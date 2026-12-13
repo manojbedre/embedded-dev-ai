@@ -37,7 +37,118 @@ static int adc_offset_ok(uint32_t off) {
   return off <= 0x10u || (off >= 0x2Cu && off <= 0x34u);
 }
 
+/* ---- system clock (v4) ---- */
+
+static const uint16_t AHB_DIV[16] = {1, 1, 1, 1, 1, 1, 1, 1, 2, 4, 8, 16, 64, 128, 256, 512};
+static const uint8_t APB_DIV[8] = {1, 1, 1, 1, 2, 4, 8, 16};
+
+static int wait_bits(const eda_io_t *io, uint32_t addr, uint32_t mask, uint32_t want) {
+  for (uint32_t i = 0; i < 200000u; i++) {
+    if ((io->reg_read(addr) & mask) == want) return 1;
+  }
+  return 0;
+}
+
+/* Frequency of a SYSCLK source: 0 HSI, 1 HSE (8 MHz from the ST-LINK), 2 PLL. */
+static uint32_t source_hz(const eda_io_t *io, uint32_t sw) {
+  if (sw == 0) return 16000000u;
+  if (sw == 1) return 8000000u;
+  uint32_t pll = io->reg_read(RCC_PLLCFGR);
+  uint32_t m = pll & 0x3Fu, n = (pll >> 6) & 0x1FFu, p = (((pll >> 16) & 3u) + 1u) * 2u;
+  uint32_t src = (pll & (1u << 22)) ? 8000000u : 16000000u;
+  return m ? src / m * n / p : 0;
+}
+
+static uint32_t hclk_of(const eda_io_t *io, uint32_t cfgr, uint32_t sw) {
+  return source_hz(io, sw) / AHB_DIV[(cfgr >> 4) & 15u];
+}
+
+static uint32_t wait_states_for(uint32_t hz) { return hz <= 30000000u ? 0 : (hz - 1u) / 30000000u; }
+
+/* The link must stay at 115200 baud whatever the clock: recompute BRR and the 1 ms SysTick. */
+static void retune_link(const eda_io_t *io, uint32_t cfgr, uint32_t sw) {
+  uint32_t hclk = hclk_of(io, cfgr, sw);
+  uint32_t pclk1 = hclk / APB_DIV[(cfgr >> 10) & 7u];
+  uint32_t cr1 = io->reg_read(USART3_CR1_ADDR);
+  io->reg_write(USART3_CR1_ADDR, cr1 & ~1u);          /* BRR can only change with UE = 0 */
+  io->reg_write(USART3_BRR_ADDR, (pclk1 + 57600u) / 115200u);
+  io->reg_write(USART3_CR1_ADDR, cr1 | 1u);
+  io->reg_write(SYST_RVR_ADDR, hclk / 1000u - 1u);
+  io->reg_write(SYST_CVR_ADDR, 0);
+}
+
+/* Switch SYSCLK with the link paused around it. Refuses (returns 0) what would crash the chip. */
+static int switch_clock(const eda_io_t *io, uint32_t value) {
+  uint32_t sw = value & 3u;
+  if (sw == 3u) return 0;
+  uint32_t cr = io->reg_read(RCC_CR);
+  uint32_t ready = sw == 0 ? (cr & (1u << 1)) : sw == 1 ? (cr & (1u << 17)) : (cr & (1u << 25));
+  if (!ready) return 0;
+  uint32_t h = hclk_of(io, value, sw);
+  if (h == 0 || h > 216000000u) return 0;
+  if ((io->reg_read(FLASH_ACR) & 0xFu) < wait_states_for(h)) return 0;
+  if (h > 180000000u && !(io->reg_read(PWR_CSR1) & (1u << 17))) return 0;
+  if (h / APB_DIV[(value >> 10) & 7u] > 54000000u || h / APB_DIV[(value >> 13) & 7u] > 108000000u) return 0;
+  wait_bits(io, USART3_ISR_ADDR, 1u << 6, 1u << 6);   /* last byte fully sent (TC) */
+  io->reg_write(RCC_CFGR, value & ~(3u << 2));
+  wait_bits(io, RCC_CFGR, 3u << 2, sw << 2);
+  retune_link(io, value, sw);
+  return 1;
+}
+
+static int clock_write(const eda_io_t *io, uint32_t addr, uint32_t value) {
+  if (addr == RCC_CR) {
+    const uint32_t mask = (1u << 0) | (1u << 16) | (1u << 18) | (1u << 24); /* HSION HSEON HSEBYP PLLON */
+    uint32_t v = (io->reg_read(RCC_CR) & ~mask) | (value & mask);
+    io->reg_write(RCC_CR, v);
+    if (v & (1u << 16)) wait_bits(io, RCC_CR, 1u << 17, 1u << 17);
+    if (v & (1u << 24)) wait_bits(io, RCC_CR, 1u << 25, 1u << 25);
+    return 1;
+  }
+  if (addr == RCC_PLLCFGR) {
+    uint32_t m = value & 0x3Fu, n = (value >> 6) & 0x1FFu;
+    if (io->reg_read(RCC_CR) & (1u << 24)) return 0; /* only while the PLL is off */
+    if (m < 2u || n < 50u || n > 432u) return 0;
+    io->reg_write(RCC_PLLCFGR, value);
+    return 1;
+  }
+  if (addr == RCC_CFGR) return switch_clock(io, value);
+  if (addr == FLASH_ACR) {
+    uint32_t cfgr = io->reg_read(RCC_CFGR);
+    if ((value & 0xFu) < wait_states_for(hclk_of(io, cfgr, (cfgr >> 2) & 3u))) return 0;
+    io->reg_write(FLASH_ACR, value);
+    return 1;
+  }
+  if (addr == PWR_CR1) {
+    uint32_t cfgr = io->reg_read(RCC_CFGR);
+    if (!(value & (1u << 17)) && hclk_of(io, cfgr, (cfgr >> 2) & 3u) > 180000000u) return 0;
+    io->reg_write(PWR_CR1, value);
+    if (value & (1u << 16)) wait_bits(io, PWR_CSR1, 1u << 16, 1u << 16);
+    if (value & (1u << 17)) wait_bits(io, PWR_CSR1, 1u << 17, 1u << 17);
+    return 1;
+  }
+  if (addr == ADC_CCR) {
+    io->reg_write(ADC_CCR, value & (3u << 16));
+    return 1;
+  }
+  return -1;
+}
+
+void eda_reset_clock(const eda_io_t *io) {
+  uint32_t cfgr = io->reg_read(RCC_CFGR);
+  if (((cfgr >> 2) & 3u) == 0 && (cfgr & 0xFFF0u) == 0) return;   /* already 16 MHz HSI, no dividers */
+  wait_bits(io, USART3_ISR_ADDR, 1u << 6, 1u << 6);
+  io->reg_write(RCC_CFGR, 0);
+  wait_bits(io, RCC_CFGR, 3u << 2, 0);
+  retune_link(io, 0, 0);
+  io->reg_write(RCC_CR, io->reg_read(RCC_CR) & ~((1u << 24) | (1u << 16)));   /* PLL and HSE off */
+  io->reg_write(RCC_CR, io->reg_read(RCC_CR) & ~(1u << 18));                  /* then HSEBYP off */
+  io->reg_write(FLASH_ACR, 0);
+}
+
 int eda_write(const eda_io_t *io, uint32_t addr, uint32_t value) {
+  int c = clock_write(io, addr, value);
+  if (c >= 0) return c;
   if (addr == RCC_AHB1ENR) {
     value |= 0x7Fu; /* GPIOA..G stay clocked so the bridge can read every IDR */
   } else if (addr == RCC_APB1ENR) {
@@ -113,7 +224,10 @@ static void handle(eda_parser_t *p, const eda_io_t *io) {
       }
       break;
     case 'Z':
-      if (p->len == 0) eda_reset_gpio(io);
+      if (p->len == 0) {
+        eda_reset_clock(io);
+        eda_reset_gpio(io);
+      }
       break;
     default:
       break;

@@ -1,5 +1,5 @@
 "use client";
-import type { ProjectConfig, LedId, AnalogPin } from "@/advanced/config";
+import type { ProjectConfig, LedId, AnalogPin, ClockMhz } from "@/advanced/config";
 import { checkConfig } from "@/advanced/config";
 
 /** CubeMX-style forms: each section switches on a peripheral and sets its parameters. */
@@ -14,7 +14,15 @@ export function Configurator({ config, onChange }: { config: ProjectConfig; onCh
     <div className="configurator">
       <section>
         <h3>System clock</h3>
-        <p className="small muted">16 MHz from the internal HSI oscillator, as after reset. Every peripheral below is timed from it.</p>
+        <div className="row">
+          {([16, 96, 216] as ClockMhz[]).map((m) => (
+            <label key={m} className="check-label">
+              <input type="radio" name="clock" checked={(config.clock?.mhz ?? 16) === m} onChange={() => set((c) => { c.clock = { mhz: m }; })} />
+              {m} MHz <span className="small muted">({m === 16 ? "HSI, as after reset" : m === 96 ? "HSE + PLL" : "HSE + PLL + over-drive, full speed"})</span>
+            </label>
+          ))}
+        </div>
+        <p className="small muted">Every peripheral below is timed from this clock: the generated code works out the baud rate, timer prescalers and I2C timing from it. See it live in the Clocks tab.</p>
       </section>
 
       <section>

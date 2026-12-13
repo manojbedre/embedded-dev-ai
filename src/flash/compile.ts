@@ -9,7 +9,7 @@ import { CompileError, parseProgram, type Expr, type FuncDef, type Program, type
 import { CMSIS_MACROS, IRQN, PERIPHERAL_BY_NAME } from "@/sim/registers";
 import { HAL_CONSTANTS } from "@/sim/hal";
 import { Asm, Label, type Cond } from "./thumb";
-import { MONITOR_SOURCE, SHARED_MONITOR_SOURCE, monitorMode } from "./monitor";
+import { MONITOR_SOURCE, SHARED_MONITOR_SOURCE, clockSource, monitorMode } from "./monitor";
 
 export const FLASH_BASE = 0x08000000;
 // Variables live in SRAM1, not in DTCM (0x20000000). A lesson line such as
@@ -70,6 +70,8 @@ class Compiler {
   private loops: { brk: Label; cont: Label }[] = [];
   private funcPos = new Map<string, number>();
   private inMonitor = false;
+  /** The program writes RCC->CFGR, so __eda_clock_changed() is linked and called after each write. */
+  clockHook = false;
   private tickAddr = 0;
   private strings: { at: number; reg: number; bytes: number[] }[] = [];
   needTick = false;
@@ -266,6 +268,10 @@ class Compiler {
         if (e.op === "=") a.mov(0, 1);
         else { a.load(0, 3, w); this.binop(e.op.slice(0, -1), e.line); }
         a.store(0, 3, w);
+        if (this.clockHook && !this.inMonitor && e.target.k === "reg" && e.target.periph === "RCC" && e.target.reg === "CFGR") {
+          // The clock may have changed: retune the 1 ms SysTick (and the live-view UART).
+          a.push([0]); a.bl("__eda_clock_changed", e.line); a.pop([0]);
+        }
         return;
       }
       case "cond": {
@@ -336,6 +342,14 @@ class Compiler {
         a.pop([1]);
         a.imm(2, 0xe000e400); a.add(1, 1, 2);
         a.strb(0, 1);
+        return;
+      }
+      case "__eda_set_systick": {
+        if (!this.inMonitor) break;
+        arity(1);
+        this.expr(e.args[0]);
+        a.imm(1, 0xe000e014); a.str(0, 1);     // LOAD
+        a.movi8(0, 0); a.imm(1, 0xe000e018); a.str(0, 1);   // VAL = 0
         return;
       }
       case "__NOP": arity(0); a.nop(); return;
@@ -643,5 +657,11 @@ export function compileForFlash(src: string, opts: { monitor?: boolean } = {}): 
     for (const [k, f] of mon.funcs) prog.funcs.set(k, f);
     prog.globals.push(...mon.globals);
   }
-  return new Compiler(prog, withMonitor, mode === "shared").build();
+  const compiler = new Compiler(prog, withMonitor, mode === "shared");
+  if (/\bRCC\s*->\s*CFGR\s*[|&^]?=(?!=)/.test(src)) {
+    const clk = parseProgram(clockSource(mode === "own"), isPeriph);
+    for (const [k, f] of clk.funcs) prog.funcs.set(k, f);
+    compiler.clockHook = true;
+  }
+  return compiler.build();
 }

@@ -2,7 +2,8 @@
  * Flash it once (drag the .bin onto the NODE_F767ZI drive). The website then
  * drives this chip's GPIO registers over the ST-Link virtual COM port
  * (USART3 on PD8/PD9, 115200 8N1) and sees every input pin live.
- * Runs on the 16 MHz HSI clock that the chip starts with. */
+ * Starts on the 16 MHz HSI clock. A lesson may switch the clock (up to 216 MHz);
+ * the bridge then retunes its UART and SysTick so the link keeps working. */
 #include "proto.h"
 
 #define REG(a) (*(volatile uint32_t *)(a))

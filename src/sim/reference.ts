@@ -5,6 +5,17 @@ import { PERIPHERAL_BY_NAME, findRegister } from "./registers";
 
 /** Longer notes per register, keyed by peripheral kind and register name. */
 const ABOUT: Record<string, string> = {
+  "RCC.CR":
+    "Switches the clock sources on and tells you when each is stable. Set an ON bit, then wait for its RDY bit before using that clock. On the Nucleo the 8 MHz HSE comes from the ST-LINK as a finished clock signal, so set HSEBYP before HSEON.",
+  "RCC.PLLCFGR":
+    "The PLL multiplies a slow, clean clock up to a fast one: divide by M to get 1-2 MHz, multiply by N to get the VCO (100-432 MHz), divide by P for SYSCLK. For 216 MHz from the Nucleo's 8 MHz HSE: M = 4, N = 216, P = /2. Write it while the PLL is off.",
+  "RCC.CFGR":
+    "SW picks the CPU clock; SWS shows which one is really in use, so wait until SWS matches. HPRE, PPRE1 and PPRE2 divide the clock for the AHB, APB1 (max 54 MHz) and APB2 (max 108 MHz) buses. Timers on an APB bus that is divided get twice the bus clock.",
+  "PWR.CR1":
+    "Above 180 MHz the core needs a little more voltage headroom, called over-drive. Set ODEN, wait for ODRDY, set ODSWEN, wait for ODSWRDY, and only then switch to 216 MHz.",
+  "PWR.CSR1": "Ready flags for over-drive. ODSWRDY = 1 means the core can now run above 180 MHz.",
+  "FLASH.ACR":
+    "Flash memory is slower than the CPU. LATENCY adds wait states so each read has time to finish: 1 per 30 MHz, 7 at 216 MHz. Raise it BEFORE speeding up and lower it only AFTER slowing down, or the CPU reads garbage and crashes.",
   "RCC.AHB1ENR":
     "Clock gates for the peripherals on the AHB1 bus, including every GPIO port. After reset almost all of them are off to save power. A peripheral with its clock off ignores writes and reads back 0, so turning on its bit here is always the first step.",
   "RCC.APB1ENR":

@@ -67,8 +67,22 @@ export interface TracePoint {
 
 const PORTS = "ABCDEFG";
 const TIMERS = ["TIM2", "TIM3", "TIM4"] as const;
-/** Timer kernel clock after reset: HSI 16 MHz, APB1 prescaler 1. */
-const TIM_TICKS_PER_MS = HSI_HZ / 1000;
+/** The Nucleo's ST-LINK feeds the F767's OSC_IN with a ready-made 8 MHz clock (MCO), used with HSEBYP. */
+export const HSE_HZ = 8_000_000;
+const AHB_DIV = [1, 1, 1, 1, 1, 1, 1, 1, 2, 4, 8, 16, 64, 128, 256, 512];
+const APB_DIV = [1, 1, 1, 1, 2, 4, 8, 16];
+const SRC_NAMES = ["HSI", "HSE", "PLL", "(invalid)"];
+/** Flash wait states needed at a given HCLK (2.7 to 3.6 V): one per started 30 MHz. RM0410 table 7. */
+export const flashLatencyFor = (hz: number) => Math.max(0, Math.ceil(hz / 30e6 - 1e-9) - 1);
+
+export interface ClockInfo {
+  sws: number; source: string;
+  pllSrc: "HSI" | "HSE"; m: number; n: number; p: number;
+  vcoIn: number; vco: number; pllOut: number; pllProblem: string | null;
+  hsi: boolean; hse: boolean; hseBypass: boolean; pll: boolean;
+  sysclk: number; hclk: number; pclk1: number; pclk2: number; timclk1: number; timclk2: number;
+  latency: number; latencyNeeded: number; overdrive: boolean;
+}
 
 /** Where a running counter was at a known moment, so CNT can be worked out for any later time. */
 interface TimerState {
@@ -76,6 +90,8 @@ interface TimerState {
   t0: number;
   wraps: number;
 }
+
+const mhz = (hz: number) => `${+(hz / 1e6).toFixed(2)} MHz`;
 
 export class Mcu {
   regs = new Map<string, number>();
@@ -179,6 +195,139 @@ export class Mcu {
 
   private setRaw(periph: string, reg: string, value: number, index?: number) {
     this.regs.set(regKey(periph, reg, index), value >>> 0);
+  }
+
+  // ---------- system clock tree (RCC CR, PLLCFGR, CFGR, FLASH ACR, PWR) ----------
+
+  /** Everything about the clock tree right now, for the clock diagram and the checks. */
+  clockInfo(): ClockInfo {
+    const cr = this.raw("RCC", "CR"), pll = this.raw("RCC", "PLLCFGR"), cfgr = this.raw("RCC", "CFGR");
+    const pllSrc = (pll >>> 22) & 1 ? "HSE" : "HSI";
+    const m = pll & 0x3f, n = (pll >>> 6) & 0x1ff, p = 2 * (((pll >>> 16) & 3) + 1);
+    const srcHz = pllSrc === "HSE" ? HSE_HZ : HSI_HZ;
+    const vcoIn = m ? srcHz / m : 0, vco = vcoIn * n, pllOut = vco / p;
+    const sws = (cfgr >>> 2) & 3;
+    return {
+      sws, source: SRC_NAMES[sws], pllSrc, m, n, p, vcoIn, vco, pllOut, pllProblem: this.pllProblem(),
+      hsi: (cr & 2) !== 0, hse: (cr & (1 << 17)) !== 0, hseBypass: (cr & (1 << 18)) !== 0, pll: (cr & (1 << 25)) !== 0,
+      sysclk: this.sysclk(), hclk: this.hclk(), pclk1: this.pclk1(), pclk2: this.pclk2(), timclk1: this.timclk1(),
+      timclk2: this.pclk2() * (APB_DIV[(cfgr >>> 13) & 7] > 1 ? 2 : 1),
+      latency: this.raw("FLASH", "ACR") & 0xf, latencyNeeded: flashLatencyFor(this.hclk()),
+      overdrive: (this.raw("PWR", "CSR1") & (1 << 17)) !== 0,
+    };
+  }
+
+  private pllProblem(): string | null {
+    const pll = this.raw("RCC", "PLLCFGR");
+    const srcHz = (pll >>> 22) & 1 ? HSE_HZ : HSI_HZ;
+    const m = pll & 0x3f, n = (pll >>> 6) & 0x1ff, p = 2 * (((pll >>> 16) & 3) + 1);
+    if (m < 2) return `PLLM = ${m}, but M must be 2 to 63.`;
+    if (n < 50 || n > 432) return `PLLN = ${n}, but N must be 50 to 432.`;
+    const vcoIn = srcHz / m, vco = vcoIn * n;
+    if (vcoIn < 0.95e6 || vcoIn > 2.1e6) return `The VCO input is ${mhz(vcoIn)} (source / M). It must be 1 to 2 MHz: pick M so that source / M is about 2 MHz.`;
+    if (vco < 100e6 || vco > 432e6) return `The VCO runs at ${mhz(vco)} (VCO input x N). It must be 100 to 432 MHz.`;
+    if (vco / p > 216e6) return `The PLL output would be ${mhz(vco / p)}, over the 216 MHz limit.`;
+    return null;
+  }
+
+  private srcHz(sw: number): number {
+    if (sw === 0) return HSI_HZ;
+    if (sw === 1) return HSE_HZ;
+    const pll = this.raw("RCC", "PLLCFGR");
+    const srcHz = (pll >>> 22) & 1 ? HSE_HZ : HSI_HZ;
+    const m = pll & 0x3f, n = (pll >>> 6) & 0x1ff, p = 2 * (((pll >>> 16) & 3) + 1);
+    return m ? (srcHz / m) * n / p : 0;
+  }
+
+  sysclk(): number { return this.srcHz((this.raw("RCC", "CFGR") >>> 2) & 3); }
+  hclk(): number { return this.sysclk() / AHB_DIV[(this.raw("RCC", "CFGR") >>> 4) & 15]; }
+  pclk1(): number { return this.hclk() / APB_DIV[(this.raw("RCC", "CFGR") >>> 10) & 7]; }
+  pclk2(): number { return this.hclk() / APB_DIV[(this.raw("RCC", "CFGR") >>> 13) & 7]; }
+  /** TIM2..7 run from APB1, at twice PCLK1 whenever APB1 is divided. */
+  timclk1(): number { return this.pclk1() * (APB_DIV[(this.raw("RCC", "CFGR") >>> 10) & 7] > 1 ? 2 : 1); }
+
+  /** Freeze every timer's count before its clock changes, so it carries on from where it was. */
+  private rebaseTimers() {
+    for (const name of TIMERS) {
+      if (!this.timRunning(name)) continue;
+      const cnt = this.timCnt(name);
+      this.setRaw(name, "CNT", cnt);
+      this.tim[name] = { base: cnt, t0: this.now, wraps: 0 };
+    }
+  }
+
+  private srcReady(sw: number, cr = this.raw("RCC", "CR")): boolean {
+    if (sw === 0) return (cr & 2) !== 0;
+    if (sw === 1) return (cr & (1 << 17)) !== 0;
+    if (sw === 2) return (cr & (1 << 25)) !== 0;
+    return false;
+  }
+
+  private rccWrite(reg: string, before: number, value: number) {
+    const key = regKey("RCC", reg);
+    const cfgr = this.raw("RCC", "CFGR");
+    const sws = (cfgr >>> 2) & 3;
+    if (reg === "PLLCFGR") {
+      if (this.raw("RCC", "CR") & (1 << 24)) {
+        this.note("pll-cfg-on", "error", "RCC->PLLCFGR was written while the PLL is on, so the chip ignores it. Configure the PLL first, then set PLLON.");
+        return;
+      }
+      this.setRaw("RCC", reg, value);
+      this.log(key, before, value);
+      return;
+    }
+    if (reg === "CR") {
+      let v = value & ~((1 << 1) | (1 << 17) | (1 << 25)); // RDY bits are read-only
+      const pllHse = ((this.raw("RCC", "PLLCFGR") >>> 22) & 1) === 1;
+      // A clock that is driving the CPU can't be switched off.
+      if (!(v & 1) && (sws === 0 || (sws === 2 && !pllHse))) v |= 1;
+      if (!(v & (1 << 16)) && (sws === 1 || (sws === 2 && pllHse))) v |= 1 << 16;
+      if (!(v & (1 << 24)) && sws === 2) v |= 1 << 24;
+      // HSEBYP can only change while HSE is off.
+      if ((before & (1 << 16)) && ((v ^ before) & (1 << 18))) v = (v & ~(1 << 18)) | (before & (1 << 18));
+      if (v & 1) v |= 1 << 1;
+      if (v & (1 << 16)) {
+        if (v & (1 << 18)) v |= 1 << 17;
+        else this.note("hse-no-bypass", "error", "HSEON is set but HSERDY never comes: the Nucleo has no crystal on OSC_IN, it gets a ready-made 8 MHz clock from the ST-LINK. Set HSEBYP (bit 18) together with HSEON: RCC->CR |= (1 << 18) | (1 << 16);");
+      }
+      if (v & (1 << 24)) {
+        const problem = this.pllProblem();
+        const src = pllHse ? (v & (1 << 17)) !== 0 : (v & 2) !== 0;
+        if (problem) this.note("pll-bad", "error", `PLLON is set but the PLL can't lock, so PLLRDY stays 0. ${problem}`);
+        else if (!src) this.note("pll-nosrc", "warn", `PLLON is set but its source (${pllHse ? "HSE" : "HSI"}) isn't ready yet, so PLLRDY stays 0 until it is.`);
+        else v |= 1 << 25;
+      }
+      this.setRaw("RCC", "CR", v);
+      this.log(key, before, v);
+      return;
+    }
+    // CFGR
+    const sw = value & 3;
+    let next = (value & ~(3 << 2)) >>> 0;
+    if (sw === 3) this.note("sw-3", "error", "SW = 11 is not a valid clock. Use 00 (HSI), 01 (HSE) or 10 (PLL).");
+    const ok = sw !== 3 && this.srcReady(sw);
+    if (!ok && sw !== sws && sw !== 3) {
+      this.note(`sw-notready-${sw}`, "error", `SW asks for ${SRC_NAMES[sw]}, but ${SRC_NAMES[sw]} isn't ready (its RDY bit in RCC->CR is 0), so the chip keeps running from ${SRC_NAMES[sws]}. Turn it on and wait for its RDY bit first.`);
+    }
+    const newSws = ok ? sw : sws;
+    next |= newSws << 2;
+    const newHclk = this.srcHz(newSws) / AHB_DIV[(next >>> 4) & 15];
+    const lat = this.raw("FLASH", "ACR") & 0xf;
+    const need = flashLatencyFor(newHclk);
+    if (lat < need) {
+      throw new Error(`The chip would crash here: HCLK becomes ${mhz(newHclk)}, which needs FLASH->ACR LATENCY >= ${need}, but it is ${lat}. The CPU would fetch garbage from flash and hard-fault. Set the wait states BEFORE switching: FLASH->ACR = ${need};`);
+    }
+    if (newHclk > 180e6 && !(this.raw("PWR", "CSR1") & (1 << 17))) {
+      throw new Error(`The chip would crash here: above 180 MHz (${mhz(newHclk)}) the core needs over-drive. Enable PWR's clock (RCC->APB1ENR bit 28), set PWR->CR1 ODEN and wait for ODRDY, then ODSWEN and wait for ODSWRDY, before switching.`);
+    }
+    this.rebaseTimers();
+    this.setRaw("RCC", "CFGR", next);
+    this.log(key, before, next);
+    if (this.pclk1() > 54e6) this.note("apb1-fast", "error", `APB1 runs at ${mhz(this.pclk1())}, over its 54 MHz limit. Divide it: PPRE1 = 101 (/4) at 216 MHz.`);
+    if (this.pclk2() > 108e6) this.note("apb2-fast", "error", `APB2 runs at ${mhz(this.pclk2())}, over its 108 MHz limit. Divide it: PPRE2 = 100 (/2) at 216 MHz.`);
+    if (newSws !== sws) {
+      this.note(`clk-${newSws}-${Math.round(newHclk / 1e6)}`, "info", `The CPU now runs from ${SRC_NAMES[newSws]} at ${mhz(this.sysclk())}. HCLK ${mhz(this.hclk())}, APB1 ${mhz(this.pclk1())} (timers ${mhz(this.timclk1())}), APB2 ${mhz(this.pclk2())}. Baud rates and timer prescalers now follow these clocks.`);
+    }
   }
 
   // ---------- time ----------
@@ -327,6 +476,28 @@ export class Mcu {
       this.setRaw(periph, reg, value, index);
       this.setRaw(periph, "CNT", cnt);
       this.tim[periph] = { base: cnt, t0: this.now, wraps: 0 };
+      this.log(key, before, value);
+    } else if (periph === "RCC" && (reg === "CR" || reg === "PLLCFGR" || reg === "CFGR")) {
+      this.rccWrite(reg, before, value);
+    } else if (periph === "FLASH" && reg === "ACR") {
+      const need = flashLatencyFor(this.hclk());
+      if ((value & 0xf) < need) {
+        throw new Error(`The chip would crash here: FLASH->ACR LATENCY = ${value & 0xf}, but at HCLK ${mhz(this.hclk())} the flash needs at least ${need} wait states. The CPU would read garbage instructions and hard-fault. Lower the clock first, then the wait states.`);
+      }
+      this.setRaw(periph, reg, value);
+      this.log(key, before, value);
+    } else if (periph === "PWR" && reg === "CR1") {
+      const csr = this.raw("PWR", "CSR1");
+      let next = csr;
+      if (value & (1 << 16)) next |= 1 << 16; else next &= ~((1 << 16) | (1 << 17));
+      if ((value & (1 << 17)) && (next & (1 << 16))) next |= 1 << 17;
+      if ((value & (1 << 17)) && !(next & (1 << 16))) this.note("od-order", "warn", "ODSWEN was set before over-drive was ready. Set ODEN, wait for PWR->CSR1 ODRDY (bit 16), then set ODSWEN.");
+      if (!(value & (1 << 17))) next &= ~(1 << 17);
+      if (!(next & (1 << 17)) && this.hclk() > 180e6) {
+        throw new Error(`The chip would crash here: over-drive is being switched off while the core runs at ${mhz(this.hclk())}. Above 180 MHz it needs over-drive.`);
+      }
+      this.setRaw("PWR", "CSR1", next);
+      this.setRaw(periph, reg, value);
       this.log(key, before, value);
     } else if (p.kind === "USART" && reg === "ICR") {
       if (value & (1 << 6)) this.isr &= ~(1 << 6);
@@ -609,7 +780,9 @@ export class Mcu {
     const smp = ch < 10 ? (this.raw("ADC1", "SMPR2") >>> (ch * 3)) & 7 : (this.raw("ADC1", "SMPR1") >>> ((ch - 10) * 3)) & 7;
     const cycles = [3, 15, 28, 56, 84, 112, 144, 480][smp] + 12;
     this.setRaw("ADC1", "SR", this.raw("ADC1", "SR") | (1 << 4));
-    this.adcDoneAt = this.now + cycles / 8000; // ADCCLK = 16 MHz / 2 after reset
+    const adcclk = this.pclk2() / (2 * (((this.raw("ADC", "CCR") >>> 16) & 3) + 1));
+    if (adcclk > 36e6) this.note("adcclk-fast", "warn", `The ADC clock is ${mhz(adcclk)}, over its 36 MHz limit, so results would be inaccurate. Divide it more: ADC->CCR |= (1 << 16); gives APB2 / 4.`);
+    this.adcDoneAt = this.now + cycles / (adcclk / 1000);
   }
 
   /** Channel n's input as a 12-bit value. */
@@ -645,7 +818,7 @@ export class Mcu {
   }
 
   private timTicksPerMs(name: string): number {
-    return TIM_TICKS_PER_MS / ((this.raw(name, "PSC") & 0xffff) + 1);
+    return this.timclk1() / 1000 / ((this.raw(name, "PSC") & 0xffff) + 1);
   }
 
   private timPeriod(name: string): number {
@@ -941,9 +1114,9 @@ export class Mcu {
     const over8 = (this.raw("USART3", "CR1") >>> 15) & 1;
     if (over8) {
       const div = (brr & 0xfff0) | ((brr & 0x7) << 1);
-      return (2 * HSI_HZ) / div;
+      return (2 * this.pclk1()) / div;
     }
-    return HSI_HZ / brr;
+    return this.pclk1() / brr;
   }
 
   private transmit(byte: number) {
@@ -958,7 +1131,7 @@ export class Mcu {
     }
     const baud = this.baud();
     if (!baud) {
-      this.note("uart-brr", "error", "USART3->BRR is 0, so no baud rate is set. For 115200 baud at 16 MHz use BRR = 139.");
+      this.note("uart-brr", "error", `USART3->BRR is 0, so no baud rate is set. For 115200 baud with APB1 at ${mhz(this.pclk1())} use BRR = ${Math.round(this.pclk1() / 115200)}.`);
       return;
     }
     const bitMs = 1000 / baud;
@@ -978,7 +1151,7 @@ export class Mcu {
     const err = Math.abs(baud - TERMINAL_BAUD) / TERMINAL_BAUD;
     if (err > 0.03) {
       this.note("uart-baud", "warn",
-        `USART3 is running at about ${Math.round(baud)} baud but the terminal expects ${TERMINAL_BAUD}. Characters arrive garbled. With a 16 MHz clock, BRR = 16000000 / 115200 = 139.`);
+        `USART3 is running at about ${Math.round(baud)} baud but the terminal expects ${TERMINAL_BAUD}. Characters arrive garbled. With APB1 at ${mhz(this.pclk1())}, BRR = ${Math.round(this.pclk1())} / 115200 = ${Math.round(this.pclk1() / 115200)}.`);
       this.uartOut += "�";
     } else {
       this.uartOut += String.fromCharCode(byte & 0xff);

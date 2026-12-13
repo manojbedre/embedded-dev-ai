@@ -154,3 +154,38 @@ export function monitorMode(src: string, funcs: Set<string>): "own" | "shared" |
   if (/\bHAL_UART|\bhuart/.test(src)) return null;
   return /\bUSART3\b/.test(src) || funcs.has("USART3_IRQHandler") ? "shared" : "own";
 }
+
+/**
+ * Linked when a program writes RCC->CFGR. After every such write it works out the new HCLK
+ * from the RCC registers, keeps SysTick at 1 ms, and (when the live view owns USART3) keeps
+ * its link at 115200 baud.
+ */
+export function clockSource(ownUart: boolean): string {
+  return `
+void __eda_clock_changed(void) {
+  int cfgr = RCC->CFGR;
+  int sws = (cfgr >> 2) & 3;
+  int f = 16000000;
+  if (sws == 1) f = 8000000;
+  if (sws == 2) {
+    int pll = RCC->PLLCFGR;
+    int m = pll & 0x3F;
+    int n = (pll >> 6) & 0x1FF;
+    int p = (((pll >> 16) & 3) + 1) * 2;
+    int src = 16000000;
+    if (pll & (1 << 22)) src = 8000000;
+    if (m > 0) f = src / m * n / p;
+  }
+  int hpre = (cfgr >> 4) & 15;
+  if (hpre >= 12) f = f >> (hpre - 6);
+  else if (hpre >= 8) f = f >> (hpre - 7);
+  __eda_set_systick(f / 1000 - 1);
+${ownUart ? `  int ppre1 = (cfgr >> 10) & 7;
+  int pclk1 = f;
+  if (ppre1 >= 4) pclk1 = f >> (ppre1 - 3);
+  USART3->CR1 &= ~1;
+  USART3->BRR = (pclk1 + 57600) / 115200;
+  USART3->CR1 |= 1;` : ""}
+}
+`;
+}
