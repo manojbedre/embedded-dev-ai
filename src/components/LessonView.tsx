@@ -6,13 +6,16 @@ import type { Runner } from "@/sim/runtime";
 import { loadProgress, saveLesson } from "@/lib/progress";
 import { CodeEditor, Workbench } from "./Workbench";
 import { HelpPanel, type HelpMode } from "./HelpPanel";
+import { TheoryView } from "./TheoryView";
+import { THEORY } from "@/content/theory";
 
-type View = "learn" | "compare" | "practice";
+type View = "theory" | "learn" | "compare" | "practice";
 
 export function LessonView({ slug }: { slug: string }) {
   const lesson = LESSONS.find((l) => l.slug === slug)!;
   const idx = LESSONS.indexOf(lesson);
-  const [view, setView] = useState<View>("learn");
+  const theory = THEORY[slug];
+  const [view, setView] = useState<View>(theory ? "theory" : "learn");
   const [code, setCodeState] = useState(lesson.starter);
   const [passed, setPassed] = useState<Set<string>>(new Set());
   const passedRef = useRef(passed);
@@ -67,12 +70,19 @@ export function LessonView({ slug }: { slug: string }) {
         <h1>{lesson.title}</h1>
         <p className="lead">{lesson.goal}</p>
         <div className="view-tabs">
-          <button className={view === "learn" ? "tab active" : "tab"} onClick={() => setView("learn")}>1. The steps</button>
-          <button className={view === "compare" ? "tab active" : "tab"} onClick={() => setView("compare")}>2. HAL vs registers</button>
-          <button className={view === "practice" ? "tab active" : "tab"} onClick={() => setView("practice")}>3. Try it on the board</button>
+          {theory && <button className={view === "theory" ? "tab active" : "tab"} onClick={() => setView("theory")}>1. Understand it</button>}
+          <button className={view === "learn" ? "tab active" : "tab"} onClick={() => setView("learn")}>{theory ? "2" : "1"}. Quick steps</button>
+          <button className={view === "compare" ? "tab active" : "tab"} onClick={() => setView("compare")}>{theory ? "3" : "2"}. HAL vs registers</button>
+          <button className={view === "practice" ? "tab active" : "tab"} onClick={() => setView("practice")}>{theory ? "4" : "3"}. Try it on the board</button>
         </div>
       </div>
 
+      {view === "theory" && theory && (
+        <>
+          <TheoryView theory={theory} />
+          <div className="lesson-nav"><button className="primary" onClick={() => setView("learn")}>Next: the quick steps →</button></div>
+        </>
+      )}
       {view === "learn" && <Steps lesson={lesson} onPractice={() => setView("practice")} />}
       {view === "compare" && <Compare lesson={lesson} />}
       {view === "practice" && (
