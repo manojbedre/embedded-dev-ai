@@ -122,3 +122,12 @@ describe("Pro machine builder", () => {
     expect(m.modules[0].pin).toBe("");
   });
 });
+
+describe("Pro machines on the real board", () => {
+  it("flashed machines accept virtual buttons", () => {
+    const img = compileForFlash(generateCode(TEMPLATES.find((t) => t.id === "button-led")!.machine), { monitor: true });
+    expect(img.monitor).toBe(true);
+    expect(img.knobs).toBe(true);
+    expect(img.symbols.some((s) => s.name === "__eda_idr")).toBe(true);
+  });
+});

@@ -70,8 +70,10 @@ function codeAdcChannels(src: string): number[] {
 type Tab = "registers" | "clocks" | "analyzer" | "terminal" | "messages";
 
 export function Workbench({
-  code, setCode, onFrame, side, toolbarExtra, prelude, runRef, helper, flashName, readOnly, aboveBoard,
+  code, setCode, onFrame, side, toolbarExtra, prelude, runRef, helper, flashName, readOnly, aboveBoard, runLabel,
 }: {
+  /** Label for a big flash button (Pro level). */
+  runLabel?: string;
   /** The code is generated (Pro level): show it, but don't let it be edited. */
   readOnly?: boolean;
   /** Drawn full width above the workbench, such as the Pro machine's wiring bench. */
@@ -125,6 +127,7 @@ export function Workbench({
     // Virtual knobs: the A0-A2 sliders stand in for the pins of the flashed program.
     let knobTick = 0;
     const sentKnob: Record<number, number | null> = {};
+    const sentPin = new Map<number, number>();
     const t = setInterval(() => {
       if (bridge.knobs && ++knobTick % 5 === 0) {
         for (const a of ADC_PINS.filter((x) => x.header)) {
@@ -132,6 +135,13 @@ export function Workbench({
           // Resend now and then, so a board that was reset picks the values up again.
           if (sentKnob[a.ch] !== v || knobTick % 50 === 0) { sentKnob[a.ch] = v; void bridge.sendKnob(a.ch, v); }
         }
+      }
+      // Virtual buttons: a press on the website holds the real program's input pin (every tick, so it feels instant).
+      if (bridge.knobs) {
+        const now = new Map<number, number>();
+        for (const [key, level] of runner.mcu.forced) now.set(0x40 + "ABCDEFG".indexOf(key[0]) * 16 + Number(key.slice(1)), level);
+        for (const [ch, level] of now) if (sentPin.get(ch) !== level || knobTick % 50 === 0) { sentPin.set(ch, level); void bridge.sendKnob(ch, level); }
+        for (const ch of [...sentPin.keys()]) if (!now.has(ch)) { sentPin.delete(ch); void bridge.sendKnob(ch, null); }
       }
       const idr = bridge.inputs;
       runner.mcu.mirror = idr ? idr.slice() : null;
@@ -192,6 +202,7 @@ export function Workbench({
         </div>
         <TargetBar target={target} setTarget={setTarget} status={hwStatus} />
         <FlashBar
+          runLabel={runLabel}
           name={flashName ?? "program"}
           source={() => (prelude ? `${prelude}\n${code}` : code)}
           mapLine={(l) => (prelude ? (l <= preludeLines ? `init.c line ${l}` : `app.c line ${l - preludeLines}`) : `line ${l}`)}

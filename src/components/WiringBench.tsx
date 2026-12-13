@@ -68,7 +68,7 @@ function PartArt({ m, live, toneHz }: { m: Module; live?: Live; toneHz: number }
       );
     }
     case "button": {
-      const down = mcu ? level(m.pin) === 0 && mcu.pinMode(m.pin[1], Number(m.pin.slice(2))) === 0 && mcu.grounded.has(m.pin.slice(1)) : false;
+      const down = mcu ? level(m.pin) === 0 && mcu.pinMode(m.pin[1], Number(m.pin.slice(2))) === 0 && mcu.forced.has(m.pin.slice(1)) : false;
       return (
         <g>
           <line x1="38" y1="100" x2="38" y2="132" stroke="#a1a1aa" strokeWidth="3" />
@@ -304,12 +304,12 @@ export function WiringBench({
           const b1 = machine.modules.find((m) => m.board && m.pin === "PC13");
           const down = !!mcu && mcu.pinLevel("C", 13) === 1;
           return (
-            <g className={editing || (live && b1 && !live.realBoard) ? "editable" : ""}
+            <g className={editing || (live && b1) ? "editable" : ""}
               onClick={() => editing && onToggleBoard?.("PC13")}
-              onPointerDown={() => { if (live && b1 && !live.realBoard) { mcu!.setButton(true); live.redraw(); } }}
-              onPointerUp={() => { if (live && b1 && !live.realBoard) { mcu!.setButton(false); live.redraw(); } }}
-              onPointerLeave={() => { if (live && b1 && !live.realBoard && mcu!.buttonPressed) { mcu!.setButton(false); live.redraw(); } }}>
-              <title>{editing ? (b1 ? "Stop using B1" : "Use B1 in the flowchart (no wires needed)") : live?.realBoard ? "Press the real B1" : "Press B1"}</title>
+              onPointerDown={() => { if (live && b1) { mcu!.pressPin("C", 13, true, 1); live.redraw(); } }}
+              onPointerUp={() => { if (live && b1) { mcu!.pressPin("C", 13, false); live.redraw(); } }}
+              onPointerLeave={() => { if (live && b1 && mcu!.forced.has("C13")) { mcu!.pressPin("C", 13, false); live.redraw(); } }}>
+              <title>{editing ? (b1 ? "Stop using B1" : "Use B1 in the flowchart (no wires needed)") : live?.realBoard ? "Press here or the real B1: both work" : "Press B1"}</title>
               {b1 && <circle cx="60" cy="440" r="23" fill="none" stroke="#0891b2" strokeWidth="3" />}
               <circle cx="60" cy={down ? 442 : 440} r="16" fill={down ? "#1e40af" : "#2563eb"} stroke="#1e3a8a" strokeWidth="3" />
               <text x="84" y="436" fontSize="11" fill="#334155" fontWeight={b1 ? "bold" : "normal"}>{b1 ? `B1 · "${b1.name}"` : "B1 (on board)"}</text>
@@ -352,7 +352,7 @@ export function WiringBench({
                 className={editing ? "part editable" : "part"}
                 onPointerDown={(e) => {
                   if (live) {
-                    if (m.kind === "button" && m.pin && !live.realBoard) { live.runner.mcu.pressPin(m.pin[1], Number(m.pin.slice(2)), true); live.redraw(); }
+                    if (m.kind === "button" && m.pin) { live.runner.mcu.pressPin(m.pin[1], Number(m.pin.slice(2)), true); live.redraw(); }
                     if (m.kind === "knob" || m.kind === "temp") {
                       (e.target as Element).setPointerCapture?.(e.pointerId);
                       drag.current = { id: `turn:${m.id}`, dx: e.clientY, dy: m.kind === "knob" ? live.runner.mcu.analog[m.pin] ?? 0 : live.runner.mcu.temperature };
@@ -367,7 +367,7 @@ export function WiringBench({
                   if (live && m.kind === "button" && m.pin) { live.runner.mcu.pressPin(m.pin[1], Number(m.pin.slice(2)), false); live.redraw(); }
                   if (drag.current?.id.startsWith("turn:")) drag.current = null;
                 }}
-                onPointerLeave={() => { if (live && m.kind === "button" && m.pin && live.runner.mcu.grounded.has(m.pin.slice(1))) { live.runner.mcu.pressPin(m.pin[1], Number(m.pin.slice(2)), false); live.redraw(); } }}
+                onPointerLeave={() => { if (live && m.kind === "button" && m.pin && live.runner.mcu.forced.has(m.pin.slice(1))) { live.runner.mcu.pressPin(m.pin[1], Number(m.pin.slice(2)), false); live.redraw(); } }}
                 onPointerMove={(e) => {
                   const d = drag.current;
                   if (!live || !d || d.id !== `turn:${m.id}`) return;

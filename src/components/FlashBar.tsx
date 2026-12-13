@@ -10,7 +10,11 @@ let monitorRef = false;
 type Msg = { kind: "ok" | "warn" | "err" | "info"; text: string } | null;
 
 /** Compile the editor's code for the real chip and put it on the board. */
-export function FlashBar({ source, name, mapLine }: { source: () => string; name: string; mapLine?: (line: number) => string }) {
+export function FlashBar({ source, name, mapLine, runLabel }: {
+  source: () => string; name: string; mapLine?: (line: number) => string;
+  /** A bigger, plainer button for the Pro level, such as "Run on my real board". */
+  runLabel?: string;
+}) {
   const [msg, setMsg] = useState<Msg>(null);
   const [busy, setBusy] = useState(false);
   const file = `${name}.bin`;
@@ -48,7 +52,15 @@ export function FlashBar({ source, name, mapLine }: { source: () => string; name
             ? "It also reports its pins over USB, so once the board is connected the live view below shows what it is doing."
             : "This program uses USART3 or SysTick itself, so it can't report its pins: watch the board directly."),
       });
-      if (monitorRef) void bridge.reconnectAfterFlash();
+      if (monitorRef) {
+        void bridge.reconnectAfterFlash().then(() => {
+          if (bridge.status !== "connected") {
+            setMsg({ kind: "warn", text: "Your program is on the board and running. To see it here and use the virtual buttons and knobs, press Connect board above once (choose the STLink port). After that it reconnects by itself." });
+          } else {
+            setMsg({ kind: "ok", text: "Running on your board and connected: the bench shows the real board, and pressing virtual buttons or turning virtual knobs here reaches the real program." });
+          }
+        });
+      }
     } else if (r.cancelled) setMsg(null);
     else if (r.notFlashed) {
       downloadBin(bin, file);
@@ -67,8 +79,8 @@ export function FlashBar({ source, name, mapLine }: { source: () => string; name
   return (
     <div className="flash-bar">
       <span className="small muted">Put it on the chip</span>
-      <button className="chip primary" disabled={busy} onClick={() => flash()} title="Compile your code for the STM32F767ZI and write it to the board's USB drive">
-        ⚡ Flash to board
+      <button className={runLabel ? "primary big" : "chip primary"} disabled={busy} onClick={() => flash()} title="Compile your code for the STM32F767ZI and write it to the board's USB drive">
+        {runLabel ?? "⚡ Flash to board"}
       </button>
       <button className="chip" onClick={download}>Download .bin</button>
       {canFlashDirectly() && <button className="chip" disabled={busy} onClick={() => flash(true)} title="Pick the board's drive again">Change drive</button>}

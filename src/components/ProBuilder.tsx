@@ -152,11 +152,18 @@ export function ProBuilder() {
           code={code}
           setCode={() => {}}
           readOnly
+          runLabel="⚡ Run on my real board"
           flashName={(machine.name || "machine").toLowerCase().replace(/[^a-z0-9]+/g, "-")}
           helper={{ goal: `Run the machine "${machine.name}": ${allNodes(machine.flow).map((n) => (n.t === "do" ? describeStep(machine, n.step) : `if ${describeCond(machine, n.cond)}`)).join("; ")}.` }}
           toolbarExtra={<button onClick={() => setView("build")}>← Edit machine</button>}
           aboveBoard={(r, mode) => <LiveBench machine={machine} runner={r} realBoard={mode.realBoard} flashed={mode.flashed} lineToNode={gen.lineToNode} />}
-          side={<p className="small muted">This code was written by the builder from your parts, wires and flowchart. Change the machine, not the code: go back with ← Edit machine.</p>}
+          side={
+            <div className="small muted">
+              <p><b>On the real board:</b> press <b>⚡ Run on my real board</b>. The machine is compiled and written to your NUCLEO-F767ZI, then the website reconnects:
+                the bench shows the real LEDs and B1, and your clicks on virtual buttons and knobs reach the real program, so you can test before wiring anything.</p>
+              <p>This code was written by the builder from your parts, wires and flowchart. Change the machine, not the code: go back with ← Edit machine.</p>
+            </div>
+          }
         />
       )}
     </div>

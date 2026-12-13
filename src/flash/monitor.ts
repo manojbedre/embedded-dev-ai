@@ -203,6 +203,8 @@ int __eda_rx_state;
 int __eda_rx_n;
 int __eda_rx_buf[4];
 int __eda_ping;
+int __eda_vmask[7];
+int __eda_vval[7];
 
 void __eda_knob_poll(void) {
   if (!(USART3->CR1 & (1 << 5))) USART3->CR1 |= (1 << 5);
@@ -235,6 +237,15 @@ void __eda_knob_byte(int b) {
       if ((check & 0xFF) == __eda_rx_buf[3] && ch < 20) {
         if (v == 0xFFFF) __eda_knob_on &= ~(1 << ch);
         else { __eda_knob[ch] = v & 0xFFF; __eda_knob_on |= (1 << ch); }
+      } else if ((check & 0xFF) == __eda_rx_buf[3] && ch >= 0x40 && ch < 0xB0) {
+        // A virtual button on the website: 0x40 + port * 16 + pin, value = level, 0xFFFF = let go.
+        int port = (ch - 0x40) >> 4;
+        int bit = 1 << ((ch - 0x40) & 15);
+        if (v == 0xFFFF) __eda_vmask[port] &= ~bit;
+        else {
+          __eda_vmask[port] |= bit;
+          if (v) __eda_vval[port] |= bit; else __eda_vval[port] &= ~bit;
+        }
       }
     }
   }
@@ -243,6 +254,18 @@ void __eda_knob_byte(int b) {
 void USART3_IRQHandler(void) {
   if (USART3->ISR & (1 << 3)) USART3->ICR = (1 << 3);
   if (USART3->ISR & (1 << 5)) __eda_knob_byte(USART3->RDR & 0xFF);
+}
+
+int __eda_idr(int port) {
+  int v = 0;
+  if (port == 0) v = GPIOA->IDR;
+  else if (port == 1) v = GPIOB->IDR;
+  else if (port == 2) v = GPIOC->IDR;
+  else if (port == 3) v = GPIOD->IDR;
+  else if (port == 4) v = GPIOE->IDR;
+  else if (port == 5) v = GPIOF->IDR;
+  else v = GPIOG->IDR;
+  return (v & ~__eda_vmask[port]) | (__eda_vval[port] & __eda_vmask[port]);
 }
 
 int __eda_adc_dr(void) {

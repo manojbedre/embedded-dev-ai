@@ -52,7 +52,7 @@ export interface FlashImage {
   monitor: boolean;
   /** The monitor shares USART3 with the program's own text. */
   sharedUart: boolean;
-  /** The website's A0-A2 sliders can stand in for the ADC pins (virtual knobs). */
+  /** The website's A0-A2 knobs can stand in for the ADC pins, and its buttons for input pins (virtual inputs). */
   knobs: boolean;
 }
 
@@ -211,6 +211,12 @@ class Compiler {
         if (this.knobHook && !this.inMonitor && e.k === "reg" && e.periph === "ADC1" && e.reg === "DR") {
           // Virtual knob: the website may stand in for the pin's voltage.
           a.bl("__eda_adc_dr", e.line);
+          return;
+        }
+        if (this.knobHook && !this.inMonitor && e.k === "reg" && /^GPIO[A-G]$/.test(e.periph) && e.reg === "IDR") {
+          // Virtual button: the website may hold a pin high or low.
+          a.imm(0, "ABCDEFG".indexOf(e.periph[4]));
+          a.bl("__eda_idr", e.line);
           return;
         }
         const w = this.addr(e);
@@ -661,7 +667,9 @@ export function compileForFlash(src: string, opts: { monitor?: boolean } = {}): 
   // gets a small receiver, so the website's A0-A2 sliders can stand in for the real pins.
   // A program that doesn't touch USART3 at all ("own" mode) gets them too.
   const readsAdc = /\bADC1\s*->\s*DR\b/.test(src);
-  const knob = readsAdc && (mode === "own" || (mode === "shared" && !/\bUSART3\s*->\s*RDR\b/.test(src) && !prog.funcs.has("USART3_IRQHandler")));
+  // Reading an input register (GPIOx->IDR, or a #define'd port such as BUTTON_PORT->IDR) gets virtual buttons.
+  const readsIdr = /->\s*IDR\b/.test(src);
+  const knob = (readsAdc || readsIdr) && (mode === "own" || (mode === "shared" && !/\bUSART3\s*->\s*RDR\b/.test(src) && !prog.funcs.has("USART3_IRQHandler")));
   if (/\bstr(len|cmp|ncmp)\s*\(/.test(src)) {
     const lib = parseProgram(STRING_LIB, isPeriph);
     for (const [k, f] of lib.funcs) prog.funcs.set(k, f);
