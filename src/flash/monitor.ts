@@ -202,6 +202,7 @@ int __eda_knob_on;
 int __eda_rx_state;
 int __eda_rx_n;
 int __eda_rx_buf[4];
+int __eda_ping;
 
 void __eda_knob_poll(void) {
   if (!(USART3->CR1 & (1 << 5))) USART3->CR1 |= (1 << 5);
@@ -212,7 +213,14 @@ void __eda_knob_byte(int b) {
   if (__eda_rx_state == 0) {
     if (b == 0xA5) __eda_rx_state = 1;
   } else if (__eda_rx_state == 1) {
-    if (b == 0x4B) __eda_rx_state = 2; else __eda_rx_state = 0;
+    if (b == 0x4B) __eda_rx_state = 2;
+    else if (b == 0x50) __eda_rx_state = 5;
+    else __eda_rx_state = 0;
+  } else if (__eda_rx_state == 5) {
+    if (b == 0) __eda_rx_state = 6; else __eda_rx_state = 0;
+  } else if (__eda_rx_state == 6) {
+    if (b == 0x50) __eda_ping = 1;   // the website's ping: A5 50 00 50
+    __eda_rx_state = 0;
   } else if (__eda_rx_state == 2) {
     __eda_rx_n = 0;
     if (b == 3) __eda_rx_state = 3; else __eda_rx_state = 0;

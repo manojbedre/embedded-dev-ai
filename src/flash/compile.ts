@@ -659,7 +659,9 @@ export function compileForFlash(src: string, opts: { monitor?: boolean } = {}): 
   const withMonitor = mode !== null;
   // Virtual knobs: a shared-UART program that reads the ADC but never reads the UART itself
   // gets a small receiver, so the website's A0-A2 sliders can stand in for the real pins.
-  const knob = mode === "shared" && /\bADC1\s*->\s*DR\b/.test(src) && !/\bUSART3\s*->\s*RDR\b/.test(src) && !prog.funcs.has("USART3_IRQHandler");
+  // A program that doesn't touch USART3 at all ("own" mode) gets them too.
+  const readsAdc = /\bADC1\s*->\s*DR\b/.test(src);
+  const knob = readsAdc && (mode === "own" || (mode === "shared" && !/\bUSART3\s*->\s*RDR\b/.test(src) && !prog.funcs.has("USART3_IRQHandler")));
   if (/\bstr(len|cmp|ncmp)\s*\(/.test(src)) {
     const lib = parseProgram(STRING_LIB, isPeriph);
     for (const [k, f] of lib.funcs) prog.funcs.set(k, f);
@@ -672,7 +674,15 @@ export function compileForFlash(src: string, opts: { monitor?: boolean } = {}): 
           .replace("return;   // the program hasn't switched the UART on (yet)", "return;   // the program hasn't switched the UART on (yet)\n  __eda_knob_poll();")
           .replace(`__eda_sendb(${MONITOR_VERSION}, x)`, `__eda_sendb(${MONITOR_VERSION | 0x40}, x)`)
       : SHARED_MONITOR_SOURCE;
-    const mon = parseProgram(mode === "shared" ? shared : MONITOR_SOURCE, isPeriph);
+    // Own-UART monitor with knobs: an interrupt receives bytes, so pings are parsed properly instead
+    // of "any byte is a ping" (which polling needed because the UART overran).
+    const own = knob
+      ? MONITOR_SOURCE
+          .replace("  if (USART3->ISR & (1 << 3)) { USART3->ICR = (1 << 3); __eda_pong = 1; }\n  if (USART3->ISR & (1 << 5)) { USART3->RDR; __eda_pong = 1; }",
+            "  __eda_knob_poll();\n  if (__eda_ping) { __eda_ping = 0; __eda_pong = 1; }")
+          .replace(`__eda_buf[7] = ${MONITOR_VERSION};`, `__eda_buf[7] = ${MONITOR_VERSION | 0x40};`)
+      : MONITOR_SOURCE;
+    const mon = parseProgram(mode === "shared" ? shared : own, isPeriph);
     for (const [k, f] of mon.funcs) prog.funcs.set(k, f);
     prog.globals.push(...mon.globals);
   }
