@@ -88,7 +88,8 @@ export function Workbench({
   const preludeLines = prelude ? prelude.split("\n").length : 0;
   const [target, setTarget] = useTarget();
   const hwStatus = useBridgeStatus();
-  const watching = hwStatus === "connected" && bridge.monitor;
+  // Only while "Real board" is chosen: picking Simulator gives the normal simulator back, even with the board plugged in.
+  const watching = target === "board" && hwStatus === "connected" && bridge.monitor;
   const onBoard = target === "board" && hwStatus === "connected" && !bridge.monitor;
   const onBoardRef = useRef(onBoard);
   onBoardRef.current = onBoard;
