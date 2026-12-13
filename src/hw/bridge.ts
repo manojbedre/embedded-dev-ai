@@ -20,6 +20,8 @@ class Bridge {
   b1Presses = 0;
   /** The board runs your own flashed program and only reports its pins (no register writes). */
   monitor = false;
+  /** The flashed program accepts virtual knob values for A0-A2 ('K' frames). */
+  knobs = false;
   /** Neither the bridge nor a live-view program answered: the board is shown as a plain serial port (your own UART program). */
   plain = false;
   /** Text received in plain serial mode (most recent part). */
@@ -92,6 +94,7 @@ class Bridge {
       this.writer = port.writable!.getWriter();
       this.inputFrames = 0;
       this.monitor = false;
+      this.knobs = false;
       this.plain = false;
       this.rxText = "";
       this.readLoop(port);
@@ -178,7 +181,8 @@ class Bridge {
 
   private onFrame(cmd: string, p: Uint8Array) {
     if (cmd === "p" && p.length >= 4 && String.fromCharCode(...p.slice(0, 4)) === "EDA1") {
-      this.version = (p[4] ?? 0) & 0x7f;
+      this.version = (p[4] ?? 0) & 0x3f;
+      this.knobs = ((p[4] ?? 0) & 0xc0) === 0xc0;
       // Bit 7: the board runs a learner's flashed program with the live-view monitor, not the bridge.
       this.monitor = ((p[4] ?? 0) & 0x80) !== 0;
       this.pong?.();
@@ -227,6 +231,13 @@ class Bridge {
   }
 
   clearText() { this.rxText = ""; this.emit(); }
+
+  /** Virtual knob: tell a flashed program what ADC channel ch should read (0-4095), or null for the real pin. */
+  async sendKnob(ch: number, value: number | null) {
+    if (!this.monitor || !this.knobs || !this.writer) return;
+    const v = value === null ? 0xffff : Math.max(0, Math.min(4095, Math.round(value)));
+    await this.writer.write(frame("K", [ch, v & 0xff, v >> 8]));
+  }
 
   /**
    * After a flash the ST-LINK restarts the chip and may drop the USB serial port for a moment.

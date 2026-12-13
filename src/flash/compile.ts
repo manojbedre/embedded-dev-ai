@@ -9,7 +9,7 @@ import { CompileError, parseProgram, type Expr, type FuncDef, type Program, type
 import { CMSIS_MACROS, IRQN, PERIPHERAL_BY_NAME } from "@/sim/registers";
 import { HAL_CONSTANTS } from "@/sim/hal";
 import { Asm, Label, type Cond } from "./thumb";
-import { MONITOR_SOURCE, SHARED_MONITOR_SOURCE, clockSource, monitorMode } from "./monitor";
+import { KNOB_SOURCE, MONITOR_SOURCE, MONITOR_VERSION, SHARED_MONITOR_SOURCE, clockSource, monitorMode } from "./monitor";
 
 export const FLASH_BASE = 0x08000000;
 // Variables live in SRAM1, not in DTCM (0x20000000). A lesson line such as
@@ -52,6 +52,8 @@ export interface FlashImage {
   monitor: boolean;
   /** The monitor shares USART3 with the program's own text. */
   sharedUart: boolean;
+  /** The website's A0-A2 sliders can stand in for the ADC pins (virtual knobs). */
+  knobs: boolean;
 }
 
 type Elem = 1 | 2 | 4;
@@ -73,6 +75,8 @@ class Compiler {
   private inMonitor = false;
   /** The program writes RCC->CFGR, so __eda_clock_changed() is linked and called after each write. */
   clockHook = false;
+  /** ADC1->DR reads go through __eda_adc_dr(), which the website's virtual knobs can override. */
+  knobHook = false;
   private tickAddr = 0;
   private strings: { at: number; reg: number; bytes: number[] }[] = [];
   needTick = false;
@@ -204,6 +208,11 @@ class Compiler {
         return;
       }
       case "reg": case "index": {
+        if (this.knobHook && !this.inMonitor && e.k === "reg" && e.periph === "ADC1" && e.reg === "DR") {
+          // Virtual knob: the website may stand in for the pin's voltage.
+          a.bl("__eda_adc_dr", e.line);
+          return;
+        }
         const w = this.addr(e);
         a.load(0, 0, w);
         return;
@@ -637,7 +646,7 @@ class Compiler {
       }
     }
     const symbols = [{ name: "Reset_Handler", addr: FLASH_BASE + reset }, ...[...this.funcPos].map(([name, pos]) => ({ name, addr: FLASH_BASE + pos }))];
-    return { bin: img, symbols, ramBytes: ramWords * 4, monitor: this.monitor, sharedUart: this.monitor && this.sharedUart };
+    return { bin: img, symbols, ramBytes: ramWords * 4, monitor: this.monitor, sharedUart: this.monitor && this.sharedUart, knobs: this.knobHook };
   }
 }
 
@@ -648,17 +657,32 @@ export function compileForFlash(src: string, opts: { monitor?: boolean } = {}): 
   for (const name of prog.funcs.keys()) if (name.startsWith("__eda_")) fail(prog.funcs.get(name)!.line, "Names starting with __eda_ are reserved");
   const mode = (opts.monitor ?? true) ? monitorMode(src, new Set(prog.funcs.keys())) : null;
   const withMonitor = mode !== null;
+  // Virtual knobs: a shared-UART program that reads the ADC but never reads the UART itself
+  // gets a small receiver, so the website's A0-A2 sliders can stand in for the real pins.
+  const knob = mode === "shared" && /\bADC1\s*->\s*DR\b/.test(src) && !/\bUSART3\s*->\s*RDR\b/.test(src) && !prog.funcs.has("USART3_IRQHandler");
   if (/\bstr(len|cmp|ncmp)\s*\(/.test(src)) {
     const lib = parseProgram(STRING_LIB, isPeriph);
     for (const [k, f] of lib.funcs) prog.funcs.set(k, f);
   }
   if (withMonitor) {
     // Link the monitor after the learner's code, so their line numbers stay the same.
-    const mon = parseProgram(mode === "shared" ? SHARED_MONITOR_SOURCE : MONITOR_SOURCE, isPeriph);
+    // With knobs the monitor also says so in its hello: version bit 6 = "virtual knobs accepted".
+    const shared = knob
+      ? SHARED_MONITOR_SOURCE
+          .replace("return;   // the program hasn't switched the UART on (yet)", "return;   // the program hasn't switched the UART on (yet)\n  __eda_knob_poll();")
+          .replace(`__eda_sendb(${MONITOR_VERSION}, x)`, `__eda_sendb(${MONITOR_VERSION | 0x40}, x)`)
+      : SHARED_MONITOR_SOURCE;
+    const mon = parseProgram(mode === "shared" ? shared : MONITOR_SOURCE, isPeriph);
     for (const [k, f] of mon.funcs) prog.funcs.set(k, f);
     prog.globals.push(...mon.globals);
   }
   const compiler = new Compiler(prog, withMonitor, mode === "shared");
+  if (knob) {
+    const k = parseProgram(KNOB_SOURCE, isPeriph);
+    for (const [name, f] of k.funcs) prog.funcs.set(name, f);
+    prog.globals.push(...k.globals);
+    compiler.knobHook = true;
+  }
   if (/\bRCC\s*->\s*CFGR\s*[|&^]?=(?!=)/.test(src)) {
     const clk = parseProgram(clockSource(mode === "own"), isPeriph);
     for (const [k, f] of clk.funcs) prog.funcs.set(k, f);

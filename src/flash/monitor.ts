@@ -190,3 +190,57 @@ ${ownUart ? `  int ppre1 = (cfgr >> 10) & 7;
 }
 `;
 }
+
+/**
+ * Virtual knobs for flashed programs that share USART3 but never read it. The website sends
+ * A5 'K' 03 ch lo hi check; from then on ADC1->DR reads of channel ch return that value instead
+ * of the pin's (0xFFFF hands the channel back to the real pin).
+ */
+export const KNOB_SOURCE = `
+int __eda_knob[20];
+int __eda_knob_on;
+int __eda_rx_state;
+int __eda_rx_n;
+int __eda_rx_buf[4];
+
+void __eda_knob_poll(void) {
+  if (!(USART3->CR1 & (1 << 5))) USART3->CR1 |= (1 << 5);
+  NVIC_EnableIRQ(USART3_IRQn);
+}
+
+void __eda_knob_byte(int b) {
+  if (__eda_rx_state == 0) {
+    if (b == 0xA5) __eda_rx_state = 1;
+  } else if (__eda_rx_state == 1) {
+    if (b == 0x4B) __eda_rx_state = 2; else __eda_rx_state = 0;
+  } else if (__eda_rx_state == 2) {
+    __eda_rx_n = 0;
+    if (b == 3) __eda_rx_state = 3; else __eda_rx_state = 0;
+  } else {
+    __eda_rx_buf[__eda_rx_n] = b;
+    __eda_rx_n++;
+    if (__eda_rx_n == 4) {
+      __eda_rx_state = 0;
+      int ch = __eda_rx_buf[0];
+      int v = __eda_rx_buf[1] | (__eda_rx_buf[2] << 8);
+      int check = 0x4B ^ 3 ^ ch ^ __eda_rx_buf[1] ^ __eda_rx_buf[2];
+      if ((check & 0xFF) == __eda_rx_buf[3] && ch < 20) {
+        if (v == 0xFFFF) __eda_knob_on &= ~(1 << ch);
+        else { __eda_knob[ch] = v & 0xFFF; __eda_knob_on |= (1 << ch); }
+      }
+    }
+  }
+}
+
+void USART3_IRQHandler(void) {
+  if (USART3->ISR & (1 << 3)) USART3->ICR = (1 << 3);
+  if (USART3->ISR & (1 << 5)) __eda_knob_byte(USART3->RDR & 0xFF);
+}
+
+int __eda_adc_dr(void) {
+  int v = ADC1->DR;
+  int ch = ADC1->SQR3 & 0x1F;
+  if (__eda_knob_on & (1 << ch)) return __eda_knob[ch];
+  return v;
+}
+`;

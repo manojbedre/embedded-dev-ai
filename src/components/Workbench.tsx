@@ -1,5 +1,6 @@
 "use client";
 import { ClockTree } from "./ClockTree";
+import { ADC_PINS } from "@/sim/registers";
 import Link from "next/link";
 import { useEffect, useRef, useState, useSyncExternalStore, type MutableRefObject, type ReactNode } from "react";
 import type { Runner } from "@/sim/runtime";
@@ -112,7 +113,17 @@ export function Workbench({
   const [, setMirrorTick] = useState(0);
   useEffect(() => {
     if (!watching) { runner.mcu.mirror = null; return; }
+    // Virtual knobs: the A0-A2 sliders stand in for the pins of the flashed program.
+    let knobTick = 0;
+    const sentKnob: Record<number, number | null> = {};
     const t = setInterval(() => {
+      if (bridge.knobs && ++knobTick % 5 === 0) {
+        for (const a of ADC_PINS.filter((x) => x.header)) {
+          const v = runner.mcu.adcFromPin.has(a.ch) ? null : Math.round(((runner.mcu.analog[`P${a.port}${a.pin}`] ?? 0) / 3.3) * 4095);
+          // Resend now and then, so a board that was reset picks the values up again.
+          if (sentKnob[a.ch] !== v || knobTick % 50 === 0) { sentKnob[a.ch] = v; void bridge.sendKnob(a.ch, v); }
+        }
+      }
       const idr = bridge.inputs;
       runner.mcu.mirror = idr ? idr.slice() : null;
       runner.mcu.buttonPressed = idr ? ((idr[2] >> 13) & 1) === 1 : false;
@@ -322,6 +333,7 @@ function LiveBoard() {
     <div className="note small live-board">
       <div>
         <b>Live from your board.</b> It is running the program you flashed, on its own. The board picture, LEDs, B1 and pin levels on the right now show the real board. Press B1 on it and watch.
+        {bridge.knobs && " The A0-A2 sliders under the board act as virtual knobs for your program: move one and its ADC reads that voltage (pick \"real pin\" to use a wired knob instead)."}
         {" "}(Registers can't be read back from a flashed program. To drive the board from the browser again, flash the bridge firmware on the <Link href="/board/">Real board</Link> page.)
       </div>
       <div className="live-row">
