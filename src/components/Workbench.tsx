@@ -74,7 +74,7 @@ export function Workbench({
 }: {
   /** The code is generated (Pro level): show it, but don't let it be edited. */
   readOnly?: boolean;
-  /** Drawn above the board picture, such as the Pro machine's modules. */
+  /** Drawn full width above the workbench, such as the Pro machine's wiring bench. */
   aboveBoard?: (r: Runner, mode: { realBoard: boolean; flashed: boolean }) => ReactNode;
   /** What the helper chat knows about the current lesson or project. */
   helper?: Pick<HelperContext, "steps" | "mapping" | "goal">;
@@ -168,6 +168,7 @@ export function Workbench({
 
   return (
     <div className="workbench">
+      {aboveBoard && <div className="wb-banner">{aboveBoard(runner, { realBoard: onBoard || watching, flashed: watching })}</div>}
       <div className="wb-left">
         <div className="toolbar">
           <button className="primary" onClick={() => run(code)}>{running ? "Restart" : "Build and run"}</button>
@@ -251,7 +252,6 @@ export function Workbench({
             terminal below.{bridge.backlog > 32 ? ` ${bridge.backlog} writes are waiting for the USB link; add delays to slow your loop.` : ""}
           </div>
         )}
-        {aboveBoard?.(runner, { realBoard: onBoard || watching, flashed: watching })}
         <BoardView runner={runner} onReset={() => run(code)} realBoard={onBoard || watching} knobChannels={watching ? codeAdcChannels(`${prelude ?? ""}\n${code}`) : undefined} />
         <div className="tabs">
           {(["registers", "clocks", "analyzer", "terminal", "messages"] as Tab[]).map((t) => (

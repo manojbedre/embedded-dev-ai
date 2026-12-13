@@ -8,9 +8,15 @@ export interface Module {
   id: string;
   kind: ModuleKind;
   name: string;
-  /** Pin name such as "PB0", or "I2C1" for the temperature sensor. */
+  /** Signal pin such as "PB0" (from its wire), "I2C1" for the temperature sensor, "" while unwired. */
   pin: string;
+  /** Where the part sits on the wiring bench. */
+  x: number;
+  y: number;
 }
+
+/** A wire from a part's terminal to a board header pin ("PA6", "GND", "3V3", "5V"). */
+export interface Wire { mod: string; term: string; pin: string }
 
 export type Cmp = ">" | "<";
 
@@ -28,6 +34,7 @@ export type Step =
 export interface Machine {
   name: string;
   modules: Module[];
+  wires: Wire[];
   steps: Step[];
   repeat: boolean;
 }
@@ -43,8 +50,8 @@ export interface KindInfo {
 }
 
 export const KINDS: KindInfo[] = [
-  { kind: "led", label: "LED", icon: "💡", what: "A light you switch on and off.", how: "GPIO output: one ODR bit.", max: 8 },
-  { kind: "button", label: "Button", icon: "🔘", what: "The blue B1 button on the board.", how: "GPIO input: read one IDR bit.", max: 1 },
+  { kind: "led", label: "LED", icon: "💡", what: "A light you switch on and off.", how: "GPIO output: one ODR bit. (A real LED needs a ~220 Ω resistor.)", max: 8 },
+  { kind: "button", label: "Push button", icon: "🔘", what: "A button between a pin and GND.", how: "GPIO input with pull-up: pressed reads 0.", max: 4 },
   { kind: "knob", label: "Knob", icon: "🎛️", what: "A potentiometer you turn, read as 0–100 %.", how: "ADC1: start a conversion, read DR.", max: 3 },
   { kind: "servo", label: "Servo", icon: "🦾", what: "An arm that moves to an angle from 0° to 180°.", how: "PWM at 50 Hz on TIM3: a 1–2 ms pulse sets the angle.", max: 3 },
   { kind: "motor", label: "DC motor", icon: "🌀", what: "A motor or fan with speed 0–100 % (through a driver).", how: "PWM at 1 kHz on TIM4: the duty cycle sets the speed.", max: 4 },
@@ -56,16 +63,116 @@ export const kindInfo = (k: ModuleKind) => KINDS.find((x) => x.kind === k)!;
 /** On-board LEDs keep their board names. */
 export const BOARD_LEDS: Record<string, string> = { PB0: "LD1 (green)", PB7: "LD2 (blue)", PB14: "LD3 (red)" };
 
-/** Pins each kind may use, in the order they are picked. */
+/** Digital header pins (Arduino D2..D8 on the Zio connector) for LEDs and buttons. */
+const DIGITAL = ["PF15", "PE13", "PF14", "PE11", "PF13", "PF12"];
+
+/** Pins each kind's signal may use, in the order auto-wiring picks them. */
 export const PIN_CHOICES: Record<ModuleKind, string[]> = {
-  led: ["PB0", "PB7", "PB14", "PE2", "PE4", "PE5", "PE6", "PG0", "PG1", "PF8"],
-  button: ["PC13"],
+  led: ["PB0", "PB7", "PB14", ...DIGITAL],
+  button: [...DIGITAL].reverse(),
   knob: ["PA3", "PC0", "PC3"],
   servo: ["PA6", "PB5", "PB1"],
   motor: ["PD12", "PD13", "PD14", "PD15"],
   buzzer: ["PA5", "PB10", "PB11"],
   temp: ["I2C1"],
 };
+
+/** The board pins drawn on the bench, top to bottom, with their header names. */
+export const HEADER: { pin: string; label: string }[] = [
+  { pin: "5V", label: "5V" }, { pin: "3V3", label: "3V3" }, { pin: "GND", label: "GND" },
+  { pin: "PA3", label: "A0" }, { pin: "PC0", label: "A1" }, { pin: "PC3", label: "A2" },
+  { pin: "PF15", label: "D2" }, { pin: "PE13", label: "D3" }, { pin: "PF14", label: "D4" }, { pin: "PE11", label: "D5" },
+  { pin: "PF13", label: "D7" }, { pin: "PF12", label: "D8" }, { pin: "PD15", label: "D9" }, { pin: "PD14", label: "D10" },
+  { pin: "PA6", label: "D12" }, { pin: "PA5", label: "D13" }, { pin: "PB9", label: "D14 SDA" }, { pin: "PB8", label: "D15 SCL" },
+  { pin: "PD12", label: "" }, { pin: "PD13", label: "" }, { pin: "PB5", label: "" }, { pin: "PB1", label: "" },
+  { pin: "PB10", label: "" }, { pin: "PB11", label: "" },
+  { pin: "PB0", label: "LD1" }, { pin: "PB7", label: "LD2" }, { pin: "PB14", label: "LD3" },
+];
+export const POWER_PINS = new Set(["5V", "3V3", "GND"]);
+
+export type TermRole = "signal" | "gnd" | "3v3" | "5v" | "scl" | "sda";
+export interface Terminal { id: string; label: string; role: TermRole; color: string }
+
+/** Each part's legs or wires, with the colours real parts use. */
+export const TERMINALS: Record<ModuleKind, Terminal[]> = {
+  led: [{ id: "sig", label: "+ long leg", role: "signal", color: "#eab308" }, { id: "gnd", label: "− short leg", role: "gnd", color: "#111827" }],
+  button: [{ id: "sig", label: "leg 1", role: "signal", color: "#22c55e" }, { id: "gnd", label: "leg 2", role: "gnd", color: "#111827" }],
+  knob: [{ id: "vcc", label: "3V3", role: "3v3", color: "#dc2626" }, { id: "sig", label: "wiper", role: "signal", color: "#a855f7" }, { id: "gnd", label: "GND", role: "gnd", color: "#111827" }],
+  servo: [{ id: "gnd", label: "brown GND", role: "gnd", color: "#78350f" }, { id: "vcc", label: "red 5V", role: "5v", color: "#dc2626" }, { id: "sig", label: "orange signal", role: "signal", color: "#f97316" }],
+  motor: [{ id: "sig", label: "driver IN", role: "signal", color: "#0ea5e9" }, { id: "vcc", label: "5V", role: "5v", color: "#dc2626" }, { id: "gnd", label: "GND", role: "gnd", color: "#111827" }],
+  buzzer: [{ id: "sig", label: "+", role: "signal", color: "#ec4899" }, { id: "gnd", label: "−", role: "gnd", color: "#111827" }],
+  temp: [{ id: "vcc", label: "VCC", role: "3v3", color: "#dc2626" }, { id: "gnd", label: "GND", role: "gnd", color: "#111827" }, { id: "scl", label: "SCL", role: "scl", color: "#facc15" }, { id: "sda", label: "SDA", role: "sda", color: "#3b82f6" }],
+};
+
+/** Board pins a terminal may be wired to. */
+export function allowedPins(kind: ModuleKind, role: TermRole): string[] {
+  if (role === "gnd") return ["GND"];
+  if (role === "3v3") return ["3V3"];
+  if (role === "5v") return ["5V"];
+  if (role === "scl") return ["PB8"];
+  if (role === "sda") return ["PB9"];
+  return PIN_CHOICES[kind];
+}
+
+/** Why a wire can't go there, in words a beginner understands. */
+export function wireProblem(machine: Machine, mod: Module, term: Terminal, pin: string): string | null {
+  const ok = allowedPins(mod.kind, term.role);
+  if (!ok.includes(pin)) {
+    const why: Record<TermRole, string> = {
+      gnd: `${mod.name}'s ${term.label} goes to GND, the 0 V return path.`,
+      "3v3": `${mod.name}'s ${term.label} goes to 3V3: this part runs at 3.3 V.`,
+      "5v": `${mod.name}'s ${term.label} goes to 5V: it needs more power than 3.3 V.`,
+      scl: "The sensor's SCL (clock) goes to PB8 (D15), the I2C1 clock pin.",
+      sda: "The sensor's SDA (data) goes to PB9 (D14), the I2C1 data pin.",
+      signal:
+        mod.kind === "servo" ? `A servo needs a PWM pin from TIM3: ${ok.join(", ")}.`
+        : mod.kind === "motor" ? `The motor driver needs a PWM pin from TIM4: ${ok.join(", ")}.`
+        : mod.kind === "buzzer" ? `A buzzer needs a PWM pin from TIM2: ${ok.join(", ")}.`
+        : mod.kind === "knob" ? `A knob's wiper needs an analog pin: A0 (PA3), A1 (PC0) or A2 (PC3).`
+        : `Use a digital pin: ${ok.join(", ")}.`,
+    };
+    return why[term.role];
+  }
+  if (!POWER_PINS.has(pin)) {
+    const taken = machine.wires.find((w) => w.pin === pin && !(w.mod === mod.id && w.term === term.id));
+    if (taken) {
+      const other = machine.modules.find((m) => m.id === taken.mod);
+      if (!(mod.kind === "temp" && other?.kind === "temp")) return `${pin} is already wired to ${other?.name ?? "another part"}. One signal per pin.`;
+    }
+  }
+  return null;
+}
+
+/** The module's signal pin as its wires say. */
+function pinFromWires(wires: Wire[], m: Module): string {
+  if (m.kind === "temp") {
+    const scl = wires.some((w) => w.mod === m.id && w.term === "scl" && w.pin === "PB8");
+    const sda = wires.some((w) => w.mod === m.id && w.term === "sda" && w.pin === "PB9");
+    return scl && sda ? "I2C1" : "";
+  }
+  return wires.find((w) => w.mod === m.id && w.term === "sig")?.pin ?? "";
+}
+
+/** Connect (or move) one terminal's wire. */
+export function setWire(machine: Machine, modId: string, termId: string, pin: string | null): Machine {
+  const wires = machine.wires.filter((w) => !(w.mod === modId && w.term === termId));
+  if (pin) wires.push({ mod: modId, term: termId, pin });
+  return { ...machine, wires, modules: machine.modules.map((m) => ({ ...m, pin: pinFromWires(wires, m) })) };
+}
+
+/** Wire every loose terminal to the first pin that fits. */
+export function autoWire(machine: Machine, modId?: string): Machine {
+  let m = machine;
+  for (const mod of machine.modules) {
+    if (modId && mod.id !== modId) continue;
+    for (const t of TERMINALS[mod.kind]) {
+      if (m.wires.some((w) => w.mod === mod.id && w.term === t.id)) continue;
+      const pin = allowedPins(mod.kind, t.role).find((p) => !wireProblem(m, mod, t, p));
+      if (pin) m = setWire(m, mod.id, t.id, pin);
+    }
+  }
+  return m;
+}
 
 /** Timer channel behind each PWM pin (all alternate function 2 for TIM3/TIM4, 1 for TIM2). */
 export const PWM_PIN: Record<string, { tim: string; ch: number; af: number }> = {
@@ -78,49 +185,35 @@ export const KNOB_CH: Record<string, { ch: number; header: string }> = {
   PA3: { ch: 3, header: "A0" }, PC0: { ch: 10, header: "A1" }, PC3: { ch: 13, header: "A2" },
 };
 
+const headerName = (pin: string) => HEADER.find((h) => h.pin === pin)?.label;
 export const pinLabel = (m: Module) =>
-  m.kind === "temp" ? "I2C1 · PB8 SCL / PB9 SDA"
-  : m.kind === "button" ? "PC13 (B1)"
+  !m.pin ? "not wired"
+  : m.kind === "temp" ? "I2C1 · PB8 SCL / PB9 SDA"
+  : m.kind === "button" ? `${m.pin}${headerName(m.pin) ? ` (${headerName(m.pin)})` : ""} · to GND`
   : m.kind === "knob" ? `${m.pin} (${KNOB_CH[m.pin].header})`
   : m.kind === "led" && BOARD_LEDS[m.pin] ? `${m.pin} · ${BOARD_LEDS[m.pin]}`
   : PWM_PIN[m.pin] ? `${m.pin} · ${PWM_PIN[m.pin].tim} CH${PWM_PIN[m.pin].ch}`
   : m.pin;
 
-/** Pins already taken, including the I2C pair. */
-function usedPins(modules: Module[], except?: string): Set<string> {
-  const s = new Set<string>();
-  for (const m of modules) {
-    if (m.id === except) continue;
-    if (m.kind === "temp") { s.add("PB8"); s.add("PB9"); } else s.add(m.pin);
-  }
-  return s;
-}
-
-/** Pins this module could move to. */
-export function freePins(modules: Module[], m: Module): string[] {
-  const used = usedPins(modules, m.id);
-  return PIN_CHOICES[m.kind].filter((p) => !used.has(p));
-}
-
 let seq = 0;
 const newId = (kind: ModuleKind) => `${kind}${Date.now().toString(36)}${(seq++).toString(36)}`;
 
-/** Add a module on the first free pin, or explain why it can't be added. */
-export function addModule(machine: Machine, kind: ModuleKind): Machine | string {
+/** Put a new, unwired part on the bench, or explain why it can't be added. */
+export function addModule(machine: Machine, kind: ModuleKind, at?: { x: number; y: number }): Machine | string {
   const info = kindInfo(kind);
   const same = machine.modules.filter((m) => m.kind === kind);
-  if (same.length >= info.max) return `This board version supports up to ${info.max} ${info.label.toLowerCase()}${info.max > 1 ? "s" : ""}.`;
-  const used = usedPins(machine.modules);
-  const pin = PIN_CHOICES[kind].find((p) => !used.has(p));
-  if (!pin) return `No free pin is left for a ${info.label.toLowerCase()}.`;
-  const name = kind === "led" && BOARD_LEDS[pin] ? `${BOARD_LEDS[pin].split(" ")[0]} LED` : `${info.label} ${same.length + 1}`;
-  return { ...machine, modules: [...machine.modules, { id: newId(kind), kind, name, pin }] };
+  if (same.length >= info.max) return `This version supports up to ${info.max} ${info.label.toLowerCase()}${info.max > 1 ? "s" : ""}.`;
+  const n = machine.modules.length;
+  const pos = at ?? { x: 420 + (n % 4) * 190, y: 40 + Math.floor(n / 4) * 200 };
+  const name = `${info.label} ${same.length + 1}`;
+  return { ...machine, modules: [...machine.modules, { id: newId(kind), kind, name, pin: "", ...pos }] };
 }
 
 export function removeModule(machine: Machine, id: string): Machine {
   return {
     ...machine,
     modules: machine.modules.filter((m) => m.id !== id),
+    wires: machine.wires.filter((w) => w.mod !== id),
     steps: machine.steps.filter((s) => !("mod" in s && s.mod === id) && !(s.k === "follow" && s.knob === id)),
   };
 }
@@ -189,12 +282,11 @@ export function checkMachine(machine: Machine): string[] {
     if ("mod" in s && !ids.has(s.mod)) out.push(`Step ${i + 1} uses a module that was removed.`);
     if (s.k === "follow" && !ids.has(s.knob)) out.push(`Step ${i + 1} follows a knob that was removed.`);
   });
-  const pins = new Map<string, string>();
   for (const m of machine.modules) {
-    const ps = m.kind === "temp" ? ["PB8", "PB9"] : [m.pin];
-    for (const p of ps) {
-      if (pins.has(p)) out.push(`${m.name} and ${pins.get(p)} both use ${p}.`);
-      pins.set(p, m.name);
+    for (const t of TERMINALS[m.kind]) {
+      const w = machine.wires.find((x) => x.mod === m.id && x.term === t.id);
+      if (!w) out.push(`Wire ${m.name}'s ${t.label} (to ${allowedPins(m.kind, t.role).length > 3 ? "a pin" : allowedPins(m.kind, t.role).join(" or ")}).`);
+      else { const p = wireProblem(machine, m, t, w.pin); if (p) out.push(p); }
     }
   }
   const hasWaitOrBlock = machine.steps.some((s) => s.k === "wait" || s.k.startsWith("wait") || (s.k === "follow" && s.ms > 0));
@@ -224,7 +316,7 @@ export function generateCode(machine: Machine): string {
   const usedIds = new Set<string>();
   for (const s of machine.steps) { if ("mod" in s) usedIds.add(s.mod); if (s.k === "follow") usedIds.add(s.knob); }
   const leds = of("led"), servos = of("servo"), motors = of("motor"), buzzers = of("buzzer"), knobs = of("knob");
-  const button = of("button")[0], temp = of("temp")[0];
+  const buttons = of("button"), temp = of("temp")[0];
   const pwm = [...servos, ...motors, ...buzzers];
   const tims = [...new Set(pwm.map((m) => PWM_PIN[m.pin].tim))].sort();
 
@@ -283,7 +375,7 @@ export function generateCode(machine: Machine): string {
   out("int main(void)");
   out("{");
   const ahb = new Set<string>();
-  for (const m of mods) {
+  for (const m of mods.filter((x) => x.pin)) {
     if (m.kind === "temp") ahb.add("B");
     else ahb.add(port(m.pin));
   }
@@ -300,10 +392,14 @@ export function generateCode(machine: Machine): string {
     out("  // 2. LEDs: output mode (MODER = 01).");
     for (const m of leds) out(`  GPIO${port(m.pin)}->MODER = (GPIO${port(m.pin)}->MODER & ~(3U << ${bit(m.pin) * 2})) | (1U << ${bit(m.pin) * 2});   // ${m.name}`);
   }
-  if (button) {
+  if (buttons.length) {
     out();
-    out("  // Button B1 (PC13) is an input after reset; the board has its own pull-down.");
-    out("  GPIOC->MODER &= ~(3U << 26);");
+    out("  // Buttons: input mode (MODER = 00) with the pull-up on (PUPDR = 01).");
+    out("  // The button connects the pin to GND, so pressed reads 0 and released reads 1.");
+    for (const m of buttons) {
+      out(`  GPIO${port(m.pin)}->MODER &= ~(3U << ${bit(m.pin) * 2});   // ${m.name}`);
+      out(`  GPIO${port(m.pin)}->PUPDR = (GPIO${port(m.pin)}->PUPDR & ~(3U << ${bit(m.pin) * 2})) | (1U << ${bit(m.pin) * 2});`);
+    }
   }
   if (knobs.length) {
     out();
@@ -373,9 +469,12 @@ export function generateCode(machine: Machine): string {
         break;
       }
       case "wait": say(`HAL_Delay(${Math.max(0, Math.round(s.ms))});`); break;
-      case "waitButton":
-        say(s.state === "pressed" ? "while (!(GPIOC->IDR & (1 << 13))) { }   // until B1 reads high" : "while (GPIOC->IDR & (1 << 13)) { }      // until B1 reads low");
+      case "waitButton": {
+        const p = port(m!.pin), b = bit(m!.pin);
+        say(s.state === "pressed" ? `while (GPIO${p}->IDR & (1 << ${b})) { }      // until it reads 0 (pressed)` : `while (!(GPIO${p}->IDR & (1 << ${b}))) { }   // until it reads 1 (released)`);
+        say("HAL_Delay(20);   // let the contacts stop bouncing");
         break;
+      }
       case "servo": {
         const a = Math.max(0, Math.min(180, Math.round(s.angle)));
         say(`${ccr(m!)} = ${1000 + Math.round((a * 1000) / 180)};          // ${a}° = ${1000 + Math.round((a * 1000) / 180)} µs pulse`);
@@ -430,19 +529,26 @@ export function generateCode(machine: Machine): string {
 // ---------------------------------------------------------------------------------------------
 // Ready-made machines
 
-const tpl = (name: string, modules: Module[], steps: Step[], repeat = true): Machine => ({ name, modules, steps, repeat });
+/** A template: parts with their signal pins, wired up including power and GND. */
+function tpl(name: string, parts: [string, ModuleKind, string, string, number, number][], steps: Step[], repeat = true): Machine {
+  let m: Machine = { name, modules: parts.map(([id, kind, n, , x, y]) => ({ id, kind, name: n, pin: "", x, y })), wires: [], steps, repeat };
+  for (const [id, kind, , pin] of parts) {
+    if (kind === "temp") { m = setWire(m, id, "scl", "PB8"); m = setWire(m, id, "sda", "PB9"); }
+    else m = setWire(m, id, "sig", pin);
+  }
+  return autoWire(m);
+}
+
 
 export const TEMPLATES: { id: string; title: string; text: string; machine: Machine }[] = [
   {
     id: "blank", title: "Blank", text: "Start from nothing.",
-    machine: tpl("My machine", [], []),
+    machine: { name: "My machine", modules: [], wires: [], steps: [], repeat: true },
   },
   {
     id: "traffic", title: "Traffic light", text: "Three LEDs: green, then blue as amber, then red, on a timer.",
     machine: tpl("Traffic light", [
-      { id: "g", kind: "led", name: "Green", pin: "PB0" },
-      { id: "a", kind: "led", name: "Amber", pin: "PB7" },
-      { id: "r", kind: "led", name: "Red", pin: "PB14" },
+      ["g", "led", "Green", "PF12", 440, 60], ["a", "led", "Amber", "PF13", 600, 60], ["r", "led", "Red", "PF14", 760, 60],
     ], [
       { k: "led", mod: "r", action: "off" }, { k: "led", mod: "g", action: "on" }, { k: "wait", ms: 2000 },
       { k: "led", mod: "g", action: "off" }, { k: "led", mod: "a", action: "on" }, { k: "wait", ms: 700 },
@@ -450,12 +556,10 @@ export const TEMPLATES: { id: string; title: string; text: string; machine: Mach
     ]),
   },
   {
-    id: "door", title: "Door opener", text: "Press B1: beep, the servo opens the door, waits, then closes it.",
+    id: "door", title: "Door opener", text: "Press the button: beep, the servo opens the door, waits, then closes it.",
     machine: tpl("Door opener", [
-      { id: "b", kind: "button", name: "Open button", pin: "PC13" },
-      { id: "s", kind: "servo", name: "Door servo", pin: "PA6" },
-      { id: "z", kind: "buzzer", name: "Beeper", pin: "PA5" },
-      { id: "l", kind: "led", name: "Open light", pin: "PB0" },
+      ["b", "button", "Open button", "PF13", 440, 70], ["l", "led", "Open light", "PF12", 620, 50],
+      ["s", "servo", "Door servo", "PA6", 440, 330], ["z", "buzzer", "Beeper", "PA5", 760, 320],
     ], [
       { k: "waitButton", mod: "b", state: "pressed" },
       { k: "buzzer", mod: "z", hz: 880 }, { k: "wait", ms: 150 }, { k: "buzzer", mod: "z", hz: 0 },
@@ -466,10 +570,8 @@ export const TEMPLATES: { id: string; title: string; text: string; machine: Mach
   {
     id: "fan", title: "Smart fan", text: "The fan waits until it is warmer than 28 °C, then a knob sets its speed for 5 s.",
     machine: tpl("Smart fan", [
-      { id: "t", kind: "temp", name: "Room sensor", pin: "I2C1" },
-      { id: "m", kind: "motor", name: "Fan", pin: "PD12" },
-      { id: "k", kind: "knob", name: "Speed knob", pin: "PA3" },
-      { id: "l", kind: "led", name: "Hot light", pin: "PB14" },
+      ["t", "temp", "Room sensor", "I2C1", 440, 330], ["k", "knob", "Speed knob", "PA3", 440, 60],
+      ["l", "led", "Hot light", "PF12", 640, 50], ["m", "motor", "Fan", "PD12", 760, 300],
     ], [
       { k: "motor", mod: "m", speed: 0 }, { k: "led", mod: "l", action: "off" },
       { k: "waitTemp", mod: "t", cmp: ">", value: 28 },

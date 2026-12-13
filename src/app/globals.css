@@ -316,3 +316,12 @@ h4 { font-size: 0.85rem; color: var(--muted); margin-top: 8px; }
 .pro-drop { margin-top: 12px; padding: 4px 8px 8px; border: 2px dashed transparent; border-radius: 10px; min-height: 120px; }
 .pro-drop.over { border-color: #38bdf8; background: #0b1a2e; }
 label.block { display: block; margin-bottom: 10px; }
+.wb-banner { grid-column: 1 / -1; min-width: 0; }
+.pro-seq { max-width: 860px; margin-top: 18px; }
+.bench { margin: 8px 0; }
+.bench-svg { width: 100%; height: auto; background: #0b1220; border: 1px solid #1f2a37; border-radius: 12px; user-select: none; }
+.bench-tools { display: flex; gap: 6px; margin: 6px 0; }
+.bench .editable { cursor: pointer; }
+.bench .wire.editable:hover path:last-child { stroke-width: 6; }
+.bench .hpin.editable:hover rect:first-child { fill: #e2e8f0; }
+.bench .term.editable:hover circle { stroke: #22d3ee; }

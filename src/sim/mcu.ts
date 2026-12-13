@@ -112,6 +112,8 @@ export class Mcu {
   onWrite: ((addr: number, value: number, key: string) => void) | null = null;
   /** Live IDR of ports A..G from a real board. When set, input pins read these levels. */
   external: number[] | null = null;
+  /** Pins an external push button is holding at GND right now, such as "F13". */
+  grounded = new Set<string>();
 
   private isr = 0xc0; // TXE and TC set after reset
   private rdr = 0;
@@ -151,6 +153,7 @@ export class Mcu {
 
   reset() {
     this.adcUsed.clear();
+    this.grounded.clear();
     this.regs.clear();
     for (const p of PERIPHERALS) {
       for (const r of p.registers) {
@@ -1199,6 +1202,7 @@ export class Mcu {
       if (m && !this.chanIsInput(m.tim, m.ch)) return this.channelLevel(m.tim, m.ch, this.now);
     }
     if (this.external) return ((this.external[PORTS.indexOf(port)] >>> pin) & 1) as 0 | 1;
+    if (this.grounded.has(`${port}${pin}`)) return 0;
     if (port === BOARD.button.port && pin === BOARD.button.pin) return this.buttonPressed ? 1 : 0;
     if (port === BOARD.uart.tx.port && pin === BOARD.uart.tx.pin) return 0;
     if (clk && mode === 2 && port === BOARD.uart.rx.port && pin === BOARD.uart.rx.pin) return 1; // ST-Link idles high
@@ -1242,6 +1246,17 @@ export class Mcu {
     const pin = BOARD.button.pin;
     const before = this.pinLevel(port, pin);
     this.buttonPressed = pressed;
+    const after = this.pinLevel(port, pin);
+    if (before !== after) this.edge(port, pin, after === 1);
+    this.sampleSignals();
+  }
+
+  /** An external button between a pin and GND: pressed pulls the pin low. */
+  pressPin(port: string, pin: number, pressed: boolean) {
+    const key = `${port}${pin}`;
+    if (pressed === this.grounded.has(key)) return;
+    const before = this.pinLevel(port, pin);
+    if (pressed) this.grounded.add(key); else this.grounded.delete(key);
     const after = this.pinLevel(port, pin);
     if (before !== after) this.edge(port, pin, after === 1);
     this.sampleSignals();

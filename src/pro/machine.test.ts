@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Runner } from "@/sim/runtime";
 import { compileForFlash } from "@/flash/compile";
-import { TEMPLATES, generateCode, checkMachine, addModule, newStep, STEP_KINDS, type Machine } from "./machine";
+import { TEMPLATES, generateCode, checkMachine, addModule, autoWire, newStep, setWire, wireProblem, TERMINALS, STEP_KINDS, type Machine } from "./machine";
 
 const tpl = (id: string) => TEMPLATES.find((t) => t.id === id)!.machine;
 function run(m: Machine) {
@@ -26,23 +26,24 @@ describe("Pro machine builder", () => {
   it("traffic light cycles its LEDs", () => {
     const { r, tick } = run(tpl("traffic"));
     tick(100);
-    expect(r.mcu.pinLevel("B", 0)).toBe(1);
-    expect(r.mcu.pinLevel("B", 14)).toBe(0);
+    expect(r.mcu.pinLevel("F", 12)).toBe(1);
+    expect(r.mcu.pinLevel("F", 14)).toBe(0);
     tick(2300);
-    expect(r.mcu.pinLevel("B", 7)).toBe(1);
+    expect(r.mcu.pinLevel("F", 13)).toBe(1);
     tick(1000);
-    expect(r.mcu.pinLevel("B", 14)).toBe(1);
+    expect(r.mcu.pinLevel("F", 14)).toBe(1);
   });
 
-  it("door opener waits for B1, then moves the servo", () => {
+  it("door opener waits for the button, then moves the servo", () => {
     const { r, tick } = run(tpl("door"));
     tick(200);
     expect(reg(r, "TIM3", "CCR1")).toBe(1500);
     expect(reg(r, "TIM3", "ARR")).toBe(19999);
-    r.mcu.setButton(true); tick(60); r.mcu.setButton(false);
+    expect(r.mcu.pinLevel("F", 13)).toBe(1); // pull-up: released reads 1
+    r.mcu.pressPin("F", 13, true); tick(60); r.mcu.pressPin("F", 13, false);
     tick(500);
     expect(reg(r, "TIM3", "CCR1")).toBe(2000);
-    expect(r.mcu.pinLevel("B", 0)).toBe(1);
+    expect(r.mcu.pinLevel("F", 12)).toBe(1);
     tick(3500);
     expect(reg(r, "TIM3", "CCR1")).toBe(1000);
   });
@@ -54,18 +55,20 @@ describe("Pro machine builder", () => {
     expect(reg(r, "TIM4", "CCR1")).toBe(0);
     r.mcu.temperature = 31;
     tick(600);
-    expect(r.mcu.pinLevel("B", 14)).toBe(1);
+    expect(r.mcu.pinLevel("F", 12)).toBe(1);
     expect(reg(r, "TIM4", "CCR1")).toBeGreaterThan(650);
     expect(reg(r, "TIM4", "CCR1")).toBeLessThan(720);
   });
 
   it("adds modules on free pins and offers every step kind they need", () => {
-    let m: Machine = { name: "x", modules: [], steps: [], repeat: true };
+    let m: Machine = { name: "x", modules: [], wires: [], steps: [], repeat: true };
     for (const k of ["led", "button", "knob", "servo", "motor", "buzzer", "temp"] as const) {
       const next = addModule(m, k);
       expect(typeof next).not.toBe("string");
       m = next as Machine;
     }
+    expect(checkMachine({ ...m, steps: [{ k: "wait", ms: 1 }] }).some((p) => p.startsWith("Wire"))).toBe(true);
+    m = autoWire(m);
     for (const s of STEP_KINDS) {
       const step = newStep(m, s.k)!;
       expect(step, s.k).not.toBeNull();
@@ -76,6 +79,17 @@ describe("Pro machine builder", () => {
     const { r, tick } = run({ ...m, steps: m.steps.filter((s) => !s.k.startsWith("wait")) });
     tick(300);
     expect(r.state, r.error ?? undefined).not.toBe("error");
-    expect(typeof addModule(m, "button")).toBe("string");
+    expect(typeof addModule(m, "temp")).toBe("string");
+  });
+
+  it("explains wrong wires", () => {
+    let m = autoWire(addModule({ name: "x", modules: [], wires: [], steps: [], repeat: true }, "servo") as Machine);
+    const servo = m.modules[0];
+    expect(servo.pin).toBe("PA6");
+    const sig = TERMINALS.servo.find((t) => t.id === "sig")!;
+    expect(wireProblem(m, servo, sig, "PF12")).toMatch(/PWM pin/);
+    expect(wireProblem(m, servo, TERMINALS.servo[1], "3V3")).toMatch(/5V/);
+    m = setWire(m, servo.id, "sig", null);
+    expect(m.modules[0].pin).toBe("");
   });
 });
