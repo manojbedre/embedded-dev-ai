@@ -1,0 +1,81 @@
+import { describe, expect, it } from "vitest";
+import { Runner } from "@/sim/runtime";
+import { compileForFlash } from "@/flash/compile";
+import { TEMPLATES, generateCode, checkMachine, addModule, newStep, STEP_KINDS, type Machine } from "./machine";
+
+const tpl = (id: string) => TEMPLATES.find((t) => t.id === id)!.machine;
+function run(m: Machine) {
+  const r = new Runner();
+  r.load(generateCode(m));
+  const tick = (ms: number) => { for (let t = 0; t < ms; t += 10) r.step(10, 1e6); };
+  return { r, tick };
+}
+const reg = (r: Runner, p: string, n: string) => r.mcu.peek(p, n);
+
+describe("Pro machine builder", () => {
+  it("every template is valid, runs and builds for the board", () => {
+    for (const t of TEMPLATES.filter((x) => x.id !== "blank")) {
+      expect(checkMachine(t.machine), t.id).toEqual([]);
+      const { r, tick } = run(t.machine);
+      tick(300);
+      expect(r.state, `${t.id}: ${r.error}`).not.toBe("error");
+      expect(() => compileForFlash(generateCode(t.machine), { monitor: true }), t.id).not.toThrow();
+    }
+  });
+
+  it("traffic light cycles its LEDs", () => {
+    const { r, tick } = run(tpl("traffic"));
+    tick(100);
+    expect(r.mcu.pinLevel("B", 0)).toBe(1);
+    expect(r.mcu.pinLevel("B", 14)).toBe(0);
+    tick(2300);
+    expect(r.mcu.pinLevel("B", 7)).toBe(1);
+    tick(1000);
+    expect(r.mcu.pinLevel("B", 14)).toBe(1);
+  });
+
+  it("door opener waits for B1, then moves the servo", () => {
+    const { r, tick } = run(tpl("door"));
+    tick(200);
+    expect(reg(r, "TIM3", "CCR1")).toBe(1500);
+    expect(reg(r, "TIM3", "ARR")).toBe(19999);
+    r.mcu.setButton(true); tick(60); r.mcu.setButton(false);
+    tick(500);
+    expect(reg(r, "TIM3", "CCR1")).toBe(2000);
+    expect(r.mcu.pinLevel("B", 0)).toBe(1);
+    tick(3500);
+    expect(reg(r, "TIM3", "CCR1")).toBe(1000);
+  });
+
+  it("smart fan waits for heat, then follows the knob", () => {
+    const { r, tick } = run(tpl("fan"));
+    r.mcu.temperature = 24; r.mcu.analog.PA3 = 3.3 * 0.7;
+    tick(400);
+    expect(reg(r, "TIM4", "CCR1")).toBe(0);
+    r.mcu.temperature = 31;
+    tick(600);
+    expect(r.mcu.pinLevel("B", 14)).toBe(1);
+    expect(reg(r, "TIM4", "CCR1")).toBeGreaterThan(650);
+    expect(reg(r, "TIM4", "CCR1")).toBeLessThan(720);
+  });
+
+  it("adds modules on free pins and offers every step kind they need", () => {
+    let m: Machine = { name: "x", modules: [], steps: [], repeat: true };
+    for (const k of ["led", "button", "knob", "servo", "motor", "buzzer", "temp"] as const) {
+      const next = addModule(m, k);
+      expect(typeof next).not.toBe("string");
+      m = next as Machine;
+    }
+    for (const s of STEP_KINDS) {
+      const step = newStep(m, s.k)!;
+      expect(step, s.k).not.toBeNull();
+      m = { ...m, steps: [...m.steps, step] };
+    }
+    expect(checkMachine(m)).toEqual([]);
+    expect(() => compileForFlash(generateCode(m), { monitor: true })).not.toThrow();
+    const { r, tick } = run({ ...m, steps: m.steps.filter((s) => !s.k.startsWith("wait")) });
+    tick(300);
+    expect(r.state, r.error ?? undefined).not.toBe("error");
+    expect(typeof addModule(m, "button")).toBe("string");
+  });
+});

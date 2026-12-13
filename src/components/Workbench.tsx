@@ -64,14 +64,18 @@ export function CodeEditor({
 
 /** ADC channels a program converts, read from its code (the simulator isn't running a flashed program). */
 function codeAdcChannels(src: string): number[] {
-  return [...src.matchAll(/SQR3\s*\|?=\s*\(?\s*(\d+)/g)].map((m) => Number(m[1]));
+  return [...src.matchAll(/(?:SQR3\s*\|?=\s*\(?\s*|knob_read\()(\d+)/g)].map((m) => Number(m[1]));
 }
 
 type Tab = "registers" | "clocks" | "analyzer" | "terminal" | "messages";
 
 export function Workbench({
-  code, setCode, onFrame, side, toolbarExtra, prelude, runRef, helper, flashName,
+  code, setCode, onFrame, side, toolbarExtra, prelude, runRef, helper, flashName, readOnly, aboveBoard,
 }: {
+  /** The code is generated (Pro level): show it, but don't let it be edited. */
+  readOnly?: boolean;
+  /** Drawn above the board picture, such as the Pro machine's modules. */
+  aboveBoard?: (r: Runner, mode: { realBoard: boolean; flashed: boolean }) => ReactNode;
   /** What the helper chat knows about the current lesson or project. */
   helper?: Pick<HelperContext, "steps" | "mapping" | "goal">;
   code: string;
@@ -223,7 +227,8 @@ export function Workbench({
         ) : (
           <CodeEditor
             value={code}
-            onChange={setCode}
+            onChange={readOnly ? undefined : setCode}
+            readOnly={readOnly}
             onCaret={onCaret}
             activeLine={running ? (prelude ? toApp(runner.currentLine) : runner.currentLine) : undefined}
             errorLine={runner.state === "error" ? (prelude ? toApp(runner.errorLine) : runner.errorLine) : undefined}
@@ -246,6 +251,7 @@ export function Workbench({
             terminal below.{bridge.backlog > 32 ? ` ${bridge.backlog} writes are waiting for the USB link; add delays to slow your loop.` : ""}
           </div>
         )}
+        {aboveBoard?.(runner, { realBoard: onBoard || watching, flashed: watching })}
         <BoardView runner={runner} onReset={() => run(code)} realBoard={onBoard || watching} knobChannels={watching ? codeAdcChannels(`${prelude ?? ""}\n${code}`) : undefined} />
         <div className="tabs">
           {(["registers", "clocks", "analyzer", "terminal", "messages"] as Tab[]).map((t) => (

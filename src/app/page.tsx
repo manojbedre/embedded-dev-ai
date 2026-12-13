@@ -9,13 +9,13 @@ const LEVELS = [
   },
   {
     name: "Advanced",
-    status: "Coming next",
-    text: "Short recipes for engineers who know the basics: DMA, timers and PWM, I2C and SPI drivers, low power, RTOS.",
+    status: "Available now",
+    text: "Configure peripherals with a form, write only the logic, then build, simulate and deploy: clocks, DMA, timers, ADC, I2C.",
   },
   {
     name: "Pro",
-    status: "Planned",
-    text: "Multi-device systems the way senior engineers build them: CAN, Ethernet, bootloaders, embedded Linux, AUTOSAR, ROS 2.",
+    status: "New",
+    text: "No code: drag in LEDs, buttons, knobs, servos, motors, a buzzer and a temperature sensor, set the steps, press Run, then flash it.",
   },
 ];
 
@@ -31,6 +31,7 @@ export default function Home() {
         <div className="cta">
           <Link className="button primary" href={`/learn/${LESSONS[0].slug}/`}>Start the first lesson</Link>
           <Link className="button" href="/playground/">Open the playground</Link>
+          <Link className="button" href="/pro/">Build a machine (no code)</Link>
         </div>
       </section>
       <section className="pillars">
