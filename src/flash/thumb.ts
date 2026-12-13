@@ -42,6 +42,18 @@ export class Asm {
     this.movw(d, v & 0xffff);
     if (v >>> 16) this.movt(d, v >>> 16);
   }
+  /** MOVW+MOVT with a value filled in later (such as the address of a string placed after the code). */
+  immLater(d: Reg): number { const at = this.pos; this.movw(d, 0); this.movt(d, 0); return at; }
+  patchImm(at: number, d: Reg, v: number) {
+    const save = this.bytes;
+    this.bytes = [];
+    this.movw(d, v & 0xffff); this.movt(d, v >>> 16);
+    const code = this.bytes;
+    this.bytes = save;
+    for (let i = 0; i < 8; i++) this.bytes[at + i] = code[i];
+  }
+  /** Raw bytes, such as string data. */
+  raw(b: number[]) { this.bytes.push(...b); }
   mov(d: Reg, m: Reg) { this.h(0x4600 | ((d & 8) << 4) | (m << 3) | (d & 7)); }
 
   // ---- data processing, register forms (flags untouched) ----
@@ -147,7 +159,7 @@ export class Asm {
     }
   }
 
-  align4() { while (this.pos & 3) this.nop(); }
+  align4() { while (this.pos & 3) this.bytes.push(0); }
   out(): Uint8Array { return Uint8Array.from(this.bytes); }
   setWord(at: number, v: number) {
     this.bytes[at] = v & 0xff; this.bytes[at + 1] = (v >>> 8) & 0xff;

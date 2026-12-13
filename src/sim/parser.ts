@@ -125,7 +125,7 @@ export type Expr =
 
 export type Stmt =
   | { k: "expr"; e: Expr; line: number }
-  | { k: "decl"; name: string; init?: Expr; isArray: boolean; size?: Expr; line: number }
+  | { k: "decl"; name: string; init?: Expr; isArray: boolean; size?: Expr; line: number; type?: CType }
   | { k: "block"; body: Stmt[]; line: number }
   | { k: "if"; c: Expr; then: Stmt; else?: Stmt; line: number }
   | { k: "while"; c: Expr; body: Stmt; line: number }
@@ -136,9 +136,16 @@ export type Stmt =
   | { k: "continue"; line: number }
   | { k: "empty"; line: number };
 
+/** What the flash compiler needs to know about a C type: element size and whether it is a pointer. */
+export interface CType {
+  width: 1 | 2 | 4;
+  ptr: boolean;
+}
+
 export interface FuncDef {
   name: string;
   params: string[];
+  paramTypes?: CType[];
   body: Stmt;
   line: number;
 }
@@ -175,13 +182,21 @@ export class Parser {
     const t = this.peek(o);
     return t.kind === "id" && TYPE_WORDS.has(t.value);
   }
+  /** The type most recently skipped (the simulator ignores types; the flash compiler uses them). */
+  private lastType: CType = { width: 4, ptr: false };
+
   private skipType() {
+    let width: 1 | 2 | 4 = 4;
     while (this.isTypeStart()) {
       const t = this.next();
+      if (["char", "uint8_t", "int8_t", "bool", "_Bool"].includes(t.value)) width = 1;
+      else if (["short", "uint16_t", "int16_t"].includes(t.value)) width = 2;
       if (t.value === "struct" && this.peek().kind === "id") this.next();
     }
-    while (this.is("*")) this.next();
+    let ptr = false;
+    while (this.is("*")) { this.next(); ptr = true; }
     while (this.is("const") || this.is("volatile")) this.next();
+    this.lastType = { width, ptr };
   }
 
   parseProgram(): Program {
@@ -199,19 +214,22 @@ export class Parser {
       if (this.is("(")) {
         this.next();
         const params: string[] = [];
+        const paramTypes: CType[] = [];
         while (!this.is(")")) {
           if (this.is("void") && this.is(")", 1)) { this.next(); break; }
           this.skipType();
+          const pt = { ...this.lastType };
           const pn = this.next();
           if (pn.kind !== "id") throw new CompileError(pn.line, "Expected a parameter name");
           params.push(pn.value);
-          while (this.is("[")) { this.next(); this.eat("]"); }
+          while (this.is("[")) { this.next(); this.eat("]"); pt.ptr = true; }
+          paramTypes.push(pt);
           if (this.is(",")) this.next();
         }
         this.eat(")");
         if (this.is(";")) { this.next(); continue; } // prototype
         const body = this.block();
-        funcs.set(nameTok.value, { name: nameTok.value, params, body, line: nameTok.line });
+        funcs.set(nameTok.value, { name: nameTok.value, params, paramTypes, body, line: nameTok.line });
       } else {
         globals.push(...this.declRest(nameTok));
       }
@@ -222,6 +240,8 @@ export class Parser {
   private declRest(first: Token): Stmt[] {
     const out: Stmt[] = [];
     let nameTok = first;
+    const base = this.lastType;
+    let type = { ...base };
     for (;;) {
       let isArray = false;
       let size: Expr | undefined;
@@ -233,10 +253,11 @@ export class Parser {
       }
       let init: Expr | undefined;
       if (this.is("=")) { this.next(); init = this.is("{") ? this.initList() : this.assign(); }
-      out.push({ k: "decl", name: nameTok.value, init, isArray, size, line: nameTok.line });
+      out.push({ k: "decl", name: nameTok.value, init, isArray, size, line: nameTok.line, type });
       if (this.is(",")) {
         this.next();
-        while (this.is("*")) this.next();
+        type = { width: base.width, ptr: false };
+        while (this.is("*")) { this.next(); type.ptr = true; }
         nameTok = this.next();
         continue;
       }

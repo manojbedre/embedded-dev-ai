@@ -17,13 +17,7 @@ describe("flash compiler", () => {
   });
 
   it("builds every register-level lesson", () => {
-    for (const l of LESSONS) {
-      if (l.slug === "uart-hello") {
-        expect(() => compileForFlash(l.solution)).toThrow(/can't be flashed yet/);
-        continue;
-      }
-      expect(() => compileForFlash(l.solution), l.slug).not.toThrow();
-    }
+    for (const l of LESSONS) expect(() => compileForFlash(l.solution), l.slug).not.toThrow();
   });
 
   it("reports unsupported HAL calls with a line number", () => {
@@ -38,8 +32,7 @@ describe("flash compiler", () => {
     const res = PROJECTS.map((p) => {
       try { compileForFlash(`${generateInit(p.solutionConfig, p.solution)}\n${p.solution}`); return `${p.slug}: ok`; } catch (e) { return `${p.slug}: ${(e as Error).message}`; }
     });
-    console.log(res.join("\n"));
-    expect(res.length).toBe(PROJECTS.length);
+    expect(res).toEqual(PROJECTS.map((p) => `${p.slug}: ok`));
   });
 
   it("links the live-view monitor unless the program uses USART3 or SysTick", () => {

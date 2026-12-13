@@ -30,6 +30,18 @@ const HANDLERS: Record<string, number> = {
   }).map(([n, irq]) => [`${n}_IRQHandler`, 16 + irq])),
 };
 
+/** strlen/strcmp/strncmp for flashed programs, in the same C subset. */
+const STRING_LIB = `
+int __eda_strlen(const char *s) { int n = 0; while (s[n]) n++; return n; }
+int __eda_strcmp(const char *a, const char *b) { int i = 0; while (a[i] && a[i] == b[i]) i++; return a[i] - b[i]; }
+int __eda_strncmp(const char *a, const char *b, int n) {
+  int i = 0;
+  while (i < n && a[i] && a[i] == b[i]) i++;
+  if (i == n) return 0;
+  return a[i] - b[i];
+}
+`;
+
 export interface FlashImage {
   bin: Uint8Array;
   /** Functions and where they ended up, for the curious. */
@@ -39,7 +51,9 @@ export interface FlashImage {
   monitor: boolean;
 }
 
-type Var = { where: "local"; off: number; isArray: boolean } | { where: "global"; addr: number; isArray: boolean };
+type Elem = 1 | 2 | 4;
+/** elem: size of one array element, or of what a pointer points to. ptr: the variable holds an address. */
+type Var = ({ where: "local"; off: number } | { where: "global"; addr: number }) & { isArray: boolean; elem: Elem; ptr: boolean };
 type Width = 1 | 2 | 4;
 
 const fail = (line: number, msg: string): never => { throw new CompileError(line, msg); };
@@ -54,14 +68,33 @@ class Compiler {
   private loops: { brk: Label; cont: Label }[] = [];
   private funcPos = new Map<string, number>();
   private tickAddr = 0;
+  private strings: { at: number; reg: number; bytes: number[] }[] = [];
   needTick = false;
 
   constructor(private prog: Program, private monitor: boolean) {}
 
-  private alloc(words: number): number {
+  private alloc(bytes: number): number {
     const addr = this.ramTop;
-    this.ramTop += words * 4;
+    this.ramTop += (bytes + 3) & ~3;
     return addr;
+  }
+
+  private static strBytes(text: string): number[] {
+    return [...Array.from(text, (c) => c.charCodeAt(0) & 0xff), 0];
+  }
+
+  /** r = address of a string literal (placed in flash after the code). */
+  private stringAddr(reg: number, text: string) {
+    this.strings.push({ at: this.a.immLater(reg), reg, bytes: Compiler.strBytes(text) });
+  }
+
+  /** Bytes an array declaration needs, and its element count. */
+  private arraySize(s: Extract<Stmt, { k: "decl" }>, elem: Elem): number {
+    let n = s.size ? this.constValue(s.size) : null;
+    if (n == null && s.init?.k === "init") n = s.init.items.length;
+    if (n == null && s.init?.k === "str") n = s.init.v.length + 1;
+    if (n == null || n <= 0) fail(s.line, `Array ${s.name} needs a constant size`);
+    return n! * elem;
   }
 
   // ---------- names ----------
@@ -137,17 +170,17 @@ class Compiler {
         return (e.width ?? 4) as Width;
       }
       case "index": {
-        if (e.obj.k !== "id") return fail(e.line, "Only arrays declared in your code can be indexed");
+        if (e.obj.k !== "id") return fail(e.line, "Only arrays and pointers declared in your code can be indexed");
         const v = this.lookup(e.obj.name);
         if (!v) return fail(e.line, `'${e.obj.name}' is not declared`);
-        if (!v.isArray) return fail(e.line, `'${e.obj.name}' is a pointer or string. Pointers and text can't be flashed yet: run this lesson in the simulator or over the Real board link.`);
-        this.addr(e.obj);
+        if (!v.isArray && !v.ptr) return fail(e.line, `'${e.obj.name}' is not an array or a pointer`);
+        if (v.isArray) this.addr(e.obj); else this.expr(e.obj); // a pointer's value is the address
         a.push([0]);
         this.expr(e.index);
-        a.imm(1, 2); a.lsl(0, 0, 1);
+        if (v.elem > 1) { a.imm(1, v.elem === 2 ? 1 : 2); a.lsl(0, 0, 1); }
         a.pop([1]);
         a.add(0, 1, 0);
-        return 4;
+        return v.elem;
       }
     }
     return fail(e.line, "This can't be assigned to");
@@ -227,7 +260,7 @@ class Compiler {
         return;
       }
       case "call": this.call(e); return;
-      case "str": fail(e.line, "Text strings can't be flashed yet. Run this lesson in the simulator or on the Real board link instead.");
+      case "str": this.stringAddr(0, e.v); return;
       case "member": fail(e.line, "HAL structs (like huart.Instance) can't be flashed yet. The register version of this code can.");
       case "init": fail(e.line, "A { ... } list can only initialise an array");
     }
@@ -263,7 +296,7 @@ class Compiler {
     a.bind(skip);
   }
 
-  private call(e: Extract<Expr, { k: "call" }>) {
+  private call(e: Extract<Expr, { k: "call" }>): void {
     const a = this.a, n = e.args.length;
     const arity = (k: number) => { if (n !== k) fail(e.line, `${e.name} takes ${k} argument${k === 1 ? "" : "s"}`); };
     switch (e.name) {
@@ -312,9 +345,13 @@ class Compiler {
         return;
       }
     }
+    if (e.name === "strlen" || e.name === "strcmp" || e.name === "strncmp") {
+      this.call({ ...e, name: `__eda_${e.name}` });
+      return;
+    }
     const f = this.prog.funcs.get(e.name);
     if (!f) {
-      if (/^HAL_|^printf$|^sprintf$|^str/.test(e.name))
+      if (/^HAL_|printf$|^str|^mem/.test(e.name))
         fail(e.line, `${e.name}() can't be flashed yet: only register-level code can. Run this one in the simulator, or rewrite it with registers.`);
       fail(e.line, `Function ${e.name}() is not defined`);
     }
@@ -327,39 +364,41 @@ class Compiler {
 
   // ---------- statements ----------
 
-  private declare(s: Extract<Stmt, { k: "decl" }>, global: boolean) {
+  private declare(s: Extract<Stmt, { k: "decl" }>) {
+    const elem = (s.type?.width ?? 4) as Elem, ptr = s.type?.ptr ?? false;
+    const bytes = s.isArray ? this.arraySize(s, elem) : 4;
+    const v: Var = { where: "local", off: this.frame, isArray: s.isArray, elem: s.isArray || ptr ? elem : 4, ptr };
+    this.frame += (bytes + 3) & ~3;
+    if (this.frame > 500) fail(s.line, "Too many local variables to flash (the limit is about 500 bytes per function)");
+    this.scopes[this.scopes.length - 1].set(s.name, v);
+    this.initVar(s, v);
+  }
+
+  /** Store a declaration's initial value. */
+  private initVar(s: Extract<Stmt, { k: "decl" }>, v: Var) {
     const a = this.a;
-    let words = 1;
-    if (s.isArray) {
-      const n = s.size ? this.constValue(s.size) : s.init?.k === "init" ? s.init.items.length : null;
-      if (n == null || n <= 0) fail(s.line, `Array ${s.name} needs a constant size`);
-      words = n!;
-    }
-    let v: Var;
-    if (global) {
-      v = { where: "global", addr: this.alloc(words), isArray: s.isArray };
-      this.globals.set(s.name, v);
-    } else {
-      v = { where: "local", off: this.frame, isArray: s.isArray };
-      this.frame += words * 4;
-      if (this.frame > 500) fail(s.line, "Too many local variables to flash (the limit is about 120 words per function)");
-      this.scopes[this.scopes.length - 1].set(s.name, v);
-    }
     if (!s.init) return;
-    if (s.init.k === "str") fail(s.line, "Text strings can't be flashed yet");
+    const at = (reg: number, extra: number) => {
+      if (v.where === "local") a.addw(reg, 7, v.off + extra); else a.imm(reg, v.addr + extra);
+    };
     if (s.isArray) {
-      if (s.init.k !== "init") return fail(s.line, `Initialise array ${s.name} with { ... }`);
+      if (s.init.k === "str") {
+        Compiler.strBytes(s.init.v).forEach((b, i) => { a.imm(0, b); at(1, i * v.elem); a.store(0, 1, v.elem); });
+        return;
+      }
+      if (s.init.k !== "init") return void fail(s.line, `Initialise array ${s.name} with { ... }`);
+      const n = this.arraySize(s, v.elem) / v.elem;
       s.init.items.forEach((item, i) => {
-        if (i >= words) fail(s.line, `Too many values for ${s.name}`);
+        if (i >= n) fail(s.line, `Too many values for ${s.name}`);
         this.expr(item);
-        if (v.where === "local") a.addw(1, 7, v.off + i * 4); else a.imm(1, v.addr + i * 4);
-        a.str(0, 1);
+        at(1, i * v.elem);
+        a.store(0, 1, v.elem);
       });
       return;
     }
     if (s.init.k === "init") return; // HAL struct such as GPIO_InitTypeDef x = {0}: nothing to do
     this.expr(s.init);
-    if (v.where === "local") a.addw(1, 7, v.off); else a.imm(1, v.addr);
+    at(1, 0);
     a.str(0, 1);
   }
 
@@ -367,7 +406,7 @@ class Compiler {
     const a = this.a;
     switch (s.k) {
       case "expr": this.expr(s.e); return;
-      case "decl": this.declare(s, false); return;
+      case "decl": this.declare(s); return;
       case "block":
         this.scopes.push(new Map());
         s.body.forEach((x) => this.stmt(x));
@@ -444,7 +483,8 @@ class Compiler {
     const sub = a.subSpLater();
     a.mov(7, 13);
     f.params.forEach((p, i) => {
-      this.scopes[0].set(p, { where: "local", off: this.frame, isArray: false });
+      const t = f.paramTypes?.[i] ?? { width: 4, ptr: false };
+      this.scopes[0].set(p, { where: "local", off: this.frame, isArray: false, elem: t.ptr ? t.width : 4, ptr: t.ptr });
       a.str(i, 7, this.frame);
       this.frame += 4;
     });
@@ -464,7 +504,7 @@ class Compiler {
     if (!prog.funcs.has("main")) fail(1, "There is no main() function");
     for (let i = 0; i < VECTORS; i++) a.word(0);
 
-    this.tickAddr = this.alloc(1);
+    this.tickAddr = this.alloc(4);
     for (const g of prog.globals) if (g.k === "decl") this.declareGlobalSlot(g);
 
     // Reset handler: clear RAM variables, run global initialisers, start SysTick if needed, call main.
@@ -501,6 +541,14 @@ class Compiler {
       if (this.monitor) a.bTail("__eda_monitor", 1); else a.bx(14);
     }
 
+    // String literals go after the code, in flash.
+    for (const str of this.strings) {
+      const addr = FLASH_BASE + a.pos;
+      a.raw(str.bytes);
+      a.patchImm(str.at, str.reg, addr);
+    }
+    a.align4();
+
     // Link calls.
     for (const c of a.calls) {
       const at = this.funcPos.get(c.name);
@@ -523,25 +571,13 @@ class Compiler {
   }
 
   private declareGlobalSlot(g: Extract<Stmt, { k: "decl" }>) {
-    let words = 1;
-    if (g.isArray) {
-      const n = g.size ? this.constValue(g.size) : g.init?.k === "init" ? g.init.items.length : null;
-      if (n == null || n <= 0) fail(g.line, `Array ${g.name} needs a constant size`);
-      words = n!;
-    }
-    this.globals.set(g.name, { where: "global", addr: this.alloc(words), isArray: g.isArray });
+    const elem = (g.type?.width ?? 4) as Elem, ptr = g.type?.ptr ?? false;
+    const bytes = g.isArray ? this.arraySize(g, elem) : 4;
+    this.globals.set(g.name, { where: "global", addr: this.alloc(bytes), isArray: g.isArray, elem: g.isArray || ptr ? elem : 4, ptr });
   }
 
   private initGlobal(g: Extract<Stmt, { k: "decl" }>) {
-    const a = this.a, v = this.globals.get(g.name)! as Extract<Var, { where: "global" }>;
-    if (g.init!.k === "str") fail(g.line, "Text strings can't be flashed yet");
-    if (g.init!.k === "init") {
-      if (!g.isArray) return;
-      g.init!.items.forEach((item, i) => { this.expr(item); a.imm(1, v.addr + i * 4); a.str(0, 1); });
-      return;
-    }
-    this.expr(g.init!);
-    a.imm(1, v.addr); a.str(0, 1);
+    this.initVar(g, this.globals.get(g.name)!);
   }
 
   private finish(img: Uint8Array, reset: number, fault: number, sysTick: number, ramWords: number): FlashImage {
@@ -569,6 +605,10 @@ export function compileForFlash(src: string, opts: { monitor?: boolean } = {}): 
   const prog = parseProgram(src, isPeriph);
   for (const name of prog.funcs.keys()) if (name.startsWith("__eda_")) fail(prog.funcs.get(name)!.line, "Names starting with __eda_ are reserved");
   const withMonitor = (opts.monitor ?? true) && monitorFits(src, new Set(prog.funcs.keys()));
+  if (/\bstr(len|cmp|ncmp)\s*\(/.test(src)) {
+    const lib = parseProgram(STRING_LIB, isPeriph);
+    for (const [k, f] of lib.funcs) prog.funcs.set(k, f);
+  }
   if (withMonitor) {
     // Link the monitor after the learner's code, so their line numbers stay the same.
     const mon = parseProgram(MONITOR_SOURCE, isPeriph);
