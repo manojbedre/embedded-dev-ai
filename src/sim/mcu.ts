@@ -129,6 +129,8 @@ export class Mcu {
   signalHz = 0;
   /** Raw 12-bit results from a real board's ADC, by channel. When present they replace the knobs. */
   externalAdc: Record<number, number> = {};
+  /** ADC channels whose value comes from the real board's pin. The rest use the web slider, even on a real board. */
+  adcFromPin = new Set<number>();
   private adcDoneAt = 0;
   /** Temperature the simulated I2C sensor reports, in degrees C. */
   temperature = 24.5;
@@ -948,7 +950,7 @@ export class Mcu {
 
   /** Channel n's input as a 12-bit value. */
   adcRaw(ch: number): number {
-    if (ch in this.externalAdc) return this.externalAdc[ch];
+    if (ch in this.externalAdc && this.adcFromPin.has(ch)) return this.externalAdc[ch];
     const m = ADC_PINS.find((a) => a.ch === ch);
     if (!m) return 0;
     const v = this.analog[`P${m.port}${m.pin}`] ?? 0;

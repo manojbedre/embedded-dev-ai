@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ADC_PINS, TIMER_PINS } from "@/sim/registers";
 
 const timerOf = (port: string, pin: number) => TIMER_PINS.find((t) => t.port === port && t.pin === pin)?.tim ?? "TIM3";
@@ -154,25 +154,47 @@ export function BoardView({ runner, onReset, realBoard = false }: { runner: Runn
 const GEN_STEPS = [0, 1, 2, 5, 10, 20, 25, 50, 60, 100, 120, 200, 250, 300, 400, 440, 500, 600, 750, 800, 1000, 1200, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 7500, 8000, 10000, 12000, 12500, 15000, 16000, 17500, 18000, 19000, 19500, 20000];
 
 /** Knobs for the analog header pins A0..A2. On a real board the ADC reads the real pins instead. */
+const PIN_KEY = "eda.adcFromPin.v1";
+const loadPinChoice = (): number[] => { try { return JSON.parse(localStorage.getItem(PIN_KEY) ?? "[]"); } catch { return []; } };
+
 function AnalogKnobs({ runner, realBoard }: { runner: Runner; realBoard: boolean }) {
   const mcu = runner.mcu;
   const [, redraw] = useState(0);
+  // Which channels read the real pin (a knob wired to it). Default: the web slider, because an
+  // unconnected pin just floats near 0 V.
+  const [fromPin, setFromPin] = useState<number[]>([]);
+  useEffect(() => { setFromPin(loadPinChoice()); }, []);
+  mcu.adcFromPin = new Set(fromPin);
+  const togglePin = (ch: number, on: boolean) => {
+    const next = on ? [...new Set([...fromPin, ch])] : fromPin.filter((c) => c !== ch);
+    setFromPin(next);
+    try { localStorage.setItem(PIN_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+  };
   return (
     <div className="knobs small">
       {ADC_PINS.filter((a) => a.header).map((a) => {
         const key = `P${a.port}${a.pin}`;
-        const real = realBoard ? mcu.externalAdc[a.ch] : undefined;
+        const usePin = realBoard && fromPin.includes(a.ch);
+        const real = usePin ? mcu.externalAdc[a.ch] : undefined;
         const volts = real !== undefined ? (real / 4095) * 3.3 : mcu.analog[key] ?? 0;
         return (
           <label key={key} className="knob">
             <span className="mono">{a.header} · {key} · ADC ch {a.ch}</span>
             <input
-              type="range" min={0} max={3.3} step={0.01} value={volts} disabled={realBoard}
+              type="range" min={0} max={3.3} step={0.01} value={volts} disabled={usePin}
               onChange={(e) => { mcu.analog[key] = Number(e.target.value); redraw((n) => n + 1); }}
               aria-label={`Voltage on ${a.header} (${key})`}
             />
             <span className="mono">{volts.toFixed(2)} V</span>
-            {realBoard && <span className="muted">{real === undefined ? "real pin, read when your code converts it" : "from the real pin"}</span>}
+            {realBoard && (
+              <span className="muted">
+                <select value={usePin ? "pin" : "web"} onChange={(e) => togglePin(a.ch, e.target.value === "pin")} aria-label={`Source for ${a.header}`}>
+                  <option value="web">web slider</option>
+                  <option value="pin">real pin (knob wired to {a.header})</option>
+                </select>
+                {usePin && real === undefined ? " read when your code converts it" : ""}
+              </span>
+            )}
           </label>
         );
       })}

@@ -448,6 +448,7 @@ describe("ADC", () => {
     const r = new Runner();
     r.load(adcRead);
     r.mcu.externalAdc[3] = 1234;
+    r.mcu.adcFromPin.add(3);
     r.step(25, 1e6);
     expect(r.mcu.read("ADC1", "DR")).toBe(1234);
   });
