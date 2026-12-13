@@ -7,7 +7,8 @@ import { CompileError, parseProgram, type Expr, type FuncDef, type Program, type
 import { HAL_CONSTANTS, halBuiltin } from "./hal";
 
 export type Val = number | ArrVal | ObjVal | PeriphVal;
-export interface ArrVal { t: "arr"; a: number[] }
+/** w: element size in bytes (1 for char/uint8_t arrays and strings), used for DMA addresses. */
+export interface ArrVal { t: "arr"; a: number[]; w?: 1 | 2 | 4 }
 export interface ObjVal { t: "obj"; f: Record<string, Val> }
 export interface PeriphVal { t: "periph"; name: string }
 
@@ -148,17 +149,17 @@ export class Runtime {
         const n = num(yield* this.eval(s.size), s.line);
         while (a.length < n) a.push(0);
       }
-      return { t: "arr", a };
+      return { t: "arr", a, w: s.type?.width };
     }
     const v = yield* this.eval(init);
-    if (!isNum(v) && v.t === "arr") return { t: "arr", a: [...v.a] };
+    if (!isNum(v) && v.t === "arr") return { t: "arr", a: [...v.a], w: s.type?.width ?? v.w };
     return v;
   }
 
   private *emptyArray(s: Extract<Stmt, { k: "decl" }>): Gen<Val> {
     const n = s.size ? num(yield* this.eval(s.size), s.line) : 0;
     if (n > 4096) throw new RuntimeError(s.line, "Arrays are limited to 4096 elements in the simulator");
-    return { t: "arr", a: new Array(n).fill(0) };
+    return { t: "arr", a: new Array(n).fill(0), w: s.type?.width };
   }
 
   // ---------- calls ----------
@@ -204,7 +205,7 @@ export class Runtime {
       case "num":
         return e.v;
       case "str":
-        return { t: "arr", a: [...Array.from(e.v, (c) => c.charCodeAt(0)), 0] };
+        return { t: "arr", a: [...Array.from(e.v, (c) => c.charCodeAt(0)), 0], w: 1 };
       case "init":
         return { t: "obj", f: {} };
       case "id": {
@@ -227,8 +228,25 @@ export class Runtime {
         if (i < 0 || i >= arr.a.length) throw new RuntimeError(e.line, `Index ${i} is outside the array (size ${arr.a.length})`);
         return arr.a[i];
       }
-      case "addr":
+      case "addr": {
+        // &PERIPH->REG is the register's bus address, used for DMA (PAR = (uint32_t)&USART3->TDR).
+        const target = e.e;
+        if (target.k === "reg") {
+          const p = PERIPHERAL_BY_NAME[target.periph];
+          const r = p?.registers.find((x) => x.name === target.reg);
+          if (p && r) {
+            const idx = target.index ? num(yield* this.eval(target.index), e.line) : 0;
+            return u32(p.base + r.offset + idx * 4);
+          }
+        }
+        // &buf[i] is an address inside the array.
+        if (e.e.k === "index") {
+          const arr = yield* this.eval(e.e.obj);
+          const i = num(yield* this.eval(e.e.index), e.line);
+          if (!isNum(arr) && arr.t === "arr") return u32(this.mcu.addressOf(arr) + i * (arr.w ?? 1));
+        }
         return yield* this.eval(e.e);
+      }
       case "call":
         return yield* this.evalCall(e);
       case "unary": {
@@ -281,7 +299,9 @@ export class Runtime {
       }
       case "reg": {
         const idx = target.index ? num(yield* this.eval(target.index), target.line) : undefined;
-        this.regWrite(target.periph, target.reg, num(v, target.line), idx, target.line, target.width);
+        // An array stored in a register (DMA1_Stream3->M0AR = (uint32_t)buf) becomes its RAM address.
+        const val = !isNum(v) && v.t === "arr" ? this.mcu.addressOf(v) : num(v, target.line);
+        this.regWrite(target.periph, target.reg, val, idx, target.line, target.width);
         return;
       }
       case "member": {

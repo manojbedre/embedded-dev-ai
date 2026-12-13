@@ -24,7 +24,7 @@ export interface RegisterDef {
 export interface PeripheralDef {
   name: string;
   base: number;
-  kind: "RCC" | "GPIO" | "SYSCFG" | "EXTI" | "NVIC" | "USART" | "TIM" | "ADC" | "I2C" | "SPI" | "PWR" | "FLASH";
+  kind: "RCC" | "GPIO" | "SYSCFG" | "EXTI" | "NVIC" | "USART" | "TIM" | "ADC" | "I2C" | "SPI" | "PWR" | "FLASH" | "DMA" | "DMASTREAM";
   /** Which RCC enable register and bit gate this peripheral's clock. */
   clock?: { reg: "AHB1ENR" | "APB1ENR" | "APB2ENR"; bit: number };
   registers: RegisterDef[];
@@ -194,6 +194,8 @@ export const PERIPHERALS: PeripheralDef[] = [
         fields: [
           ...ports.map((p, i) => ({ name: `GPIO${p}EN`, hi: i, lo: i, desc: `GPIO${p} clock enable` })),
           { name: "DTCMRAMEN", hi: 20, lo: 20, desc: "DTCM RAM clock enable" },
+          { name: "DMA1EN", hi: 21, lo: 21, desc: "DMA1 clock enable" },
+          { name: "DMA2EN", hi: 22, lo: 22, desc: "DMA2 clock enable" },
         ],
       },
       {
@@ -254,6 +256,63 @@ export const PERIPHERALS: PeripheralDef[] = [
       },
     ],
   },
+  {
+    name: "DMA1", base: 0x40026000, kind: "DMA",
+    clock: { reg: "AHB1ENR", bit: 21 },
+    registers: [
+      {
+        name: "LISR", offset: 0x00, reset: 0, access: "r",
+        desc: "Low interrupt status, streams 0-3: transfer complete (TCIF), half transfer (HTIF), error flags",
+        fields: [
+          { name: "TCIF1", hi: 11, lo: 11, desc: "Stream 1 transfer complete" },
+          { name: "HTIF1", hi: 10, lo: 10, desc: "Stream 1 half transfer" },
+          { name: "TEIF1", hi: 9, lo: 9, desc: "Stream 1 transfer error" },
+          { name: "TCIF3", hi: 27, lo: 27, desc: "Stream 3 transfer complete" },
+          { name: "HTIF3", hi: 26, lo: 26, desc: "Stream 3 half transfer" },
+          { name: "TEIF3", hi: 25, lo: 25, desc: "Stream 3 transfer error" },
+        ],
+      },
+      { name: "HISR", offset: 0x04, reset: 0, access: "r", desc: "High interrupt status, streams 4-7", fields: [] },
+      {
+        name: "LIFCR", offset: 0x08, reset: 0, access: "w",
+        desc: "Low interrupt flag clear: write 1 to clear the matching LISR flag",
+        fields: [
+          { name: "CTCIF1", hi: 11, lo: 11, desc: "Clear stream 1 transfer complete" },
+          { name: "CTCIF3", hi: 27, lo: 27, desc: "Clear stream 3 transfer complete" },
+          { name: "CHTIF3", hi: 26, lo: 26, desc: "Clear stream 3 half transfer" },
+        ],
+      },
+      { name: "HIFCR", offset: 0x0c, reset: 0, access: "w", desc: "High interrupt flag clear, streams 4-7", fields: [] },
+    ],
+  },
+  ...Array.from({ length: 8 }, (_, n): PeripheralDef => ({
+    name: `DMA1_Stream${n}`, base: 0x40026010 + 0x18 * n, kind: "DMASTREAM",
+    clock: { reg: "AHB1ENR", bit: 21 },
+    registers: [
+      {
+        name: "CR", offset: 0x00, reset: 0, access: "rw",
+        desc: `DMA1 stream ${n} configuration: which request (channel), direction, sizes, increments, interrupts and enable`,
+        fields: [
+          { name: "EN", hi: 0, lo: 0, desc: "Stream enable. Hardware clears it when the transfer is done" },
+          { name: "TCIE", hi: 4, lo: 4, desc: "Transfer complete interrupt enable" },
+          { name: "HTIE", hi: 3, lo: 3, desc: "Half transfer interrupt enable" },
+          { name: "DIR", hi: 7, lo: 6, desc: "Direction: 00 peripheral to memory, 01 memory to peripheral, 10 memory to memory" },
+          { name: "CIRC", hi: 8, lo: 8, desc: "Circular mode: start again when NDTR reaches 0" },
+          { name: "PINC", hi: 9, lo: 9, desc: "Peripheral address increment" },
+          { name: "MINC", hi: 10, lo: 10, desc: "Memory address increment: step through the buffer" },
+          { name: "PSIZE", hi: 12, lo: 11, desc: "Peripheral data size: 00 byte, 01 half-word, 10 word" },
+          { name: "MSIZE", hi: 14, lo: 13, desc: "Memory data size: 00 byte, 01 half-word, 10 word" },
+          { name: "PL", hi: 17, lo: 16, desc: "Priority level" },
+          { name: "CHSEL", hi: 27, lo: 25, desc: "Channel: which peripheral request drives this stream (USART3_TX = stream 3 channel 4)" },
+        ],
+      },
+      { name: "NDTR", offset: 0x04, reset: 0, access: "rw", desc: "Number of data items left to transfer. Counts down to 0", fields: [{ name: "NDT", hi: 15, lo: 0, desc: "Items left" }] },
+      { name: "PAR", offset: 0x08, reset: 0, access: "rw", desc: "Peripheral address, such as (uint32_t)&USART3->TDR", fields: [] },
+      { name: "M0AR", offset: 0x0c, reset: 0, access: "rw", desc: "Memory address: where the buffer starts, such as (uint32_t)buf", fields: [] },
+      { name: "M1AR", offset: 0x10, reset: 0, access: "rw", desc: "Second memory address for double-buffer mode", fields: [] },
+      { name: "FCR", offset: 0x14, reset: 0x21, access: "rw", desc: "FIFO control. Reset value = direct mode, which is what simple transfers use", fields: [] },
+    ],
+  })),
   {
     name: "FLASH", base: 0x40023c00, kind: "FLASH",
     registers: [
@@ -442,7 +501,13 @@ export const PERIPHERALS: PeripheralDef[] = [
         ],
       },
       { name: "CR2", offset: 0x04, reset: 0, access: "rw", desc: "Control register 2 (stop bits, LIN, clock)", fields: [{ name: "STOP", hi: 13, lo: 12, desc: "Stop bits" }] },
-      { name: "CR3", offset: 0x08, reset: 0, access: "rw", desc: "Control register 3 (DMA, flow control)", fields: [] },
+      {
+        name: "CR3", offset: 0x08, reset: 0, access: "rw", desc: "Control register 3 (DMA, flow control)",
+        fields: [
+          { name: "DMAR", hi: 6, lo: 6, desc: "DMA receive: each received byte is a DMA request" },
+          { name: "DMAT", hi: 7, lo: 7, desc: "DMA transmit: each time TDR is empty, ask the DMA for the next byte" },
+        ],
+      },
       { name: "BRR", offset: 0x0c, reset: 0, access: "rw", desc: "Baud rate: USART clock / baud (16 MHz HSI by default)", fields: [{ name: "BRR", hi: 15, lo: 0, desc: "Divider" }] },
       {
         name: "ISR", offset: 0x1c, reset: 0x000000c0, access: "r", desc: "Interrupt and status flags",
@@ -481,6 +546,14 @@ export const IRQN: Record<string, number> = {
   EXTI4_IRQn: 10,
   ADC_IRQn: 18,
   EXTI9_5_IRQn: 23,
+  DMA1_Stream0_IRQn: 11,
+  DMA1_Stream1_IRQn: 12,
+  DMA1_Stream2_IRQn: 13,
+  DMA1_Stream3_IRQn: 14,
+  DMA1_Stream4_IRQn: 15,
+  DMA1_Stream5_IRQn: 16,
+  DMA1_Stream6_IRQn: 17,
+  DMA1_Stream7_IRQn: 47,
   TIM2_IRQn: 28,
   TIM3_IRQn: 29,
   TIM4_IRQn: 30,
@@ -494,6 +567,14 @@ export const IRQ_HANDLER: Record<number, string> = {
   8: "EXTI2_IRQHandler",
   9: "EXTI3_IRQHandler",
   10: "EXTI4_IRQHandler",
+  11: "DMA1_Stream0_IRQHandler",
+  12: "DMA1_Stream1_IRQHandler",
+  13: "DMA1_Stream2_IRQHandler",
+  14: "DMA1_Stream3_IRQHandler",
+  15: "DMA1_Stream4_IRQHandler",
+  16: "DMA1_Stream5_IRQHandler",
+  17: "DMA1_Stream6_IRQHandler",
+  47: "DMA1_Stream7_IRQHandler",
   18: "ADC_IRQHandler",
   23: "EXTI9_5_IRQHandler",
   28: "TIM2_IRQHandler",
@@ -548,6 +629,23 @@ export const CMSIS_MACROS: Record<string, number> = {
   ...Object.fromEntries(ports.map((p, i) => [`RCC_AHB1ENR_GPIO${p}EN`, 1 << i])),
   RCC_APB1ENR_USART3EN: 1 << 18,
   RCC_APB1ENR_PWREN: 1 << 28,
+  RCC_AHB1ENR_DMA1EN: 1 << 21,
+  DMA_SxCR_EN: 1 << 0,
+  DMA_SxCR_HTIE: 1 << 3,
+  DMA_SxCR_TCIE: 1 << 4,
+  DMA_SxCR_DIR_0: 1 << 6,
+  DMA_SxCR_DIR_1: 1 << 7,
+  DMA_SxCR_CIRC: 1 << 8,
+  DMA_SxCR_MINC: 1 << 10,
+  DMA_SxCR_CHSEL_Pos: 25,
+  DMA_LISR_TCIF1: 1 << 11,
+  DMA_LISR_TCIF3: 1 << 27,
+  DMA_LISR_HTIF3: 1 << 26,
+  DMA_LIFCR_CTCIF1: 1 << 11,
+  DMA_LIFCR_CTCIF3: 1 << 27,
+  DMA_LIFCR_CHTIF3: 1 << 26,
+  USART_CR3_DMAR: 1 << 6,
+  USART_CR3_DMAT: 1 << 7,
   RCC_CR_HSION: 1 << 0,
   RCC_CR_HSIRDY: 1 << 1,
   RCC_CR_HSEON: 1 << 16,

@@ -65,6 +65,9 @@ export function Configurator({ config, onChange }: { config: ProjectConfig; onCh
             <label className="check-label">
               <input type="checkbox" checked={config.uart.rxInterrupt} onChange={(e) => set((c) => { c.uart.rxInterrupt = e.target.checked; })} /> Receive interrupt
             </label>
+            <label className="check-label">
+              <input type="checkbox" checked={!!config.uart.dmaTx} onChange={(e) => set((c) => { c.uart.dmaTx = e.target.checked; })} /> Send with DMA <span className="small muted">(DMA1 stream 3, channel 4)</span>
+            </label>
           </div>
         )}
       </section>
@@ -80,6 +83,14 @@ export function Configurator({ config, onChange }: { config: ProjectConfig; onCh
             <input type="number" min={1} max={60000} value={config.tick.periodMs} onChange={(e) => set((c) => { c.tick.periodMs = Number(e.target.value); })} style={{ width: 90 }} /> ms
           </label>
         )}
+      </section>
+
+      <section>
+        <h3>Input capture (TIM2 channel 1 on PA0)</h3>
+        <label className="check-label">
+          <input type="checkbox" checked={!!config.capture?.enabled} onChange={(e) => set((c) => { c.capture = { enabled: e.target.checked }; })} /> Enable
+          <span className="small muted"> Measure when edges arrive, to 1 µs. Uses TIM2, so not together with the tick timer.</span>
+        </label>
       </section>
 
       <section>

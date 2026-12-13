@@ -116,6 +116,7 @@ void __eda_monitor(void) {
   RCC->AHB1ENR |= (1 << 3);
   RCC->APB1ENR |= (1 << 18);
   if (!(USART3->CR1 & 1)) return;   // the program hasn't switched the UART on (yet)
+  if ((RCC->AHB1ENR & (1 << 21)) && (DMA1_Stream3->CR & 1)) return;   // its DMA is sending: don't mix bytes in
   __eda_ms++;
   __eda_hello++;
   if (__eda_hello >= 500) {

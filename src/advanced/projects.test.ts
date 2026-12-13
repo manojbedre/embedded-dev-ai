@@ -28,6 +28,14 @@ const script: Record<string, (p: ReturnType<typeof play>) => void> = {
     r.mcu.analog.PA3 = 3.25; tick(300);
     r.mcu.analog.PA3 = 1.0; tick(2200);
   },
+  "frequency-meter": ({ r, tick }) => {
+    r.mcu.signalHz = 1000; tick(2100);
+    r.mcu.signalHz = 250; tick(2100);
+    r.mcu.signalHz = 0; tick(2600);
+  },
+  "dma-report": ({ tick }) => {
+    tick(3200);
+  },
   "full-speed-clock": ({ tick }) => {
     tick(1600);
   },

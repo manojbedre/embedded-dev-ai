@@ -8,11 +8,13 @@ export type AnalogPin = "A0" | "A1" | "A2";
 export interface ProjectConfig {
   leds: Record<LedId, boolean>;
   button: "off" | "input" | "interrupt";
-  uart: { enabled: boolean; baud: number; rxInterrupt: boolean };
+  uart: { enabled: boolean; baud: number; rxInterrupt: boolean; dmaTx?: boolean };
   tick: { enabled: boolean; periodMs: number };
   pwm: { enabled: boolean; led: "LD1" | "LD2"; freqHz: number };
   adc: { enabled: boolean; pin: AnalogPin };
   i2c: { enabled: boolean };
+  /** TIM2 channel 1 input capture on PA0. */
+  capture?: { enabled: boolean };
   /** System clock. Older saved configurations have none, which means 16 MHz. */
   clock?: { mhz: ClockMhz };
 }
@@ -86,6 +88,7 @@ export function checkConfig(c: ProjectConfig): ConfigIssue[] {
     out.push({ level: err > 0.02 ? "warn" : "info", text: `USART3: BRR = ${brr}, real baud ${Math.round(real)} (${(err * 100).toFixed(2)}% off).${err > 0.02 ? " Over 2% is likely to garble characters." : ""}` });
     if (c.uart.baud !== 115200) out.push({ level: "warn", text: "The on-screen terminal and the ST-LINK port listen at 115200 baud." });
   }
+  if (c.capture?.enabled && c.tick.enabled) out.push({ level: "error", text: "Input capture and the tick timer both need TIM2. Use one of them; for a once-a-second job with capture, check HAL_GetTick() in main()." });
   if (c.tick.enabled && (c.tick.periodMs < 1 || c.tick.periodMs > 60000)) out.push({ level: "error", text: "Tick period must be 1 to 60000 ms." });
   if (c.pwm.enabled) {
     const arr = Math.round(1_000_000 / c.pwm.freqHz) - 1;
@@ -110,11 +113,17 @@ export function apiFor(c: ProjectConfig): { sig: string; desc: string }[] {
     api.push({ sig: "void uart_send(const char *s)", desc: "Send a string" });
     api.push({ sig: "void uart_send_int(int n)", desc: "Send a number in decimal" });
     if (c.uart.rxInterrupt) api.push({ sig: "void on_uart_byte(uint8_t b)", desc: "You write this. Runs in the interrupt for every received byte. Keep it short." });
+    if (c.uart.dmaTx) {
+      api.push({ sig: "void uart_send_dma(const char *buf, int n)", desc: "Start sending n bytes with DMA and return at once. buf must stay unchanged until the transfer is done." });
+      api.push({ sig: "int uart_dma_busy(void)", desc: "1 while a DMA transfer is still running" });
+      api.push({ sig: "void on_uart_dma_done(void)", desc: "You write this. Runs in the DMA interrupt when the last byte has been handed to the UART." });
+    }
   }
   if (c.tick.enabled) api.push({ sig: "void on_tick(void)", desc: `You write this. Runs in the TIM2 interrupt every ${c.tick.periodMs} ms.` });
   if (c.pwm.enabled) api.push({ sig: "void pwm_set(int percent)", desc: `Brightness of ${c.pwm.led}, 0 to 100` });
   if (c.adc.enabled) api.push({ sig: "int adc_read(void)", desc: `Voltage on ${c.adc.pin}, 0 to 4095 (0 to 3.3 V)` });
   if (c.i2c.enabled) api.push({ sig: "int i2c_read(int addr, int reg, uint8_t *buf, int n)", desc: "Read n bytes from register reg of device addr (7-bit). Returns 0 on success, -1 if nobody answered." });
+  if (c.capture?.enabled) api.push({ sig: "void on_capture(uint32_t t)", desc: "You write this. Runs on every rising edge on PA0 with the TIM2 count at that edge, in 1 µs ticks. The difference between two calls is the period." });
   api.push({ sig: "uint32_t HAL_GetTick(void)", desc: "Milliseconds since start" });
   return api;
 }
@@ -133,10 +142,11 @@ export function generateInit(c: ProjectConfig, app = ""): string {
   const ahb = new Set<number>();
   if (leds.length || c.pwm.enabled || c.i2c.enabled) ahb.add(1);
   if (c.button !== "off") ahb.add(2);
+  if (c.capture?.enabled) ahb.add(0);
   if (c.uart.enabled) ahb.add(3);
   if (c.adc.enabled) ahb.add("ABCDEFG".indexOf(ADC_CH[c.adc.pin].port));
   const apb1: string[] = [];
-  if (c.tick.enabled) apb1.push("(1 << 0)  /* TIM2 */");
+  if (c.tick.enabled || c.capture?.enabled) apb1.push("(1 << 0)  /* TIM2 */");
   if (c.pwm.enabled) apb1.push(c.pwm.led === "LD1" ? "(1 << 1)  /* TIM3 */" : "(1 << 2)  /* TIM4 */");
   if (c.uart.enabled) apb1.push("(1 << 18) /* USART3 */");
   if (c.i2c.enabled) apb1.push("(1 << 21) /* I2C1 */");
@@ -192,6 +202,27 @@ export function generateInit(c: ProjectConfig, app = ""): string {
     out("  while (len > 0) uart_putc(digits[--len]);");
     out("}");
     out();
+    if (c.uart.dmaTx) {
+      out("volatile int uart_dma_running = 0;");
+      out();
+      out("int uart_dma_busy(void)");
+      out("{");
+      out("  return uart_dma_running;");
+      out("}");
+      out();
+      out("void uart_send_dma(const char *buf, int n)");
+      out("{");
+      out("  while (uart_dma_running) { }                       // the last transfer must finish first");
+      out("  uart_dma_running = 1;");
+      out("  DMA1_Stream3->CR &= ~1U;                           // EN off: addresses can only change while it is off");
+      out("  while (DMA1_Stream3->CR & 1) { }");
+      out("  DMA1->LIFCR = (0x3DU << 22);                       // clear every stream 3 flag");
+      out("  DMA1_Stream3->M0AR = (uint32_t)buf;                // where the bytes are");
+      out("  DMA1_Stream3->NDTR = n;                            // how many");
+      out("  DMA1_Stream3->CR |= 1;                             // go: the UART pulls each byte when TDR is empty");
+      out("}");
+      out();
+    }
   }
   if (c.pwm.enabled) {
     const m = PWM_MAP[c.pwm.led];
@@ -237,6 +268,8 @@ export function generateInit(c: ProjectConfig, app = ""): string {
     [c.button === "interrupt", "on_button", "void on_button(void) { }"],
     [c.uart.enabled && c.uart.rxInterrupt, "on_uart_byte", "void on_uart_byte(uint8_t b) { }"],
     [c.tick.enabled, "on_tick", "void on_tick(void) { }"],
+    [c.uart.enabled && !!c.uart.dmaTx, "on_uart_dma_done", "void on_uart_dma_done(void) { }"],
+    [!!c.capture?.enabled, "on_capture", "void on_capture(uint32_t t) { }"],
   ];
   for (const [on, name, body] of defaults) {
     if (on && !hasFn(app, name)) { out(`${body}   // default: app.c does not define ${name}()`); out(); }
@@ -258,6 +291,27 @@ export function generateInit(c: ProjectConfig, app = ""): string {
     out("{");
     out("  if (USART3->ISR & (1 << 5)) on_uart_byte(USART3->RDR);   // RXNE; reading RDR clears it");
     out("  if (USART3->ISR & (1 << 3)) USART3->ICR = (1 << 3);      // overrun: clear it");
+    out("}");
+    out();
+  }
+  if (c.uart.enabled && c.uart.dmaTx) {
+    out("void DMA1_Stream3_IRQHandler(void)");
+    out("{");
+    out("  if (DMA1->LISR & (1 << 27)) {                      // TCIF3: all bytes handed over");
+    out("    DMA1->LIFCR = (1 << 27);                         // clear it by writing 1");
+    out("    uart_dma_running = 0;");
+    out("    on_uart_dma_done();");
+    out("  }");
+    out("}");
+    out();
+  }
+  if (c.capture?.enabled && !c.tick.enabled) {
+    out("void TIM2_IRQHandler(void)");
+    out("{");
+    out("  if (TIM2->SR & (1 << 1)) {                         // CC1IF: an edge was captured");
+    out("    on_capture(TIM2->CCR1);                          // reading CCR1 clears CC1IF");
+    out("  }");
+    out("  if (TIM2->SR & (1 << 9)) TIM2->SR &= ~(1U << 9);   // CC1OF: an edge came before the last was read");
     out("}");
     out();
   }
@@ -311,9 +365,10 @@ export function generateInit(c: ProjectConfig, app = ""): string {
   else {
     out(`  system_clock_config();                             // ${MHZ(clk.sysclk)}: do this first, everything below is timed from it`);
   }
+  if (c.uart.enabled && c.uart.dmaTx) ahb.add(21);
   if (ahb.size) {
-    const bits = [...ahb].sort().map((i) => `(1 << ${i})`).join(" | ");
-    out(`  RCC->AHB1ENR |= ${bits};   // GPIO ${[...ahb].sort().map((i) => "ABCDEFG"[i]).join(", ")}`);
+    const bits = [...ahb].sort((x, y) => x - y).map((i) => `(1 << ${i})`).join(" | ");
+    out(`  RCC->AHB1ENR |= ${bits};   // ${[...ahb].sort((x, y) => x - y).map((i) => (i === 21 ? "DMA1" : `GPIO${"ABCDEFG"[i]}`)).join(", ")}`);
   }
   if (apb1.length) out(`  RCC->APB1ENR |= ${apb1.join(" | ")};`);
   if (apb2.length) out(`  RCC->APB2ENR |= ${apb2.join(" | ")};`);
@@ -346,6 +401,17 @@ export function generateInit(c: ProjectConfig, app = ""): string {
     out(`  USART3->CR1 = (1 << 3) | (1 << 2)${c.uart.rxInterrupt ? " | (1 << 5)" : ""};   // TE, RE${c.uart.rxInterrupt ? ", RXNEIE" : ""}`);
     out("  USART3->CR1 |= (1 << 0);                           // UE");
     if (c.uart.rxInterrupt) out("  NVIC_EnableIRQ(USART3_IRQn);");
+    if (c.uart.dmaTx) {
+      out();
+      out("  // DMA1 stream 3, channel 4 = USART3_TX: memory -> USART3->TDR, one byte per request");
+      out("  DMA1_Stream3->PAR = (uint32_t)&USART3->TDR;          // fixed destination");
+      out("  DMA1_Stream3->CR = (4U << 25)                        // CHSEL = 4: USART3_TX");
+      out("                   | (1 << 10)                         // MINC: next byte of the buffer each time");
+      out("                   | (1 << 6)                          // DIR = 01: memory to peripheral");
+      out("                   | (1 << 4);                         // TCIE: interrupt when done");
+      out("  USART3->CR3 |= (1 << 7);                           // DMAT: TXE now asks the DMA instead of the CPU");
+      out("  NVIC_EnableIRQ(DMA1_Stream3_IRQn);");
+    }
   }
   if (c.pwm.enabled) {
     const m = PWM_MAP[c.pwm.led];
@@ -384,6 +450,21 @@ export function generateInit(c: ProjectConfig, app = ""): string {
     out("  GPIOB->AFR[1] = (GPIOB->AFR[1] & ~0xFFU) | 0x44U;");
     out(`  I2C1->TIMINGR = 0x${i2cTiming(clk.pclk1).toString(16).toUpperCase().padStart(8, "0")};                       // 100 kHz from APB1 ${MHZ(clk.pclk1)}`);
     out("  I2C1->CR1 |= 1;                                    // PE");
+  }
+  if (c.capture?.enabled && !c.tick.enabled) {
+    out();
+    out("  // TIM2 channel 1 on PA0 (AF1): capture the counter on each rising edge, 1 µs per count");
+    out("  GPIOA->MODER = (GPIOA->MODER & ~(3U << 0)) | (2U << 0);   // PA0 alternate function");
+    out("  GPIOA->AFR[0] = (GPIOA->AFR[0] & ~0xFU) | 1U;            // AF1 = TIM2_CH1");
+    out(`  TIM2->PSC = ${clk.timclk1 / 1e6} - 1;                              // ${MHZ(clk.timclk1)} / ${clk.timclk1 / 1e6} = 1 MHz`);
+    out("  TIM2->ARR = 0xFFFFFFFF;                            // TIM2 is 32-bit: wraps after 71 minutes");
+    out("  TIM2->CCMR1 = (TIM2->CCMR1 & ~3U) | 1U;            // CC1S = 01: channel 1 is an input, from TI1 (PA0)");
+    out("  TIM2->CCER = (1 << 0);                             // CC1E: capture on, CC1P = 0: rising edges");
+    out("  TIM2->EGR = 1;");
+    out("  TIM2->SR = 0;");
+    out("  TIM2->DIER |= (1 << 1);                            // CC1IE: interrupt on each capture");
+    out("  NVIC_EnableIRQ(TIM2_IRQn);");
+    out("  TIM2->CR1 |= 1;                                    // CEN");
   }
   if (c.tick.enabled) {
     out();

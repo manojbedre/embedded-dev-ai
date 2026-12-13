@@ -2,6 +2,7 @@
 // It models only what the lessons use: RCC clock gates, GPIO, SYSCFG EXTI
 // routing, EXTI, NVIC enables and USART3 (the ST-Link virtual COM port).
 
+import type { ArrVal } from "./runtime";
 import {
   PERIPHERALS,
   PERIPHERAL_BY_NAME,
@@ -116,11 +117,16 @@ export class Mcu {
   private rdr = 0;
   private txBusyUntil = 0;
   private rxQueue: number[] = [];
+  /** Program arrays that were given a RAM address (for DMA), and the next free address. */
+  private mem: { base: number; arr: ArrVal }[] = [];
+  private nextAddr = 0x20020000;
   private rxNext = 0;
   private lastLevels: Record<string, 0 | 1> = {};
   private tim: Record<string, TimerState> = {};
   /** Voltage on each analog pin, keyed like "PA3". Set from the board view's knobs. */
   analog: Record<string, number> = { PA3: 1.65, PC0: 0.8, PC3: 2.5 };
+  /** Signal generator on PA0 (TIM2_CH1): a 50 % square wave, 0 = off. */
+  signalHz = 0;
   /** Raw 12-bit results from a real board's ADC, by channel. When present they replace the knobs. */
   externalAdc: Record<number, number> = {};
   private adcDoneAt = 0;
@@ -158,6 +164,8 @@ export class Mcu {
     this.rdr = 0;
     this.txBusyUntil = 0;
     this.rxQueue = [];
+    this.mem = [];
+    this.nextAddr = 0x20020000;
     this.rxNext = 0;
     this.traces = {};
     this.lastLevels = {};
@@ -195,6 +203,148 @@ export class Mcu {
 
   private setRaw(periph: string, reg: string, value: number, index?: number) {
     this.regs.set(regKey(periph, reg, index), value >>> 0);
+  }
+
+  // ---------- memory addresses and DMA1 ----------
+
+  /** The RAM address of a program array, so it can be handed to the DMA. Stable for the array's life. */
+  addressOf(arr: ArrVal): number {
+    const hit = this.mem.find((m) => m.arr === arr);
+    if (hit) return hit.base;
+    const base = this.nextAddr;
+    this.nextAddr += Math.ceil((arr.a.length * (arr.w ?? 1)) / 4) * 4 + 16;
+    this.mem.push({ base, arr });
+    return base;
+  }
+
+  /** The array element at a RAM address, or null if no array lives there. */
+  private memAt(addr: number): { arr: ArrVal; i: number } | null {
+    for (const m of this.mem) {
+      const w = m.arr.w ?? 1;
+      const off = addr - m.base;
+      if (off >= 0 && off < m.arr.a.length * w && off % w === 0) return { arr: m.arr, i: off / w };
+    }
+    return null;
+  }
+
+  private dmaStreamNo(periph: string) { return Number(periph.slice(-1)); }
+
+  /** Bit offset of a stream's flags in LISR/HISR: FEIF +0, DMEIF +2, TEIF +3, HTIF +4, TCIF +5. */
+  private dmaFlagShift(n: number) { return [0, 6, 16, 22][n % 4]; }
+
+  private dmaSetFlag(n: number, bit: number) {
+    const reg = n < 4 ? "LISR" : "HISR";
+    this.setRaw("DMA1", reg, this.raw("DMA1", reg) | (1 << (this.dmaFlagShift(n) + bit)));
+  }
+
+  private dmaFlags(n: number): number {
+    return (this.raw("DMA1", n < 4 ? "LISR" : "HISR") >>> this.dmaFlagShift(n)) & 0x3d;
+  }
+
+  /** What a stream may legally carry here: USART3 TX on stream 3 and RX on stream 1, both channel 4. */
+  private dmaRole(n: number): "tx" | "rx" | null {
+    const cr = this.raw(`DMA1_Stream${n}`, "CR");
+    const ch = (cr >>> 25) & 7, dir = (cr >>> 6) & 3;
+    if (n === 3 && ch === 4 && dir === 1) return "tx";
+    if (n === 1 && ch === 4 && dir === 0) return "rx";
+    return null;
+  }
+
+  private dmaTotal: Record<number, number> = {};
+
+  private dmaWrite(periph: string, reg: string, before: number, value: number) {
+    const n = this.dmaStreamNo(periph);
+    const key = regKey(periph, reg);
+    const enabled = (this.raw(periph, "CR") & 1) === 1;
+    if (reg !== "CR" && enabled) {
+      this.note(`dma-busy-${n}-${reg}`, "error", `${periph}->${reg} was written while the stream is enabled, so the DMA ignored it. Clear EN (CR bit 0), wait until it reads 0, then change ${reg}.`);
+      return;
+    }
+    if (reg !== "CR") { this.setRaw(periph, reg, value); this.log(key, before, value); return; }
+    this.setRaw(periph, "CR", value);
+    this.log(key, before, value);
+    if (!(value & 1) || enabled) return;
+    // EN rising: check the setup the way the hardware would and explain what it means.
+    const flags = this.dmaFlags(n);
+    if (flags & (1 << 5)) this.note(`dma-tcif-${n}`, "warn", `Stream ${n} was enabled while its old transfer-complete flag (TCIF${n}) was still set. Clear it first with DMA1->${n < 4 ? "LIFCR" : "HIFCR"}, or the next interrupt fires at once.`);
+    const role = this.dmaRole(n);
+    const ch = (value >>> 25) & 7, dir = (value >>> 6) & 3;
+    const par = this.raw(periph, "PAR") >>> 0, m0 = this.raw(periph, "M0AR") >>> 0, ndtr = this.raw(periph, "NDTR") & 0xffff;
+    if (!role) {
+      this.note(`dma-role-${n}`, "error",
+        `DMA1 stream ${n} channel ${ch} with DIR = ${dir.toString(2).padStart(2, "0")} is not connected to anything this simulator models. USART3 TX is stream 3 channel 4, memory to peripheral (DIR = 01); USART3 RX is stream 1 channel 4, peripheral to memory (DIR = 00). RM0410 table 27.`);
+      return;
+    }
+    const wantPar = role === "tx" ? 0x40004828 : 0x40004824;
+    if (par !== wantPar) {
+      this.note(`dma-par-${n}`, "error", `PAR is 0x${par.toString(16).toUpperCase()}, but for USART3 ${role.toUpperCase()} it must be the address of ${role === "tx" ? "TDR" : "RDR"}: (uint32_t)&USART3->${role === "tx" ? "TDR" : "RDR"} = 0x${wantPar.toString(16).toUpperCase()}.`);
+      this.dmaSetFlag(n, 3);
+      this.setRaw(periph, "CR", value & ~1);
+      return;
+    }
+    if (!this.memAt(m0)) {
+      this.note(`dma-m0-${n}`, "error", `M0AR = 0x${m0.toString(16).toUpperCase()} does not point at any of your arrays. Write M0AR = (uint32_t)buf; with the array itself.`);
+      this.dmaSetFlag(n, 3);
+      this.setRaw(periph, "CR", value & ~1);
+      return;
+    }
+    if (!ndtr) {
+      this.note(`dma-ndtr-${n}`, "error", "NDTR is 0, so there is nothing to transfer. Set NDTR to the number of bytes before setting EN.");
+      this.setRaw(periph, "CR", value & ~1);
+      return;
+    }
+    if (!(value & (1 << 10))) this.note(`dma-minc-${n}`, "warn", "MINC (CR bit 10) is 0, so the DMA uses the same memory byte over and over. Set MINC to walk through the buffer.");
+    this.dmaTotal[n] = ndtr;
+    const cr3 = this.raw("USART3", "CR3");
+    const req = role === "tx" ? 7 : 6;
+    if (!(cr3 & (1 << req))) this.note(`dma-req-${n}`, "info", `Stream ${n} is armed and waiting. It moves a byte only when USART3 asks for one: set USART3->CR3 bit ${req} (${role === "tx" ? "DMAT" : "DMAR"}).`);
+    this.dmaService();
+  }
+
+  /** One data item moved by stream n: count down, set HT/TC flags, stop or wrap around. */
+  private dmaStep(n: number) {
+    const periph = `DMA1_Stream${n}`;
+    const cr = this.raw(periph, "CR");
+    const total = this.dmaTotal[n] || 1;
+    let left = (this.raw(periph, "NDTR") & 0xffff) - 1;
+    if (left === Math.floor(total / 2)) this.dmaSetFlag(n, 4);
+    if (left <= 0) {
+      this.dmaSetFlag(n, 5);
+      if (cr & (1 << 8)) left = total;                    // circular: start over
+      else { left = 0; this.setRaw(periph, "CR", cr & ~1); }
+    }
+    this.setRaw(periph, "NDTR", left);
+  }
+
+  /** Address of the next memory item of a running stream. */
+  private dmaMemAddr(n: number): number {
+    const periph = `DMA1_Stream${n}`;
+    const cr = this.raw(periph, "CR");
+    const size = 1 << ((cr >>> 13) & 3);
+    const done = (this.dmaTotal[n] || 0) - (this.raw(periph, "NDTR") & 0xffff);
+    return (this.raw(periph, "M0AR") >>> 0) + ((cr & (1 << 10)) ? done * size : 0);
+  }
+
+  /** USART3 asks for the next byte whenever TDR is empty and DMAT is set. */
+  private dmaService() {
+    const n = 3;
+    if (!(this.raw("DMA1_Stream3", "CR") & 1) || this.dmaRole(n) !== "tx") return;
+    if (!(this.raw("USART3", "CR3") & (1 << 7)) || !(this.isr & (1 << 7)) || !this.clockOn(PERIPHERAL_BY_NAME.DMA1)) return;
+    const at = this.memAt(this.dmaMemAddr(n));
+    if (!at) { this.dmaSetFlag(n, 3); this.setRaw("DMA1_Stream3", "CR", this.raw("DMA1_Stream3", "CR") & ~1); return; }
+    this.transmit(at.arr.a[at.i] & 0xff);
+    this.dmaStep(n);
+  }
+
+  /** A received byte goes straight to memory when DMAR is set and stream 1 is running. */
+  private dmaReceive(byte: number): boolean {
+    const n = 1;
+    if (!(this.raw("USART3", "CR3") & (1 << 6)) || !(this.raw("DMA1_Stream1", "CR") & 1) || this.dmaRole(n) !== "rx") return false;
+    const at = this.memAt(this.dmaMemAddr(n));
+    if (!at) return false;
+    at.arr.a[at.i] = byte & 0xff;
+    this.dmaStep(n);
+    return true;
   }
 
   // ---------- system clock tree (RCC CR, PLLCFGR, CFGR, FLASH ACR, PWR) ----------
@@ -334,6 +484,7 @@ export class Mcu {
 
   advance(to: number) {
     this.drawPwm(this.now, to);
+    this.captureEdges(this.now, to);
     this.now = to;
     this.updateTimers();
     if (this.adcDoneAt && this.now >= this.adcDoneAt) this.adcFinish();
@@ -342,6 +493,7 @@ export class Mcu {
       this.txBusyUntil = 0;
       this.isr |= 0xc0;
     }
+    this.dmaService();
     if (this.rxQueue.length && this.now >= this.rxNext) {
       this.deliver(this.rxQueue.shift()!);
       this.rxNext = this.now + (10 * 1000) / TERMINAL_BAUD;
@@ -372,6 +524,9 @@ export class Mcu {
     if (p.kind === "TIM") {
       if (reg === "CNT") return this.timCnt(periph);
       if (reg === "EGR") return 0;
+      const ch = /^CCR([1-4])$/.exec(reg);
+      // Reading a captured value clears its CCxIF flag, as on the chip.
+      if (ch && this.chanIsInput(periph, Number(ch[1]))) this.setRaw(periph, "SR", this.raw(periph, "SR") & ~(1 << Number(ch[1])));
     }
     if (p.kind === "USART") {
       if (reg === "ISR") return this.isr >>> 0;
@@ -477,6 +632,12 @@ export class Mcu {
       this.setRaw(periph, "CNT", cnt);
       this.tim[periph] = { base: cnt, t0: this.now, wraps: 0 };
       this.log(key, before, value);
+    } else if (p.kind === "DMA" && (reg === "LIFCR" || reg === "HIFCR")) {
+      const isr = reg === "LIFCR" ? "LISR" : "HISR";
+      this.setRaw("DMA1", isr, this.raw("DMA1", isr) & ~value);
+      this.log(key, 0, value);
+    } else if (p.kind === "DMASTREAM") {
+      this.dmaWrite(periph, reg, before, value);
     } else if (periph === "RCC" && (reg === "CR" || reg === "PLLCFGR" || reg === "CFGR")) {
       this.rccWrite(reg, before, value);
     } else if (periph === "FLASH" && reg === "ACR") {
@@ -813,6 +974,49 @@ export class Mcu {
 
   // ---------- timers ----------
 
+  /** CCxS != 00: the channel captures an input instead of driving an output. */
+  private chanIsInput(name: string, ch: number): boolean {
+    const ccmr = this.raw(name, ch <= 2 ? "CCMR1" : "CCMR2");
+    return ((ccmr >>> (ch % 2 === 1 ? 0 : 8)) & 3) !== 0;
+  }
+
+  private genLevel(t: number): 0 | 1 {
+    return Math.floor((t * this.signalHz) / 500) % 2 === 0 ? 1 : 0;
+  }
+
+  /** TIM2 channel 1 input capture from the PA0 signal: latch CNT into CCR1 on each chosen edge in (from, to]. */
+  private captureEdges(from: number, to: number) {
+    const name = "TIM2";
+    if (!this.signalHz || !this.timRunning(name) || !this.chanIsInput(name, 1) || !(this.raw(name, "CCER") & 1)) return;
+    if (this.pinMode("A", 0) !== 2 || this.pinAf("A", 0) !== 1) {
+      this.note("ic-pin", "warn", "TIM2 channel 1 is set to capture, but PA0 is not connected to it. Put PA0 in alternate function mode (MODER bits 1:0 = 10) with AF1 (GPIOA->AFR[0] bits 3:0 = 1).");
+      return;
+    }
+    const ccer = this.raw(name, "CCER");
+    const both = (ccer & 0xa) === 0xa, falling = !both && (ccer & 2) !== 0;
+    const halfMs = 500 / this.signalHz;
+    // Edges happen every half period; even ones (k = 0, 2, ...) are rising.
+    const step = both ? halfMs : 2 * halfMs;
+    const offset = falling ? halfMs : 0;
+    const first = Math.floor((from - offset) / step) + 1;
+    const last = Math.floor((to - offset) / step);
+    if (last < first) return;
+    const sr = this.raw(name, "SR");
+    const at = last * step + offset;
+    this.setRaw(name, "CCR1", this.timCnt(name, at));
+    this.setRaw(name, "SR", sr | (1 << 1) | ((sr & (1 << 1)) || last > first ? 1 << 9 : 0));
+  }
+
+  /** When the next capture edge is due, so a capture interrupt is never stepped over. */
+  private nextCapture(): number {
+    const name = "TIM2";
+    if (!this.signalHz || !this.timRunning(name) || !this.chanIsInput(name, 1) || !(this.raw(name, "CCER") & 1) || !(this.raw(name, "DIER") & 2)) return Infinity;
+    const ccer = this.raw(name, "CCER");
+    const both = (ccer & 0xa) === 0xa, falling = !both && (ccer & 2) !== 0;
+    const halfMs = 500 / this.signalHz, step = both ? halfMs : 2 * halfMs, offset = falling ? halfMs : 0;
+    return (Math.floor((this.now - offset) / step) + 1) * step + offset + 1e-7;
+  }
+
   private timRunning(name: string): boolean {
     return this.clockOn(PERIPHERAL_BY_NAME[name]) && (this.raw(name, "CR1") & 1) === 1;
   }
@@ -853,6 +1057,9 @@ export class Mcu {
   /** Time of the next counter wrap of a timer whose interrupt is enabled, so the scheduler never steps over it. */
   nextEvent(): number {
     let next = Infinity;
+    // A running DMA transmit moves its next byte the moment the UART finishes the last one.
+    if (this.txBusyUntil > this.now && (this.raw("DMA1_Stream3", "CR") & 1)) next = this.txBusyUntil + 1e-7;
+    next = Math.min(next, this.nextCapture());
     if (this.adcDoneAt > this.now && (this.raw("ADC1", "CR1") & (1 << 5))) next = this.adcDoneAt;
     for (const name of TIMERS) {
       if (!this.timRunning(name) || !(this.raw(name, "DIER") & 1)) continue;
@@ -975,9 +1182,10 @@ export class Mcu {
     if (clk && mode === 2 && port === BOARD.uart.tx.port && pin === BOARD.uart.tx.pin) {
       return this.txLevel();
     }
+    if (port === "A" && pin === 0 && this.signalHz > 0 && !this.external) return this.genLevel(this.now);
     if (clk && mode === 2) {
       const m = this.pinTimer(port, pin);
-      if (m) return this.channelLevel(m.tim, m.ch, this.now);
+      if (m && !this.chanIsInput(m.tim, m.ch)) return this.channelLevel(m.tim, m.ch, this.now);
     }
     if (this.external) return ((this.external[PORTS.indexOf(port)] >>> pin) & 1) as 0 | 1;
     if (port === BOARD.button.port && pin === BOARD.button.pin) return this.buttonPressed ? 1 : 0;
@@ -1085,6 +1293,12 @@ export class Mcu {
     TIMERS.forEach((name, i) => {
       if (this.raw(name, "DIER") & this.raw(name, "SR") & 0x1f) candidates.push(28 + i);
     });
+    if (this.clockOn(PERIPHERAL_BY_NAME.DMA1)) {
+      for (let n = 0; n < 8; n++) {
+        const cr = this.raw(`DMA1_Stream${n}`, "CR"), f = this.dmaFlags(n);
+        if (((cr & (1 << 4)) && (f & (1 << 5))) || ((cr & (1 << 3)) && (f & (1 << 4))) || ((cr & (1 << 2)) && (f & (1 << 3)))) candidates.push(n < 7 ? 11 + n : 47);
+      }
+    }
     const enabled = candidates.filter((irq) => this.irqEnabled(irq)).sort((a, b) => a - b);
     if (candidates.length && !enabled.length) {
       for (const irq of candidates) {
@@ -1175,6 +1389,7 @@ export class Mcu {
     }
     this.uartIn += String.fromCharCode(byte & 0xff);
     if (this.uartIn.length > 2000) this.uartIn = this.uartIn.slice(-1000);
+    if (this.dmaReceive(byte)) return;
     if (this.isr & (1 << 5)) this.isr |= 1 << 3; // overrun
     else this.rdr = byte & 0xff;
     this.isr |= 1 << 5;

@@ -349,6 +349,228 @@ int main(void)
     onBoard: "On the real board the bridge firmware (version 4 or later) switches the chip's clock for real and keeps its USB link at 115200 baud.",
   },
   {
+    slug: "dma-report",
+    title: "Send without waiting: UART with DMA",
+    track: "DMA + UART + timer",
+    minutes: 45,
+    summary: "Hand a whole message to the DMA and let main() carry on, instead of waiting for every byte.",
+    goal: "Every second, send a status line such as #3 up=3s loops=412 with DMA. LD1 blinks every 250 ms, LD2 toggles each time a transfer completes, and main() keeps counting loops while the bytes go out.",
+    realWorld: "At 115200 baud one byte takes 87 µs: a 40-byte log line keeps a waiting CPU busy for 3.5 ms. Loggers, GPS parsers, audio and displays all use DMA so the CPU can do real work while data moves on its own.",
+    configure: [
+      "LEDs: tick LD1 and LD2.",
+      "USART3: enable it at 115200 baud and tick 'Send with DMA'. Read init.c: the stream is set up once, and uart_send_dma() only gives it an address and a length.",
+      "Tick: every 250 ms.",
+    ],
+    build: [
+      "on_tick() runs every 250 ms: toggle LD1 and, every 4th tick, set due = 1.",
+      "Keep the report in a global char array, report[64]. The DMA reads it after uart_send_dma() returns, so it must not be a local that disappears.",
+      "In main(), count loops (loops++) all the time. When due is set and uart_dma_busy() is 0, write the line into report and call uart_send_dma(report, length).",
+      "on_uart_dma_done() runs in the DMA interrupt: count the transfers and toggle LD2.",
+      "Never call uart_send() here: the point is that no byte goes through the CPU.",
+    ],
+    startConfig: cfg({}),
+    solutionConfig: cfg({
+      leds: { LD1: true, LD2: true, LD3: false },
+      uart: { enabled: true, baud: 115200, rxInterrupt: false, dmaTx: true },
+      tick: { enabled: true, periodMs: 250 },
+    }),
+    starter: `// app.c: your logic. init.c (generated) sets up the hardware.
+
+char report[64];               // global: the DMA reads it after uart_send_dma() returns
+volatile int due = 0;
+volatile int seconds = 0;
+volatile int sent = 0;
+int quarter = 0;
+
+void on_tick(void)             // every 250 ms
+{
+  // toggle LD1; every 4th tick: seconds++ and due = 1
+}
+
+void on_uart_dma_done(void)    // DMA interrupt: the transfer is complete
+{
+  // count it and toggle LD2
+}
+
+int main(void)
+{
+  system_init();
+  int loops = 0;
+
+  while (1) {
+    loops++;
+    // when due and the DMA is free: build "#<n> up=<s>s loops=<loops>\\r\\n" in report
+    // and start it with uart_send_dma(report, length)
+  }
+}
+`,
+    solution: `// app.c: your logic. init.c (generated) sets up the hardware.
+
+char report[64];               // global: the DMA reads it after uart_send_dma() returns
+volatile int due = 0;
+volatile int seconds = 0;
+volatile int sent = 0;
+int quarter = 0;
+
+void on_tick(void)             // every 250 ms
+{
+  led_toggle(1);
+  if (++quarter >= 4) {
+    quarter = 0;
+    seconds++;
+    due = 1;
+  }
+}
+
+void on_uart_dma_done(void)    // DMA interrupt: the transfer is complete
+{
+  sent++;
+  led_toggle(2);
+}
+
+// Append text or a number to report[] at position pos; returns the new length.
+int put_text(int pos, const char *s)
+{
+  for (int i = 0; s[i] != 0; i++) report[pos++] = s[i];
+  return pos;
+}
+
+int put_num(int pos, int n)
+{
+  char d[12];
+  int len = 0;
+  do { d[len++] = '0' + n % 10; n = n / 10; } while (n > 0);
+  while (len > 0) report[pos++] = d[--len];
+  return pos;
+}
+
+int main(void)
+{
+  system_init();
+  int loops = 0;
+
+  while (1) {
+    loops++;
+    if (due && !uart_dma_busy()) {
+      due = 0;
+      int n = put_text(0, "#");
+      n = put_num(n, sent + 1);
+      n = put_text(n, " up=");
+      n = put_num(n, seconds);
+      n = put_text(n, "s loops=");
+      n = put_num(n, loops);
+      n = put_text(n, "\\r\\n");
+      uart_send_dma(report, n);    // returns at once: the DMA does the rest
+    }
+  }
+}
+`,
+    checks: [
+      { id: "dma", label: "The report goes out through DMA1 stream 3, not byte by byte from the CPU", test: (r) => r.mcu.uartOut.length > 10 && !r.mcu.writes.some((w) => w.key === "USART3.TDR") && r.mcu.writes.some((w) => w.key === "DMA1_Stream3.NDTR") },
+      { id: "lines", label: "A line like #2 up=2s loops=... every second", test: (r) => linesOf(r.mcu.uartOut, /^#\d+ up=\d+s loops=\d+$/).length >= 2 },
+      { id: "done", label: "LD2 toggles when each transfer completes (DMA interrupt)", test: (r) => r.mcu.traces.PB7.filter((p) => p.t > 0).length >= 2 },
+      {
+        id: "free", label: "main() keeps running while bytes go out (loops keeps growing)",
+        test: (r) => { const n = linesOf(r.mcu.uartOut, /loops=\d+$/).map((l) => Number(l.split("loops=")[1])); return n.length >= 2 && n[n.length - 1] > n[n.length - 2]; },
+      },
+      { id: "heartbeat", label: "LD1 blinks every 250 ms", test: (r) => { const t = r.mcu.traces.PB0.filter((p) => p.t > 0); return t.length >= 3 && Math.abs(t[t.length - 1].t - t[t.length - 2].t - 250) < 2; } },
+    ],
+    tryIt: "Run it and watch the terminal and LD2. Open the Registers tab on DMA1_Stream3 and watch NDTR count down as each line goes out.",
+    onBoard: "Flash it to run the DMA on the real chip. In the Real board (bridge) mode the DMA runs in the simulator, because the program's memory lives in the browser.",
+  },
+  {
+    slug: "frequency-meter",
+    title: "A frequency meter with input capture",
+    track: "Timer input capture",
+    minutes: 40,
+    summary: "Let a timer stamp the exact moment of every edge on a pin, and turn the time between edges into a frequency.",
+    goal: "Measure the square wave on PA0 and print it once a second as f=1000 Hz. LD1 is on while a signal is present; with no edges for a second, print no signal and turn LD1 off.",
+    realWorld: "Input capture measures fan tachometers, wheel speed sensors, ultrasonic distance echoes, IR remote codes and RPM in engines. The hardware takes the timestamp, so the answer doesn't depend on how fast your code reacts.",
+    configure: [
+      "Input capture: enable it. Read init.c: PA0 goes to TIM2 channel 1, the counter ticks every 1 µs, and each rising edge copies the count into CCR1.",
+      "LEDs: tick LD1.",
+      "USART3: enable it at 115200 baud.",
+      "Leave the tick timer off: capture already uses TIM2.",
+    ],
+    build: [
+      "on_capture(t) gets the count at each rising edge. Store period = t - last and last = t. Use uint32_t: then the subtraction is right even when the counter wraps.",
+      "Also remember when the last edge came: last_ms = HAL_GetTick().",
+      "In main(), once a second (HAL_GetTick() - printed >= 1000): if an edge came in the last second, print f = 1000000 / period Hz and turn LD1 on; otherwise print no signal and turn LD1 off.",
+      "Move the signal generator slider under the board and watch your meter follow.",
+    ],
+    startConfig: cfg({}),
+    solutionConfig: cfg({
+      leds: { LD1: true, LD2: false, LD3: false },
+      uart: { enabled: true, baud: 115200, rxInterrupt: false },
+      capture: { enabled: true },
+    }),
+    starter: `// app.c: your logic. init.c (generated) sets up the hardware.
+
+volatile uint32_t last = 0;      // count at the previous edge
+volatile uint32_t period = 0;    // µs between the last two edges
+volatile uint32_t last_ms = 0;   // when the last edge came
+
+void on_capture(uint32_t t)      // every rising edge on PA0, t in µs
+{
+  // period = t - last; last = t; remember the time
+}
+
+int main(void)
+{
+  system_init();
+  uint32_t printed = 0;
+
+  while (1) {
+    // once a second: print f=<Hz> Hz, or no signal
+  }
+}
+`,
+    solution: `// app.c: your logic. init.c (generated) sets up the hardware.
+
+volatile uint32_t last = 0;      // count at the previous edge
+volatile uint32_t period = 0;    // µs between the last two edges
+volatile uint32_t last_ms = 0;   // when the last edge came
+volatile int edges = 0;
+
+void on_capture(uint32_t t)      // every rising edge on PA0, t in µs
+{
+  period = t - last;             // unsigned: still right when the counter wraps
+  last = t;
+  last_ms = HAL_GetTick();
+  edges++;
+}
+
+int main(void)
+{
+  system_init();
+  uint32_t printed = 0;
+
+  while (1) {
+    if (HAL_GetTick() - printed >= 1000) {
+      printed = HAL_GetTick();
+      if (edges >= 2 && printed - last_ms < 1000 && period > 0) {
+        uart_send("f=");
+        uart_send_int(1000000 / period);
+        uart_send(" Hz\\r\\n");
+        led_set(1, 1);
+      } else {
+        uart_send("no signal\\r\\n");
+        led_set(1, 0);
+      }
+    }
+  }
+}
+`,
+    checks: [
+      { id: "measure", label: "Prints the PA0 frequency as f=... Hz (within 1 %)", test: (r) => r.mcu.signalHz > 0 && linesOf(r.mcu.uartOut, /^f=\d+ Hz$/).some((l) => Math.abs(parseInt(l.slice(2)) - r.mcu.signalHz) <= r.mcu.signalHz * 0.01) },
+      { id: "follow", label: "Follows a new frequency when the generator changes", test: (r, _a, p) => p.has("measure") && new Set(linesOf(r.mcu.uartOut, /^f=\d+ Hz$/).map((l) => Math.round(parseInt(l.slice(2)) / 10))).size >= 2 && linesOf(r.mcu.uartOut, /^f=\d+ Hz$/).slice(-1).some((l) => Math.abs(parseInt(l.slice(2)) - r.mcu.signalHz) <= r.mcu.signalHz * 0.01) },
+      { id: "nosignal", label: "Says no signal and turns LD1 off when the signal stops", test: (r, _a, p) => p.has("measure") && r.mcu.signalHz === 0 && /no signal\r?\n$/.test(r.mcu.uartOut) && !r.mcu.ledOn("LD1") },
+      { id: "led", label: "LD1 is on while a signal is measured", test: (r) => r.mcu.signalHz > 0 && r.mcu.ledOn("LD1") },
+    ],
+    tryIt: "Set the signal generator under the board to 1000 Hz and run. Then try 50 Hz and 12000 Hz, and finally switch it off.",
+    onBoard: "On a flashed board, feed PA0 with a real signal, such as a PWM output wired to it with a jumper. In the Real board (bridge) mode the capture runs in the simulator with the slider.",
+  },
+  {
     slug: "data-logger",
     title: "A temperature data logger",
     track: "I2C + UART + interrupts",

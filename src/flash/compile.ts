@@ -25,6 +25,7 @@ const HANDLERS: Record<string, number> = {
   SVC_Handler: 11, DebugMon_Handler: 12, PendSV_Handler: 14, SysTick_Handler: 15,
   ...Object.fromEntries(Object.entries({
     WWDG: 0, EXTI0: 6, EXTI1: 7, EXTI2: 8, EXTI3: 9, EXTI4: 10, ADC: 18, EXTI9_5: 23,
+    DMA1_Stream0: 11, DMA1_Stream1: 12, DMA1_Stream2: 13, DMA1_Stream3: 14, DMA1_Stream4: 15, DMA1_Stream5: 16, DMA1_Stream6: 17, DMA1_Stream7: 47,
     TIM1_UP_TIM10: 25, TIM2: 28, TIM3: 29, TIM4: 30, I2C1_EV: 31, I2C1_ER: 32, I2C2_EV: 33, I2C2_ER: 34,
     SPI1: 35, SPI2: 36, USART1: 37, USART2: 38, USART3: 39, EXTI15_10: 40, TIM6_DAC: 54, TIM7: 55,
   }).map(([n, irq]) => [`${n}_IRQHandler`, 16 + irq])),

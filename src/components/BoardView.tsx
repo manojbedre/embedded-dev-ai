@@ -150,6 +150,9 @@ export function BoardView({ runner, onReset, realBoard = false }: { runner: Runn
 }
 
 
+/** Signal generator frequencies: off, then 1 Hz to 20 kHz in roughly 1-2-5 steps. */
+const GEN_STEPS = [0, 1, 2, 5, 10, 20, 25, 50, 60, 100, 120, 200, 250, 300, 400, 440, 500, 600, 750, 800, 1000, 1200, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 7500, 8000, 10000, 12000, 12500, 15000, 16000, 17500, 18000, 19000, 19500, 20000];
+
 /** Knobs for the analog header pins A0..A2. On a real board the ADC reads the real pins instead. */
 function AnalogKnobs({ runner, realBoard }: { runner: Runner; realBoard: boolean }) {
   const mcu = runner.mcu;
@@ -182,6 +185,16 @@ function AnalogKnobs({ runner, realBoard }: { runner: Runner; realBoard: boolean
         />
         <span className="mono">{mcu.temperature.toFixed(1)} °C</span>
         {realBoard && <span className="muted">The I2C and SPI sensors are simulated, also in Real board mode.</span>}
+      </label>
+      <label className="knob">
+        <span className="mono">Signal generator · PA0 (TIM2_CH1)</span>
+        <input
+          type="range" min={0} max={40} step={1} value={GEN_STEPS.indexOf(mcu.signalHz) < 0 ? 0 : GEN_STEPS.indexOf(mcu.signalHz)}
+          onChange={(e) => { mcu.signalHz = GEN_STEPS[Number(e.target.value)]; redraw((n) => n + 1); }}
+          aria-label="Frequency of the square wave on PA0"
+        />
+        <span className="mono">{mcu.signalHz ? `${mcu.signalHz} Hz` : "off"}</span>
+        {realBoard && <span className="muted">Simulated. On the real board, wire a signal to PA0.</span>}
       </label>
       {(mcu.i2cLog.length > 0 || mcu.spiLog.length > 0) && (
         <div className="bus mono">
