@@ -131,6 +131,8 @@ export class Mcu {
   externalAdc: Record<number, number> = {};
   /** ADC channels whose value comes from the real board's pin. The rest use the web slider, even on a real board. */
   adcFromPin = new Set<number>();
+  /** ADC channels the program has converted since the last reset (to show only knobs in use). */
+  adcUsed = new Set<number>();
   private adcDoneAt = 0;
   /** Temperature the simulated I2C sensor reports, in degrees C. */
   temperature = 24.5;
@@ -148,6 +150,7 @@ export class Mcu {
   }
 
   reset() {
+    this.adcUsed.clear();
     this.regs.clear();
     for (const p of PERIPHERALS) {
       for (const r of p.registers) {
@@ -940,6 +943,7 @@ export class Mcu {
       return;
     }
     const ch = this.raw("ADC1", "SQR3") & 0x1f;
+    this.adcUsed.add(ch);
     const smp = ch < 10 ? (this.raw("ADC1", "SMPR2") >>> (ch * 3)) & 7 : (this.raw("ADC1", "SMPR1") >>> ((ch - 10) * 3)) & 7;
     const cycles = [3, 15, 28, 56, 84, 112, 144, 480][smp] + 12;
     this.setRaw("ADC1", "SR", this.raw("ADC1", "SR") | (1 << 4));
@@ -1159,6 +1163,11 @@ export class Mcu {
   }
 
   // ---------- GPIO ----------
+
+  /** A register's value without the side effects of a program read. */
+  peek(periph: string, reg: string, index?: number): number {
+    return this.raw(periph, reg, index);
+  }
 
   pinMode(port: string, pin: number): number {
     return (this.raw(`GPIO${port}`, "MODER") >>> (pin * 2)) & 3;

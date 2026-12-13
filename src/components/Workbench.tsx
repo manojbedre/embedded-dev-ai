@@ -62,6 +62,11 @@ export function CodeEditor({
   );
 }
 
+/** ADC channels a program converts, read from its code (the simulator isn't running a flashed program). */
+function codeAdcChannels(src: string): number[] {
+  return [...src.matchAll(/SQR3\s*\|?=\s*\(?\s*(\d+)/g)].map((m) => Number(m[1]));
+}
+
 type Tab = "registers" | "clocks" | "analyzer" | "terminal" | "messages";
 
 export function Workbench({
@@ -241,7 +246,7 @@ export function Workbench({
             terminal below.{bridge.backlog > 32 ? ` ${bridge.backlog} writes are waiting for the USB link; add delays to slow your loop.` : ""}
           </div>
         )}
-        <BoardView runner={runner} onReset={() => run(code)} realBoard={onBoard || watching} />
+        <BoardView runner={runner} onReset={() => run(code)} realBoard={onBoard || watching} knobChannels={watching ? codeAdcChannels(`${prelude ?? ""}\n${code}`) : undefined} />
         <div className="tabs">
           {(["registers", "clocks", "analyzer", "terminal", "messages"] as Tab[]).map((t) => (
             <button key={t} className={tab === t ? "tab active" : "tab"} onClick={() => setTab(t)}>
@@ -333,7 +338,7 @@ function LiveBoard() {
     <div className="note small live-board">
       <div>
         <b>Live from your board.</b> It is running the program you flashed, on its own. The board picture, LEDs, B1 and pin levels on the right now show the real board. Press B1 on it and watch.
-        {bridge.knobs && " The A0-A2 sliders under the board act as virtual knobs for your program: move one and its ADC reads that voltage (pick \"real pin\" to use a wired knob instead)."}
+        {bridge.knobs && " The A0-A2 knobs under the board act as virtual pots for your program: move one and its ADC reads that voltage (pick \"real pin\" to use a wired knob instead)."}
         {" "}(Registers can't be read back from a flashed program. To drive the board from the browser again, flash the bridge firmware on the <Link href="/board/">Real board</Link> page.)
       </div>
       <div className="live-row">

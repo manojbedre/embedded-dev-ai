@@ -266,3 +266,20 @@ h4 { font-size: 0.85rem; color: var(--muted); margin-top: 8px; }
 .diagram-svg .dlabel.ccr { fill: #f59e0b; }
 .bit-table .row-note { text-align: left; padding-left: 10px; color: #94a3b8; font-family: inherit; font-size: 12px; white-space: nowrap; }
 .bit-table td, .bit-table th { line-height: 18px; }
+
+/* Rotary knobs */
+.rknobs { display: flex; flex-wrap: wrap; gap: 14px; margin: 6px 0 10px; }
+.rknob-card { display: flex; flex-direction: column; align-items: center; gap: 2px; min-width: 120px; padding: 6px 8px; border: 1px solid #1f2a37; border-radius: 10px; background: #0b1220; }
+.rknob-card .title { font-size: 12px; text-align: center; }
+.rknob-card .muted { font-size: 11px; text-align: center; max-width: 160px; }
+.rknob-card select { font-size: 11px; max-width: 160px; }
+.rknob { display: flex; flex-direction: column; align-items: center; }
+.rknob svg:focus-visible { outline: 2px solid #38bdf8; border-radius: 50%; }
+.rknob-track { fill: none; stroke: #1f2a37; stroke-width: 4; stroke-linecap: round; }
+.rknob-fill { fill: none; stroke: #38bdf8; stroke-width: 4; stroke-linecap: round; }
+.rknob-body { fill: #2b3442; stroke: #0f172a; stroke-width: 2; }
+.rknob-tick { stroke: #64748b; stroke-width: 1; }
+.rknob-pointer { stroke: #f8fafc; stroke-width: 3; stroke-linecap: round; }
+.rknob.off .rknob-fill { stroke: #64748b; }
+.rknob.off svg { opacity: 0.7; }
+.rknob-value { font-size: 12px; }

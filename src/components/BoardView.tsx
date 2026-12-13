@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { ADC_PINS, TIMER_PINS } from "@/sim/registers";
+import { Knob } from "./Knob";
 
 const timerOf = (port: string, pin: number) => TIMER_PINS.find((t) => t.port === port && t.pin === pin)?.tim ?? "TIM3";
 import type { Runner } from "@/sim/runtime";
@@ -19,7 +20,7 @@ const PINS = [
 ];
 
 /** A 2D top view of the NUCLEO-F767ZI with live LEDs and a pressable user button. */
-export function BoardView({ runner, onReset, realBoard = false }: { runner: Runner; onReset: () => void; realBoard?: boolean }) {
+export function BoardView({ runner, onReset, realBoard = false, knobChannels }: { runner: Runner; onReset: () => void; realBoard?: boolean; knobChannels?: number[] }) {
   const mcu = runner.mcu;
   // On the real board B1 is read from the chip, so the drawn button only shows the real state.
   const press = (down: boolean) => { if (!realBoard) mcu.setButton(down); };
@@ -121,7 +122,7 @@ export function BoardView({ runner, onReset, realBoard = false }: { runner: Runn
         </g>
         <text x={470} y={60} className="silk strong">NUCLEO-F767ZI</text>
       </svg>
-      <AnalogKnobs runner={runner} realBoard={realBoard} />
+      <AnalogKnobs runner={runner} realBoard={realBoard} knobChannels={knobChannels} />
       <table className="pins">
         <thead>
           <tr><th>Pin</th><th>Mode</th><th>Level</th><th>Wired to</th></tr>
@@ -157,7 +158,7 @@ const GEN_STEPS = [0, 1, 2, 5, 10, 20, 25, 50, 60, 100, 120, 200, 250, 300, 400,
 const PIN_KEY = "eda.adcFromPin.v1";
 const loadPinChoice = (): number[] => { try { return JSON.parse(localStorage.getItem(PIN_KEY) ?? "[]"); } catch { return []; } };
 
-function AnalogKnobs({ runner, realBoard }: { runner: Runner; realBoard: boolean }) {
+function AnalogKnobs({ runner, realBoard, knobChannels }: { runner: Runner; realBoard: boolean; knobChannels?: number[] }) {
   const mcu = runner.mcu;
   const [, redraw] = useState(0);
   // Which channels read the real pin (a knob wired to it). Default: the web slider, because an
@@ -170,54 +171,69 @@ function AnalogKnobs({ runner, realBoard }: { runner: Runner; realBoard: boolean
     setFromPin(next);
     try { localStorage.setItem(PIN_KEY, JSON.stringify(next)); } catch { /* ignore */ }
   };
+  // Only the knobs for what the code uses: a pin in analog mode or an ADC channel it converted,
+  // the I2C sensor once I2C1 is clocked, the signal generator once PA0 is an alternate function.
+  const header = ADC_PINS.filter((a) => a.header);
+  const pinUsed = (a: (typeof header)[number]) =>
+    mcu.pinMode(a.port, a.pin) === 3 || mcu.adcUsed.has(a.ch) || !!knobChannels?.includes(a.ch) || (realBoard && a.ch in mcu.externalAdc && fromPin.includes(a.ch));
+  const i2cUsed = mcu.i2cLog.length > 0 || ((mcu.peek("RCC", "APB1ENR") >>> 21) & 1) === 1;
+  const genUsed = mcu.pinMode("A", 0) === 2 || mcu.signalHz > 0;
+  let pins = header.filter(pinUsed);
+  const nothing = pins.length === 0 && !i2cUsed && !genUsed;
+  if (nothing) pins = header;
   return (
-    <div className="knobs small">
-      {ADC_PINS.filter((a) => a.header).map((a) => {
+    <div className="small">
+      {nothing && <p className="muted">Knobs for A0–A2. Once your code puts a pin in analog mode, only the knobs it uses stay here.</p>}
+      <div className="rknobs">
+      {pins.map((a) => {
         const key = `P${a.port}${a.pin}`;
         const usePin = realBoard && fromPin.includes(a.ch);
         const real = usePin ? mcu.externalAdc[a.ch] : undefined;
         const volts = real !== undefined ? (real / 4095) * 3.3 : mcu.analog[key] ?? 0;
         return (
-          <label key={key} className="knob">
-            <span className="mono">{a.header} · {key} · ADC ch {a.ch}</span>
-            <input
-              type="range" min={0} max={3.3} step={0.01} value={volts} disabled={usePin}
-              onChange={(e) => { mcu.analog[key] = Number(e.target.value); redraw((n) => n + 1); }}
-              aria-label={`Voltage on ${a.header} (${key})`}
+          <div key={key} className="rknob-card">
+            <span className="mono title">{a.header} · {key} · ch {a.ch}</span>
+            <Knob
+              value={volts} min={0} max={3.3} step={0.01} disabled={usePin}
+              onChange={(v) => { mcu.analog[key] = v; redraw((n) => n + 1); }}
+              label={`Voltage on ${a.header} (${key})`}
+              display={`${volts.toFixed(2)} V · ${Math.round((volts / 3.3) * 4095)}`}
             />
-            <span className="mono">{volts.toFixed(2)} V</span>
             {realBoard && (
-              <span className="muted">
+              <>
                 <select value={usePin ? "pin" : "web"} onChange={(e) => togglePin(a.ch, e.target.value === "pin")} aria-label={`Source for ${a.header}`}>
-                  <option value="web">web slider</option>
-                  <option value="pin">real pin (knob wired to {a.header})</option>
+                  <option value="web">web knob</option>
+                  <option value="pin">real pin (pot wired to {a.header})</option>
                 </select>
-                {usePin && real === undefined ? " read when your code converts it" : ""}
-              </span>
+                {usePin && real === undefined && <span className="muted">read when your code converts it</span>}
+              </>
             )}
-          </label>
+          </div>
         );
       })}
-      <label className="knob">
-        <span className="mono">I2C sensor 0x48 · temperature</span>
-        <input
-          type="range" min={-10} max={50} step={0.5} value={mcu.temperature}
-          onChange={(e) => { mcu.temperature = Number(e.target.value); redraw((n) => n + 1); }}
-          aria-label="Temperature of the simulated I2C sensor"
-        />
-        <span className="mono">{mcu.temperature.toFixed(1)} °C</span>
-        {realBoard && <span className="muted">The I2C and SPI sensors are simulated, also in Real board mode.</span>}
-      </label>
-      <label className="knob">
-        <span className="mono">Signal generator · PA0 (TIM2_CH1)</span>
-        <input
-          type="range" min={0} max={40} step={1} value={GEN_STEPS.indexOf(mcu.signalHz) < 0 ? 0 : GEN_STEPS.indexOf(mcu.signalHz)}
-          onChange={(e) => { mcu.signalHz = GEN_STEPS[Number(e.target.value)]; redraw((n) => n + 1); }}
-          aria-label="Frequency of the square wave on PA0"
-        />
-        <span className="mono">{mcu.signalHz ? `${mcu.signalHz} Hz` : "off"}</span>
-        {realBoard && <span className="muted">Simulated. On the real board, wire a signal to PA0.</span>}
-      </label>
+      {(i2cUsed || nothing) && (
+        <div className="rknob-card">
+          <span className="mono title">I2C sensor 0x48</span>
+          <Knob
+            value={mcu.temperature} min={-10} max={50} step={0.5}
+            onChange={(v) => { mcu.temperature = v; redraw((n) => n + 1); }}
+            label="Temperature of the simulated I2C sensor" display={`${mcu.temperature.toFixed(1)} °C`}
+          />
+          {realBoard && <span className="muted">Simulated, also in Real board mode.</span>}
+        </div>
+      )}
+      {(genUsed || nothing) && (
+        <div className="rknob-card">
+          <span className="mono title">Signal gen · PA0</span>
+          <Knob
+            value={Math.max(0, GEN_STEPS.indexOf(mcu.signalHz))} min={0} max={GEN_STEPS.length - 1} step={1}
+            onChange={(v) => { mcu.signalHz = GEN_STEPS[v]; redraw((n) => n + 1); }}
+            label="Frequency of the square wave on PA0" display={mcu.signalHz ? `${mcu.signalHz} Hz` : "off"}
+          />
+          {realBoard && <span className="muted">Simulated. On the real board, wire a signal to PA0.</span>}
+        </div>
+      )}
+      </div>
       {(mcu.i2cLog.length > 0 || mcu.spiLog.length > 0) && (
         <div className="bus mono">
           {mcu.i2cLog.length > 0 && <div>I2C1: {mcu.i2cLog.slice(-3).join(" · ")}</div>}
