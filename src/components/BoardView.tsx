@@ -133,7 +133,7 @@ export function BoardView({ runner, onReset, realBoard = false }: { runner: Runn
             return (
               <tr key={`${p.port}${p.pin}`}>
                 <td className="mono">P{p.port}{p.pin}</td>
-                <td>{MODE_NAMES[mcu.pinMode(p.port, p.pin)]}</td>
+                <td>{mcu.mirror ? "real pin" : MODE_NAMES[mcu.pinMode(p.port, p.pin)]}</td>
                 <td>
                   {duty !== null && mcu.timerPeriodMs(timerOf(p.port, p.pin)) < 20
                     ? <span className="lvl hi">PWM {Math.round(duty * 100)}%</span>

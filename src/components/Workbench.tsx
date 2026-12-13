@@ -105,6 +105,19 @@ export function Workbench({
   });
   const [tab, setTab] = useState<Tab>("registers");
 
+  // A flashed program is running on the board: the picture, LEDs, B1 and pin table follow the real pins.
+  const [, setMirrorTick] = useState(0);
+  useEffect(() => {
+    if (!watching) { runner.mcu.mirror = null; return; }
+    const t = setInterval(() => {
+      const idr = bridge.inputs;
+      runner.mcu.mirror = idr ? idr.slice() : null;
+      runner.mcu.buttonPressed = idr ? ((idr[2] >> 13) & 1) === 1 : false;
+      setMirrorTick((n) => n + 1);
+    }, 50);
+    return () => { clearInterval(t); runner.mcu.mirror = null; runner.mcu.buttonPressed = false; };
+  }, [watching, runner]);
+
   // Mirror every register change to the real board while it is the target.
   useEffect(() => {
     // GPIO, RCC and timers are copied to the chip. EXTI, SYSCFG, NVIC and interrupts are emulated here from the real pin levels.
@@ -211,7 +224,7 @@ export function Workbench({
             terminal below.{bridge.backlog > 32 ? ` ${bridge.backlog} writes are waiting for the USB link; add delays to slow your loop.` : ""}
           </div>
         )}
-        <BoardView runner={runner} onReset={() => run(code)} realBoard={onBoard} />
+        <BoardView runner={runner} onReset={() => run(code)} realBoard={onBoard || watching} />
         <div className="tabs">
           {(["registers", "analyzer", "terminal", "messages"] as Tab[]).map((t) => (
             <button key={t} className={tab === t ? "tab active" : "tab"} onClick={() => setTab(t)}>
@@ -269,8 +282,8 @@ function LiveBoard() {
   return (
     <div className="note small live-board">
       <div>
-        <b>Live from your board.</b> It is running the program you flashed, on its own. Press B1 on the real board and watch.
-        {" "}(Build and run still uses the simulator; to drive the board from here again, flash the bridge firmware on the <Link href="/board/">Real board</Link> page.)
+        <b>Live from your board.</b> It is running the program you flashed, on its own. The board picture, LEDs, B1 and pin levels on the right now show the real board. Press B1 on it and watch.
+        {" "}(Registers can't be read back from a flashed program. To drive the board from the browser again, flash the bridge firmware on the <Link href="/board/">Real board</Link> page.)
       </div>
       <div className="live-row">
         {led("LD1 · PB0", ((pb >> 0) & 1) === 1, "#22c55e")}

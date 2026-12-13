@@ -81,6 +81,8 @@ export class Mcu {
   regs = new Map<string, number>();
   now = 0;
   buttonPressed = false;
+  /** Real pin levels (IDR of ports A..G) from a board running a flashed program. When set, the board picture shows them. */
+  mirror: number[] | null = null;
   uartOut = "";
   /** Every byte that reached USART3's receiver, as text. */
   uartIn = "";
@@ -787,6 +789,7 @@ export class Mcu {
 
   /** The electrical level on a pin, as the outside world would measure it. */
   pinLevel(port: string, pin: number): 0 | 1 {
+    if (this.mirror) return ((this.mirror[PORTS.indexOf(port)] >>> pin) & 1) as 0 | 1;
     const gpio = PERIPHERAL_BY_NAME[`GPIO${port}`];
     const mode = this.pinMode(port, pin);
     const clk = this.clockOn(gpio);
@@ -824,6 +827,7 @@ export class Mcu {
   ledOn(id: string): boolean {
     const led = BOARD.leds.find((l) => l.id === id);
     if (!led) return false;
+    if (this.mirror) return this.pinLevel(led.port, led.pin) === 1;
     const mode = this.pinMode(led.port, led.pin);
     return (mode === 1 || mode === 2) && this.pinLevel(led.port, led.pin) === 1;
   }
@@ -832,6 +836,7 @@ export class Mcu {
   ledBrightness(id: string): number {
     const led = BOARD.leds.find((l) => l.id === id);
     if (!led) return 0;
+    if (this.mirror) return this.ledOn(id) ? 1 : 0;
     const m = this.pinTimer(led.port, led.pin);
     if (m && this.timerPeriodMs(m.tim) < 20) return this.pwmDuty(led.port, led.pin) ?? 0;
     return this.ledOn(id) ? 1 : 0;
