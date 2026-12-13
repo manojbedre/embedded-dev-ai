@@ -63,7 +63,7 @@ async function boardDrive(forcePick: boolean): Promise<DirHandle | null> {
   return dir;
 }
 
-export type FlashResult = { ok: true; warn?: string } | { ok: false; cancelled?: boolean; error: string };
+export type FlashResult = { ok: true; warn?: string } | { ok: false; cancelled?: boolean; notFlashed?: boolean; error: string };
 
 export async function flashToBoard(bin: Uint8Array, name: string, forcePick = false): Promise<FlashResult> {
   const dir = await boardDrive(forcePick);
@@ -76,8 +76,18 @@ export async function flashToBoard(bin: Uint8Array, name: string, forcePick = fa
     const w = await file.createWritable();
     await w.write(bin as unknown as BufferSource);
     await w.close();
-    return { ok: true, warn };
   } catch (e) {
     return { ok: false, error: `Couldn't write to the drive: ${(e as Error).message}. Use "Download .bin" and drag the file onto the drive instead.` };
+  }
+  // After a real flash the ST-LINK remounts its drive and the file is gone. If the file is still
+  // there a few seconds later, or FAIL.TXT appeared, the chip was not programmed.
+  await new Promise((r) => setTimeout(r, 4000));
+  try {
+    const fail = await dir.getFileHandle("FAIL.TXT").then((h) => h.getFile()).then((f) => f.text()).catch(() => null);
+    if (fail) return { ok: false, error: `The board refused the file: "${fail.trim()}". Use "Download .bin" and drag the file onto the drive instead.` };
+    await dir.getFileHandle(name);
+    return { ok: false, notFlashed: true, error: `The file reached the drive, but the board didn't program it (the ST-LINK ignores how Chrome writes files). Click "Download .bin" and drag the file onto the NODE_F767ZI drive instead. That always works.` };
+  } catch {
+    return { ok: true, warn };
   }
 }

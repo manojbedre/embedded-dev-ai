@@ -37,7 +37,7 @@ export function FlashBar({ source, name, mapLine }: { source: () => string; name
       return;
     }
     setBusy(true);
-    setMsg({ kind: "info", text: "Choose the NODE_F767ZI drive (only needed the first time)…" });
+    setMsg({ kind: "info", text: "Writing to the board… (the first time, choose the NODE_F767ZI drive). Checking that it really flashed takes a few seconds." });
     const r = await flashToBoard(bin, file, forcePick);
     setBusy(false);
     if (r.ok) {
@@ -50,6 +50,10 @@ export function FlashBar({ source, name, mapLine }: { source: () => string; name
       });
       if (monitorRef) void bridge.reconnectAfterFlash();
     } else if (r.cancelled) setMsg(null);
+    else if (r.notFlashed) {
+      downloadBin(bin, file);
+      setMsg({ kind: "warn", text: `${r.error} ${file} has been downloaded for you.` });
+    }
     else setMsg({ kind: "err", text: r.error });
   };
 
