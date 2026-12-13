@@ -1,0 +1,66 @@
+"use client";
+import { useState } from "react";
+import { CompileError } from "@/sim/parser";
+import { compileForFlash } from "@/flash/compile";
+import { canFlashDirectly, downloadBin, flashToBoard } from "@/flash/flasher";
+
+type Msg = { kind: "ok" | "warn" | "err" | "info"; text: string } | null;
+
+/** Compile the editor's code for the real chip and put it on the board. */
+export function FlashBar({ source, name, mapLine }: { source: () => string; name: string; mapLine?: (line: number) => string }) {
+  const [msg, setMsg] = useState<Msg>(null);
+  const [busy, setBusy] = useState(false);
+  const file = `${name}.bin`;
+
+  const build = () => {
+    try {
+      const img = compileForFlash(source());
+      return img.bin;
+    } catch (e) {
+      const where = e instanceof CompileError && mapLine ? `${mapLine(e.line)}: ` : "";
+      const text = e instanceof CompileError ? e.message.replace(/^Line \d+: /, "") : String((e as Error).message);
+      setMsg({ kind: "err", text: `Can't build for the board. ${where}${text}` });
+      return null;
+    }
+  };
+
+  const flash = async (forcePick = false) => {
+    const bin = build();
+    if (!bin) return;
+    if (!canFlashDirectly()) {
+      downloadBin(bin, file);
+      setMsg({ kind: "info", text: `This browser can't write to the board directly, so ${file} was downloaded (${bin.length} bytes). Drag it onto the NODE_F767ZI drive.` });
+      return;
+    }
+    setBusy(true);
+    setMsg({ kind: "info", text: "Choose the NODE_F767ZI drive (only needed the first time)…" });
+    const r = await flashToBoard(bin, file, forcePick);
+    setBusy(false);
+    if (r.ok) {
+      setMsg({
+        kind: r.warn ? "warn" : "ok",
+        text: `${r.warn ? r.warn + " " : ""}Sent ${bin.length} bytes. The board's LED (LD4/COM) flickers while it flashes, then your program starts on its own. It runs without the browser, so the Real board link stops until you flash the bridge firmware again.`,
+      });
+    } else if (r.cancelled) setMsg(null);
+    else setMsg({ kind: "err", text: r.error });
+  };
+
+  const download = () => {
+    const bin = build();
+    if (!bin) return;
+    downloadBin(bin, file);
+    setMsg({ kind: "info", text: `Downloaded ${file} (${bin.length} bytes). Drag it onto the NODE_F767ZI drive to flash it.` });
+  };
+
+  return (
+    <div className="flash-bar">
+      <span className="small muted">Put it on the chip</span>
+      <button className="chip primary" disabled={busy} onClick={() => flash()} title="Compile your code for the STM32F767ZI and write it to the board's USB drive">
+        ⚡ Flash to board
+      </button>
+      <button className="chip" onClick={download}>Download .bin</button>
+      {canFlashDirectly() && <button className="chip" disabled={busy} onClick={() => flash(true)} title="Pick the board's drive again">Change drive</button>}
+      {msg && <div className={`note small ${msg.kind === "err" ? "err" : msg.kind === "warn" ? "warn" : ""}`}>{msg.text}</div>}
+    </div>
+  );
+}

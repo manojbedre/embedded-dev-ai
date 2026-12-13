@@ -45,6 +45,7 @@ export function Playground() {
         <p className="lead">Write any register-level or HAL code for the NUCLEO-F767ZI and run it.</p>
       </div>
       <Workbench
+          flashName={"playground"}
         code={code}
         setCode={update}
         onFrame={(r) => { runnerRef.current = r; }}

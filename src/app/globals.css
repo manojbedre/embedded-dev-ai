@@ -166,6 +166,8 @@ h4 { font-size: 0.85rem; color: var(--muted); margin-top: 8px; }
 }
 
 .target-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.flash-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px 10px; margin-top: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+.flash-bar .note { flex-basis: 100%; margin: 4px 0 0; }
 .chip.primary { background: var(--accent-2); border-color: var(--accent-2); color: #04121f; font-weight: 600; }
 .err-text { color: #fca5a5; flex-basis: 100%; }
 .board-setup h2 { margin-top: 28px; }

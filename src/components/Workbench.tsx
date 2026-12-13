@@ -10,6 +10,7 @@ import { useBridgeStatus, useTarget } from "@/hw/useBridge";
 import { registerAt } from "@/sim/reference";
 import { RegisterRef } from "./RegisterRef";
 import { HelperChat } from "./HelperChat";
+import { FlashBar } from "./FlashBar";
 import type { HelperContext } from "@/lib/helper";
 
 export function CodeEditor({
@@ -62,7 +63,7 @@ export function CodeEditor({
 type Tab = "registers" | "analyzer" | "terminal" | "messages";
 
 export function Workbench({
-  code, setCode, onFrame, side, toolbarExtra, prelude, runRef, helper,
+  code, setCode, onFrame, side, toolbarExtra, prelude, runRef, helper, flashName,
 }: {
   /** What the helper chat knows about the current lesson or project. */
   helper?: Pick<HelperContext, "steps" | "mapping" | "goal">;
@@ -73,6 +74,8 @@ export function Workbench({
   toolbarExtra?: ReactNode;
   /** Generated code that runs before the editor's code (Advanced level init.c). Shown read-only. */
   prelude?: string;
+  /** File name for the flashed image, without .bin. */
+  flashName?: string;
   /** Lets the page start a run itself, such as a Deploy button. */
   runRef?: MutableRefObject<(() => void) | null>;
 }) {
@@ -148,6 +151,11 @@ export function Workbench({
           </span>
         </div>
         <TargetBar target={target} setTarget={setTarget} status={hwStatus} />
+        <FlashBar
+          name={flashName ?? "program"}
+          source={() => (prelude ? `${prelude}\n${code}` : code)}
+          mapLine={(l) => (prelude ? (l <= preludeLines ? `init.c line ${l}` : `app.c line ${l - preludeLines}`) : `line ${l}`)}
+        />
         {hwStatus === "connected" && target === "sim" && (
           <div className="note warn small">
             Your board is connected, but this lesson is running on the <b>Simulator</b>, so nothing is sent to it.{" "}

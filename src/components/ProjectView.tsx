@@ -146,6 +146,7 @@ export function ProjectView({ slug }: { slug: string }) {
 
       {view === "code" && (
         <Workbench
+          flashName={project.slug}
           code={app}
           setCode={setApp}
           prelude={prelude}

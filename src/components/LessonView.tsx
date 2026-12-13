@@ -77,6 +77,7 @@ export function LessonView({ slug }: { slug: string }) {
       {view === "compare" && <Compare lesson={lesson} />}
       {view === "practice" && (
         <Workbench
+          flashName={lesson.slug}
           code={code}
           setCode={setCode}
           onFrame={onFrame}
