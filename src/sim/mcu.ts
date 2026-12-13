@@ -859,17 +859,19 @@ export class Mcu {
     PORTS.split("").forEach((port, i) => {
       for (let pin = 0; pin < 16; pin++) {
         const now = this.pinLevel(port, pin);
-        if (now !== before[i][pin] && this.pinMode(port, pin) === 0) this.edge(port, pin, now === 1);
+        if (now !== before[i][pin] && this.pinMode(port, pin) === 0) this.edge(port, pin, now === 1, true);
       }
     });
     this.sampleSignals();
   }
 
-  private edge(port: string, pin: number, rising: boolean) {
+  private edge(port: string, pin: number, rising: boolean, external = false) {
     const line = pin;
     const sel = (this.raw("SYSCFG", "EXTICR", line >> 2) >>> ((line & 3) * 4)) & 0xf;
     if (PORTS[sel] !== port) {
-      if (this.raw("EXTI", "IMR") & (1 << line)) {
+      // On a real board, unconnected (floating) pins flicker on their own. Only the button is worth a warning.
+      const isButton = port === BOARD.button.port && pin === BOARD.button.pin;
+      if ((!external || isButton) && this.raw("EXTI", "IMR") & (1 << line)) {
         this.note(`exti-port-${line}`, "warn",
           `EXTI line ${line} is listening to port ${PORTS[sel]}, not port ${port}. Set SYSCFG->EXTICR[${line >> 2}] bits ${(line & 3) * 4}-${(line & 3) * 4 + 3} to ${PORTS.indexOf(port)} (and enable the SYSCFG clock first).`);
       }

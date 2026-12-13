@@ -606,3 +606,23 @@ describe("SPI", () => {
     expect(r.mcu.notes.some((n) => n.id === "spi-modf")).toBe(true);
   });
 });
+
+describe("real board inputs", () => {
+  it("ignores floating pins on other ports for the EXTI port warning", () => {
+    const r = new Runner();
+    r.load(`void EXTI15_10_IRQHandler(void) { EXTI->PR = (1 << 13); }
+      int main(void) {
+        RCC->AHB1ENR |= 0x7F; RCC->APB2ENR |= (1 << 14);
+        SYSCFG->EXTICR[3] = (2U << 4); EXTI->RTSR |= (1 << 13); EXTI->IMR |= (1 << 13);
+        NVIC_EnableIRQ(EXTI15_10_IRQn);
+        while (1) { }
+      }`);
+    r.step(1, 1e5);
+    r.mcu.setExternalInputs([0, 0, 0, 0, 0, 1 << 13, 0]);   // PF13 flickers
+    r.mcu.setExternalInputs([0, 0, 0, 0, 0, 0, 0]);
+    expect(r.mcu.notes.some((n) => n.id.startsWith("exti-port"))).toBe(false);
+    r.mcu.setExternalInputs([0, 0, 1 << 13, 0, 0, 0, 0]);   // real B1
+    r.step(1, 1e5);
+    expect(r.isrCount).toBe(1);
+  });
+});
