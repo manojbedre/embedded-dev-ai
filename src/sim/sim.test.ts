@@ -625,4 +625,25 @@ describe("real board inputs", () => {
     r.step(1, 1e5);
     expect(r.isrCount).toBe(1);
   });
+
+  it("catches a short press that starts and ends between two screen frames", () => {
+    const r = new Runner();
+    r.load(`void EXTI15_10_IRQHandler(void) { if (EXTI->PR & (1 << 13)) { EXTI->PR = (1 << 13); GPIOB->ODR ^= 1; } }
+      int main(void) {
+        RCC->AHB1ENR = (1<<1) | (1<<2); RCC->APB2ENR = (1 << 14);
+        GPIOB->MODER &= ~(3U<<0); GPIOB->MODER |= (1U<<0);
+        SYSCFG->EXTICR[3] &= ~(0xF << 4); SYSCFG->EXTICR[3] |= (0x2 << 4);
+        EXTI->RTSR |= (1 << 13); EXTI->IMR |= (1 << 13);
+        NVIC_EnableIRQ(EXTI15_10_IRQn);
+        while (1) { }
+      }`);
+    r.step(1, 1e5);
+    // Noisy port F plus a press and release, all replayed before the code runs again.
+    for (let i = 0; i < 20; i++) r.mcu.setExternalInputs([0, 0, 0, 0, 0, i & 1 ? 0xffff : 0, 0]);
+    r.mcu.setExternalInputs([0, 0, 1 << 13, 0, 0, 0, 0]);
+    r.mcu.setExternalInputs([0, 0, 0, 0, 0, 0x1234, 0]);
+    r.step(1, 1e5);
+    expect(r.isrCount).toBe(1);
+    expect(r.mcu.raw("GPIOB", "ODR") & 1).toBe(1);
+  });
 });

@@ -41,7 +41,7 @@ export function BoardSetup() {
 
       <h2>1. Flash the bridge firmware (once, and again after updates)</h2>
       <p className="small">
-        Current version: <b>v2</b> (adds timers, PWM and the ADC).
+        Current version: <b>v3</b> (button presses are never lost, even when unused pins flicker).
         {status === "connected" && (bridge.version >= 2 ? " Your board is up to date." : ` Your board has v${bridge.version}: flash the new file below.`)}
       </p>
       <ol>

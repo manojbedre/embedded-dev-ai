@@ -87,20 +87,29 @@ int main(void) {
   uint16_t last[GPIO_PORTS] = {0};
   uint32_t last_sent = 0;
   uint32_t last_adc = 0;
+  int pending = 0;
   for (;;) {
     while (rx_tail != rx_head) {
       uint8_t b = rx_buf[rx_tail];
       rx_tail = (uint8_t)(rx_tail + 1);
       eda_feed(&parser, &io, b);
     }
-    int changed = 0;
+    int urgent = 0;
     for (uint32_t i = 0; i < GPIO_PORTS; i++) {
       uint16_t v = (uint16_t)REG(GPIO_BASE(i) + 0x10);
       if (i == 3) v &= (uint16_t)~(3u << 8); /* ignore the link pins themselves */
-      if (v != last[i]) { last[i] = v; changed = 1; }
+      if (v != last[i]) {
+        /* The user button (PC13) is reported at once. Other pins can float and flicker
+           on their own, so their changes are batched to at most one report every 5 ms:
+           otherwise they flood the link and the button press gets lost in the noise. */
+        if (i == 2 && ((v ^ last[i]) & (1u << 13))) urgent = 1;
+        last[i] = v;
+        pending = 1;
+      }
     }
-    if (changed || ms_ticks - last_sent >= 100u) {
+    if (urgent || (pending && ms_ticks - last_sent >= 5u) || ms_ticks - last_sent >= 100u) {
       last_sent = ms_ticks;
+      pending = 0;
       send_inputs();
     }
     /* A finished ADC conversion: send the result (channel, value) at most every 10 ms. */

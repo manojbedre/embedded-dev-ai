@@ -19,7 +19,7 @@
 #include <stdint.h>
 
 #define EDA_SYNC 0xA5
-#define EDA_VERSION 2 /* 2: timers TIM2-4 and ADC1, 'A' frames */
+#define EDA_VERSION 3 /* 2: timers TIM2-4 and ADC1, 'A' frames */
 #define EDA_MAX_PAYLOAD 32
 
 typedef struct {

@@ -90,7 +90,11 @@ export function Workbench({
   onBoardRef.current = onBoard;
   const { runner, run: runSim, stop, speed, setSpeed, paused, setPaused } = useRunner((r) => {
     if (onBoardRef.current) {
-      r.mcu.setExternalInputs(bridge.inputs);
+      // Replay every snapshot in order: a press and release that both arrive within one
+      // screen frame still leave the EXTI pending bit set, just like on the chip.
+      const snaps = bridge.takeInputs();
+      if (snaps.length) snaps.forEach((s) => r.mcu.setExternalInputs(s));
+      else if (bridge.inputs) r.mcu.setExternalInputs(bridge.inputs);
       r.mcu.externalAdc = bridge.adc;
     }
     onFrame?.(r);
@@ -150,7 +154,7 @@ export function Workbench({
             <button className="chip primary" onClick={() => setTarget("board")}>Run on the real board</button>
           </div>
         )}
-        {onBoard && <LinkStats />}
+        {onBoard && <LinkStats isrCount={runner.isrCount} />}
         {target === "board" && hwStatus !== "connected" && (
           <div className="note warn small">
             <b>The board is not connected</b>, so this run only happens in the simulator and the real LEDs and B1 do nothing.
@@ -217,7 +221,7 @@ export function Workbench({
 }
 
 /** Live numbers that show whether the USB link really works in both directions. */
-function LinkStats() {
+function LinkStats({ isrCount }: { isrCount: number }) {
   const idr = bridge.inputs;
   const b1 = idr ? ((idr[2] >> 13) & 1) === 1 : null;
   const pb = idr ? idr[1] : null;
@@ -225,11 +229,12 @@ function LinkStats() {
   return (
     <div className="small muted link-stats">
       Board link: {bridge.sent} writes sent · {bridge.inputFrames} pin reports received
-      {" · "}real B1: {b1 == null ? "no report yet" : b1 ? <b>PRESSED</b> : "released"}
+      {" · "}real B1: {b1 == null ? "no report yet" : b1 ? <b>PRESSED</b> : "released"} ({bridge.b1Presses} presses seen)
+      {" · "}interrupts run: {isrCount}
       {" · "}real LEDs reading high: {leds}
       {bridge.refused.length > 0 && <span className="err-text"> · {bridge.refused.length} writes refused by the board</span>}
-      {bridge.version < 2 && (
-        <span className="err-text"> · Your board has bridge firmware v{bridge.version}. Timers and the ADC need v2: download it again on the <Link href="/board/">Real board</Link> page and drag it onto the board.</span>
+      {bridge.version < 3 && (
+        <span className="err-text"> · Your board has bridge firmware v{bridge.version}. This lesson needs v3, which fixes lost button presses: download it again on the <Link href="/board/">Real board</Link> page and drag it onto the board.</span>
       )}
       {bridge.inputFrames === 0 && <span className="err-text"> · No pin reports yet: press RESET on the board, then reconnect.</span>}
     </div>

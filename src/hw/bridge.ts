@@ -14,6 +14,10 @@ class Bridge {
   error = "";
   /** Latest IDR of ports A..G from the real chip. */
   inputs: number[] | null = null;
+  /** Every distinct pin snapshot since the simulator last looked, so a short press between two screen frames is never lost. */
+  private snaps: number[][] = [];
+  /** Presses of the real B1 seen in the reports (rising edges of PC13). */
+  b1Presses = 0;
   refused: number[] = [];
   dropped = 0;
   sent = 0;
@@ -88,6 +92,8 @@ class Bridge {
         return this.set("error", "The board answered nothing. Flash the bridge firmware (step 1), then press the black RESET button and connect again.");
       }
       this.inputFrames = 0;
+      this.b1Presses = 0;
+      this.snaps = [];
       this.adc = {};
       this.refused = [];
       this.sent = 0;
@@ -138,6 +144,13 @@ class Bridge {
     } else if (cmd === "I" && p.length === 14) {
       const v: number[] = [];
       for (let i = 0; i < 7; i++) v.push(p[i * 2] | (p[i * 2 + 1] << 8));
+      const prev = this.inputs;
+      if (prev && !((prev[2] >> 13) & 1) && ((v[2] >> 13) & 1)) this.b1Presses++;
+      const lastQueued = this.snaps[this.snaps.length - 1] ?? prev;
+      if (!lastQueued || lastQueued.some((x, i) => x !== v[i])) {
+        this.snaps.push(v);
+        if (this.snaps.length > 64) this.snaps.shift();
+      }
       this.inputs = v;
       this.inputFrames++;
     } else if (cmd === "A" && p.length === 3) {
@@ -145,6 +158,13 @@ class Bridge {
     } else if (cmd === "x" && p.length === 4) {
       this.refused.push(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
     }
+  }
+
+  /** Pin snapshots received since the last call, oldest first. */
+  takeInputs(): number[][] {
+    const q = this.snaps;
+    this.snaps = [];
+    return q;
   }
 
   async disconnect() {
