@@ -41,4 +41,12 @@ describe("flash compiler", () => {
     console.log(res.join("\n"));
     expect(res.length).toBe(PROJECTS.length);
   });
+
+  it("links the live-view monitor unless the program uses USART3 or SysTick", () => {
+    const lesson = (slug: string) => LESSONS.find((l) => l.slug === slug)!.solution;
+    expect(compileForFlash(lesson("exti-interrupt")).monitor).toBe(true);
+    expect(compileForFlash(lesson("exti-interrupt"), { monitor: false }).monitor).toBe(false);
+    expect(compileForFlash(`void SysTick_Handler(void) {}\nint main(void) { while (1) {} }`).monitor).toBe(false);
+    expect(() => compileForFlash(`void __eda_monitor(void) {}\nint main(void) { while (1) {} }`)).toThrow(/reserved/);
+  });
 });

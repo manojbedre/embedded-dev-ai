@@ -88,7 +88,8 @@ export function Workbench({
   const preludeLines = prelude ? prelude.split("\n").length : 0;
   const [target, setTarget] = useTarget();
   const hwStatus = useBridgeStatus();
-  const onBoard = target === "board" && hwStatus === "connected";
+  const watching = hwStatus === "connected" && bridge.monitor;
+  const onBoard = target === "board" && hwStatus === "connected" && !bridge.monitor;
   const onBoardRef = useRef(onBoard);
   onBoardRef.current = onBoard;
   const { runner, run: runSim, stop, speed, setSpeed, paused, setPaused } = useRunner((r) => {
@@ -163,6 +164,7 @@ export function Workbench({
           </div>
         )}
         {onBoard && <LinkStats isrCount={runner.isrCount} />}
+        {watching && <LiveBoard />}
         {target === "board" && hwStatus !== "connected" && (
           <div className="note warn small">
             <b>The board is not connected</b>, so this run only happens in the simulator and the real LEDs and B1 do nothing.
@@ -245,6 +247,38 @@ function LinkStats({ isrCount }: { isrCount: number }) {
         <span className="err-text"> · Your board has bridge firmware v{bridge.version}. This lesson needs v3, which fixes lost button presses: download it again on the <Link href="/board/">Real board</Link> page and drag it onto the board.</span>
       )}
       {bridge.inputFrames === 0 && <span className="err-text"> · No pin reports yet: press RESET on the board, then reconnect.</span>}
+    </div>
+  );
+}
+
+/** The board is running a flashed program: show its real pins, live. */
+function LiveBoard() {
+  const [, setN] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setN((n) => n + 1), 100);
+    return () => clearInterval(t);
+  }, []);
+  const idr = bridge.inputs;
+  const pb = idr?.[1] ?? 0, pc = idr?.[2] ?? 0;
+  const led = (name: string, on: boolean, color: string) => (
+    <span className="live-led">
+      <span className="dot" style={{ background: on ? color : "transparent", boxShadow: on ? `0 0 10px ${color}` : "none", borderColor: color }} />
+      {name}
+    </span>
+  );
+  return (
+    <div className="note small live-board">
+      <div>
+        <b>Live from your board.</b> It is running the program you flashed, on its own. Press B1 on the real board and watch.
+        {" "}(Build and run still uses the simulator; to drive the board from here again, flash the bridge firmware on the <Link href="/board/">Real board</Link> page.)
+      </div>
+      <div className="live-row">
+        {led("LD1 · PB0", ((pb >> 0) & 1) === 1, "#22c55e")}
+        {led("LD2 · PB7", ((pb >> 7) & 1) === 1, "#3b82f6")}
+        {led("LD3 · PB14", ((pb >> 14) & 1) === 1, "#ef4444")}
+        <span className="live-led">B1 · PC13: {idr ? (((pc >> 13) & 1) === 1 ? <b>PRESSED</b> : "released") : "waiting…"} ({bridge.b1Presses} presses)</span>
+        <span className="muted">{bridge.inputFrames} reports</span>
+      </div>
     </div>
   );
 }

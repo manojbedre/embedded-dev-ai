@@ -18,6 +18,8 @@ class Bridge {
   private snaps: number[][] = [];
   /** Presses of the real B1 seen in the reports (rising edges of PC13). */
   b1Presses = 0;
+  /** The board runs your own flashed program and only reports its pins (no register writes). */
+  monitor = false;
   refused: number[] = [];
   dropped = 0;
   sent = 0;
@@ -89,7 +91,7 @@ class Bridge {
       if (!ok) {
         await this.disconnect();
         if (quiet) return;
-        return this.set("error", "The board answered nothing. Flash the bridge firmware (step 1), then press the black RESET button and connect again.");
+        return this.set("error", "The board answered nothing. Flash the bridge firmware (step 1), or a program from the ⚡ Flash to board button, then press the black RESET button and connect again.");
       }
       this.inputFrames = 0;
       this.b1Presses = 0;
@@ -139,7 +141,9 @@ class Bridge {
 
   private onFrame(cmd: string, p: Uint8Array) {
     if (cmd === "p" && p.length >= 4 && String.fromCharCode(...p.slice(0, 4)) === "EDA1") {
-      this.version = p[4] ?? 0;
+      this.version = (p[4] ?? 0) & 0x7f;
+      // Bit 7: the board runs a learner's flashed program with the live-view monitor, not the bridge.
+      this.monitor = ((p[4] ?? 0) & 0x80) !== 0;
       this.pong?.();
     } else if (cmd === "I" && p.length === 14) {
       const v: number[] = [];
@@ -177,6 +181,27 @@ class Bridge {
     try { await port?.close(); } catch { /* ignore */ }
     this.writer = null;
     this.set("disconnected");
+  }
+
+  /**
+   * After a flash the ST-LINK restarts the chip and may drop the USB serial port for a moment.
+   * Close the link now and reconnect quietly once the new program is up, so the live view returns by itself.
+   */
+  async reconnectAfterFlash() {
+    if (!this.supported) return;
+    const wasConnected = this.status === "connected";
+    await this.disconnect();
+    for (const wait of [2500, 2500, 4000, 6000]) {
+      await new Promise((r) => setTimeout(r, wait));
+      try {
+        const ports = await navigator.serial!.getPorts();
+        const port = ports.find((p) => p.getInfo().usbVendorId === ST_VENDOR_ID);
+        if (!port) continue;
+        await this.connect(port, true);
+        if (this.status === "connected") return;
+      } catch { /* try again */ }
+    }
+    if (wasConnected) this.set("disconnected");
   }
 
   /** Queue a register write. A newer value for the same register replaces a pending one at the end of the queue. */

@@ -17,7 +17,7 @@ export class Asm {
   private bytes: number[] = [];
   private fixups: Fixup[] = [];
   /** Calls to functions by name, resolved by the linker. */
-  calls: { at: number; name: string; line: number }[] = [];
+  calls: { at: number; name: string; line: number; tail?: boolean }[] = [];
 
   get pos() { return this.bytes.length; }
 
@@ -110,6 +110,8 @@ export class Asm {
   b(l: Label) { this.fixups.push({ at: this.pos, label: l, kind: "b" }); this.w32(0, 0); }
   bcond(c: Cond, l: Label) { this.fixups.push({ at: this.pos, label: l, kind: "bcond", cond: COND[c] }); this.w32(0, 0); }
   bl(name: string, line: number) { this.calls.push({ at: this.pos, name, line }); this.w32(0, 0); }
+  /** B.W to a function by name (a tail call: it returns straight to our caller). */
+  bTail(name: string, line: number) { this.calls.push({ at: this.pos, name, line, tail: true }); this.w32(0, 0); }
   blTo(l: Label) { this.fixups.push({ at: this.pos, label: l, kind: "bl" }); this.w32(0, 0); }
 
   private put32(at: number, hi: number, lo: number) {

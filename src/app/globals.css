@@ -219,3 +219,7 @@ h4 { font-size: 0.85rem; color: var(--muted); margin-top: 8px; }
 .helper-suggest { display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px; }
 .helper-dock .term-in { padding: 6px 12px 10px; }
 .helper-claude { padding: 0 12px 10px; display: flex; gap: 6px; align-items: center; }
+.live-board { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.live-row { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; }
+.live-led { display: inline-flex; gap: 6px; align-items: center; }
+.live-led .dot { width: 14px; height: 14px; border-radius: 50%; border: 2px solid; display: inline-block; }

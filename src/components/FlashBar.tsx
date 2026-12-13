@@ -3,6 +3,9 @@ import { useState } from "react";
 import { CompileError } from "@/sim/parser";
 import { compileForFlash } from "@/flash/compile";
 import { canFlashDirectly, downloadBin, flashToBoard } from "@/flash/flasher";
+import { bridge } from "@/hw/bridge";
+
+let monitorRef = false;
 
 type Msg = { kind: "ok" | "warn" | "err" | "info"; text: string } | null;
 
@@ -15,6 +18,7 @@ export function FlashBar({ source, name, mapLine }: { source: () => string; name
   const build = () => {
     try {
       const img = compileForFlash(source());
+      monitorRef = img.monitor;
       return img.bin;
     } catch (e) {
       const where = e instanceof CompileError && mapLine ? `${mapLine(e.line)}: ` : "";
@@ -39,8 +43,12 @@ export function FlashBar({ source, name, mapLine }: { source: () => string; name
     if (r.ok) {
       setMsg({
         kind: r.warn ? "warn" : "ok",
-        text: `${r.warn ? r.warn + " " : ""}Sent ${bin.length} bytes. The board's LED (LD4/COM) flickers while it flashes, then your program starts on its own. It runs without the browser, so the Real board link stops until you flash the bridge firmware again.`,
+        text: `${r.warn ? r.warn + " " : ""}Sent ${bin.length} bytes. The COM LED flickers while it flashes, then your program starts on its own. ` +
+          (monitorRef
+            ? "It also reports its pins over USB, so once the board is connected the live view below shows what it is doing."
+            : "This program uses USART3 or SysTick itself, so it can't report its pins: watch the board directly."),
       });
+      if (monitorRef) void bridge.reconnectAfterFlash();
     } else if (r.cancelled) setMsg(null);
     else setMsg({ kind: "err", text: r.error });
   };
@@ -49,7 +57,7 @@ export function FlashBar({ source, name, mapLine }: { source: () => string; name
     const bin = build();
     if (!bin) return;
     downloadBin(bin, file);
-    setMsg({ kind: "info", text: `Downloaded ${file} (${bin.length} bytes). Drag it onto the NODE_F767ZI drive to flash it.` });
+    setMsg({ kind: "info", text: `Downloaded ${file} (${bin.length} bytes). Drag it onto the NODE_F767ZI drive to flash it.${monitorRef ? " Then connect the board on the Real board page to watch it live here." : ""}` });
   };
 
   return (

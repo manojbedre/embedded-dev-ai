@@ -9,6 +9,7 @@ import { CompileError, parseProgram, type Expr, type FuncDef, type Program, type
 import { CMSIS_MACROS, IRQN, PERIPHERAL_BY_NAME } from "@/sim/registers";
 import { HAL_CONSTANTS } from "@/sim/hal";
 import { Asm, Label, type Cond } from "./thumb";
+import { MONITOR_SOURCE, monitorFits } from "./monitor";
 
 export const FLASH_BASE = 0x08000000;
 const RAM_BASE = 0x20000000;
@@ -31,6 +32,8 @@ export interface FlashImage {
   /** Functions and where they ended up, for the curious. */
   symbols: { name: string; addr: number }[];
   ramBytes: number;
+  /** True when the live-view monitor is linked in (the website can watch the pins). */
+  monitor: boolean;
 }
 
 type Var = { where: "local"; off: number; isArray: boolean } | { where: "global"; addr: number; isArray: boolean };
@@ -50,7 +53,7 @@ class Compiler {
   private tickAddr = 0;
   needTick = false;
 
-  constructor(private prog: Program) {}
+  constructor(private prog: Program, private monitor: boolean) {}
 
   private alloc(words: number): number {
     const addr = this.ramTop;
@@ -473,6 +476,7 @@ class Compiler {
     else if (g.k !== "decl") this.stmt(g);
     const tickSetup = a.pos; // SysTick setup is patched in below only when the program needs a tick
     for (let i = 0; i < 9; i++) a.w32(0xf3af, 0x8000); // NOP.W x9, room for the SysTick setup
+    if (this.monitor) { this.needTick = true; a.bl("__eda_monitor_init", 1); }
     a.bl("main", 1);
     const hang = new Label(); a.bind(hang); a.b(hang);
 
@@ -490,14 +494,15 @@ class Compiler {
     if (this.needTick) {
       if (prog.funcs.has("SysTick_Handler")) fail(prog.funcs.get("SysTick_Handler")!.line, "HAL_Delay/HAL_GetTick use SysTick, so this program can't also define SysTick_Handler");
       sysTick = a.pos;
-      a.imm(3, this.tickAddr); a.ldr(0, 3); a.imm(1, 1); a.add(0, 0, 1); a.str(0, 3); a.bx(14);
+      a.imm(3, this.tickAddr); a.ldr(0, 3); a.imm(1, 1); a.add(0, 0, 1); a.str(0, 3);
+      if (this.monitor) a.bTail("__eda_monitor", 1); else a.bx(14);
     }
 
     // Link calls.
     for (const c of a.calls) {
       const at = this.funcPos.get(c.name);
       if (at == null) fail(c.line, `Function ${c.name}() is not defined`);
-      a.patchBranch(c.at, at!, true);
+      a.patchBranch(c.at, at!, !c.tail);
     }
     a.resolve();
 
@@ -551,12 +556,21 @@ class Compiler {
       }
     }
     const symbols = [{ name: "Reset_Handler", addr: FLASH_BASE + reset }, ...[...this.funcPos].map(([name, pos]) => ({ name, addr: FLASH_BASE + pos }))];
-    return { bin: img, symbols, ramBytes: ramWords * 4 };
+    return { bin: img, symbols, ramBytes: ramWords * 4, monitor: this.monitor };
   }
 }
 
 /** Compile a lesson program to a flash image. Throws CompileError with a line number on failure. */
-export function compileForFlash(src: string): FlashImage {
-  const prog = parseProgram(src, (n) => n in PERIPHERAL_BY_NAME);
-  return new Compiler(prog).build();
+export function compileForFlash(src: string, opts: { monitor?: boolean } = {}): FlashImage {
+  const isPeriph = (n: string) => n in PERIPHERAL_BY_NAME;
+  const prog = parseProgram(src, isPeriph);
+  for (const name of prog.funcs.keys()) if (name.startsWith("__eda_")) fail(prog.funcs.get(name)!.line, "Names starting with __eda_ are reserved");
+  const withMonitor = (opts.monitor ?? true) && monitorFits(src, new Set(prog.funcs.keys()));
+  if (withMonitor) {
+    // Link the monitor after the learner's code, so their line numbers stay the same.
+    const mon = parseProgram(MONITOR_SOURCE, isPeriph);
+    for (const [k, f] of mon.funcs) prog.funcs.set(k, f);
+    prog.globals.push(...mon.globals);
+  }
+  return new Compiler(prog, withMonitor).build();
 }
