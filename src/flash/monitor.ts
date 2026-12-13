@@ -42,10 +42,11 @@ void __eda_put(int i, int v) {
 void __eda_monitor(void) {
   RCC->AHB1ENR |= (1 << 3);
   RCC->APB1ENR |= (1 << 18);
-  if (USART3->ISR & (1 << 3)) USART3->ICR = (1 << 3);
-  if (USART3->ISR & (1 << 5)) {
-    if ((USART3->RDR & 0xFF) == 0x50) __eda_pong = 1;
-  }
+  // The website's ping (A5 50 00 50) arrives faster than this 1 ms loop can read it, so the
+  // UART overruns and only the first byte survives. Any incoming byte therefore counts as a
+  // ping: the website only ever sends to this program to ask who is there.
+  if (USART3->ISR & (1 << 3)) { USART3->ICR = (1 << 3); __eda_pong = 1; }
+  if (USART3->ISR & (1 << 5)) { USART3->RDR; __eda_pong = 1; }
   __eda_ms++;
   if (__eda_pos < __eda_len) {
     if (USART3->ISR & (1 << 7)) {

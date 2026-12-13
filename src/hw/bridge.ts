@@ -86,8 +86,16 @@ class Bridge {
       await port.open({ baudRate: 115200 });
       this.port = port;
       this.writer = port.writable!.getWriter();
+      this.inputFrames = 0;
+      this.monitor = false;
       this.readLoop(port);
-      const ok = await this.ping();
+      let ok = await this.ping();
+      if (!ok && this.inputFrames > 0) {
+        // No answer to the ping, but pin reports are arriving: a flashed program with the live-view monitor.
+        ok = true;
+        this.monitor = true;
+        this.version = 3;
+      }
       if (!ok) {
         await this.disconnect();
         if (quiet) return;
