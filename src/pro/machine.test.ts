@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Runner } from "@/sim/runtime";
 import { compileForFlash } from "@/flash/compile";
-import { TEMPLATES, generateCode, checkMachine, addModule, autoWire, newStep, setWire, wireProblem, TERMINALS, STEP_KINDS, type Machine } from "./machine";
+import { TEMPLATES, generateCode, checkMachine, addModule, autoWire, newStep, setWire, wireProblem, TERMINALS, STEP_KINDS, COND_KINDS, newCond, stepsToFlow, type Machine } from "./machine";
 
 const tpl = (id: string) => TEMPLATES.find((t) => t.id === id)!.machine;
 function run(m: Machine) {
@@ -61,29 +61,41 @@ describe("Pro machine builder", () => {
   });
 
   it("adds modules on free pins and offers every step kind they need", () => {
-    let m: Machine = { name: "x", modules: [], wires: [], steps: [], repeat: true };
+    let m: Machine = { name: "x", modules: [], wires: [], flow: [], repeat: true };
     for (const k of ["led", "button", "knob", "servo", "motor", "buzzer", "temp"] as const) {
       const next = addModule(m, k);
       expect(typeof next).not.toBe("string");
       m = next as Machine;
     }
-    expect(checkMachine({ ...m, steps: [{ k: "wait", ms: 1 }] }).some((p) => p.startsWith("Wire"))).toBe(true);
+    expect(checkMachine({ ...m, flow: stepsToFlow([{ k: "wait", ms: 1 }]) }).some((p) => p.startsWith("Wire"))).toBe(true);
     m = autoWire(m);
-    for (const s of STEP_KINDS) {
-      const step = newStep(m, s.k)!;
-      expect(step, s.k).not.toBeNull();
-      m = { ...m, steps: [...m.steps, step] };
-    }
+    const steps = STEP_KINDS.map((s) => { const st = newStep(m, s.k)!; expect(st, s.k).not.toBeNull(); return st; });
+    // Every action, inside both branches of every kind of decision.
+    m = { ...m, flow: COND_KINDS.map((c) => ({ id: c.c, t: "if" as const, cond: newCond(m, c.c)!, yes: stepsToFlow(steps), no: stepsToFlow(steps.slice(0, 3)) })) };
     expect(checkMachine(m)).toEqual([]);
     expect(() => compileForFlash(generateCode(m), { monitor: true })).not.toThrow();
-    const { r, tick } = run({ ...m, steps: m.steps.filter((s) => !s.k.startsWith("wait")) });
+    const { r, tick } = run({ ...m, flow: stepsToFlow(steps.filter((s) => !s.k.startsWith("wait"))) });
     tick(300);
     expect(r.state, r.error ?? undefined).not.toBe("error");
     expect(typeof addModule(m, "temp")).toBe("string");
   });
 
+  it("button lights an LED: a decision with yes and no", () => {
+    const m = tpl("button-led");
+    const code = generateCode(m);
+    expect(code).toMatch(/#define BUTTON_PORT GPIOF/);
+    expect(code).toMatch(/if \(!\(BUTTON_PORT->IDR & \(1 << BUTTON_PIN\)\)\)/);
+    const { r, tick } = run(m);
+    tick(50);
+    expect(r.mcu.pinLevel("F", 12)).toBe(0);
+    r.mcu.pressPin("F", 13, true); tick(50);
+    expect(r.mcu.pinLevel("F", 12)).toBe(1);
+    r.mcu.pressPin("F", 13, false); tick(50);
+    expect(r.mcu.pinLevel("F", 12)).toBe(0);
+  });
+
   it("explains wrong wires", () => {
-    let m = autoWire(addModule({ name: "x", modules: [], wires: [], steps: [], repeat: true }, "servo") as Machine);
+    let m = autoWire(addModule({ name: "x", modules: [], wires: [], flow: [], repeat: true }, "servo") as Machine);
     const servo = m.modules[0];
     expect(servo.pin).toBe("PA6");
     const sig = TERMINALS.servo.find((t) => t.id === "sig")!;

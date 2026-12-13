@@ -1,21 +1,26 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
 import {
-  KINDS, STEP_KINDS, TEMPLATES, addModule, autoWire, checkMachine, cloneMachine, describeStep, generateCode,
-  kindInfo, newStep, pinLabel, removeModule, type Machine, type Module, type ModuleKind, type Step, type StepKind,
+  KINDS, TEMPLATES, addModule, allNodes, autoWire, checkMachine, cloneMachine, describeCond, describeStep, generateCodeMap,
+  kindInfo, pinLabel, removeModule, type Machine, type Module, type ModuleKind,
 } from "@/pro/machine";
 import type { Runner } from "@/sim/runtime";
 import { Workbench } from "./Workbench";
 import { WiringBench } from "./WiringBench";
+import { FlowChart } from "./FlowChart";
 
-const KEY_VERSION = 2;
+const KEY_VERSION = 3;
 
 /** The bench in run mode: parts follow the chip, buttons and knobs can be used. */
-function LiveBench({ machine, runner, realBoard, flashed }: { machine: Machine; runner: Runner; realBoard: boolean; flashed: boolean }) {
+function LiveBench({ machine, runner, realBoard, flashed, lineToNode }: { machine: Machine; runner: Runner; realBoard: boolean; flashed: boolean; lineToNode: Map<number, string> }) {
   const [, setN] = useState(0);
+  const activeId = runner.state === "running" && !flashed ? lineToNode.get(runner.currentLine) : undefined;
   return (
     <div>
-      <WiringBench machine={machine} live={{ runner, realBoard, redraw: () => setN((n) => n + 1) }} />
+      <div className="live-bench">
+        <WiringBench machine={machine} live={{ runner, realBoard, redraw: () => setN((n) => n + 1) }} />
+        <div className="live-flow"><FlowChart machine={machine} activeId={activeId} /></div>
+      </div>
       <p className="muted tiny">
         Press the push buttons, drag knobs up or down (or scroll) and drag the sensor to change the temperature.
         {flashed ? " With a flashed program, LEDs and buttons show the real board; servo, motor and buzzer pictures follow the simulator, so use Real board link mode to see them move." : ""}
@@ -28,10 +33,9 @@ const KEY = "eda.pro.machine.v2";
 type View = "build" | "run";
 
 export function ProBuilder() {
-  const [machine, setMachineState] = useState<Machine>(() => cloneMachine(TEMPLATES[1].machine));
+  const [machine, setMachineState] = useState<Machine>(() => cloneMachine(TEMPLATES.find((t) => t.id === "button-led")!.machine));
   const [view, setView] = useState<View>("build");
   const [msg, setMsg] = useState("");
-  const [addKind, setAddKind] = useState<StepKind>("wait");
   const [dragOver, setDragOver] = useState(false);
 
   useEffect(() => {
@@ -41,7 +45,8 @@ export function ProBuilder() {
     setMachineState(m);
     try { localStorage.setItem(KEY, JSON.stringify({ v: KEY_VERSION, machine: m })); } catch { /* ignore */ }
   };
-  const code = useMemo(() => generateCode(machine), [machine]);
+  const gen = useMemo(() => generateCodeMap(machine), [machine]);
+  const code = gen.code;
   const problems = checkMachine(machine);
 
   const add = (k: ModuleKind, at?: { x: number; y: number }) => {
@@ -50,19 +55,6 @@ export function ProBuilder() {
   };
   const setMod = (id: string, patch: Partial<Module>) =>
     setMachine({ ...machine, modules: machine.modules.map((m) => (m.id === id ? { ...m, ...patch } : m)) });
-  const setStep = (i: number, s: Step) => setMachine({ ...machine, steps: machine.steps.map((x, j) => (j === i ? s : x)) });
-  const moveStep = (i: number, d: number) => {
-    const st = [...machine.steps]; const j = i + d;
-    if (j < 0 || j >= st.length) return;
-    [st[i], st[j]] = [st[j], st[i]]; setMachine({ ...machine, steps: st });
-  };
-  const has = (k: ModuleKind) => machine.modules.some((m) => m.kind === k);
-  const canAdd = (k: StepKind) => (STEP_KINDS.find((s) => s.k === k)!.needs ?? []).every(has);
-  const addStep = () => {
-    const s = newStep(machine, addKind);
-    if (!s) { setMsg(`Add the module this step needs first.`); return; }
-    setMsg(""); setMachine({ ...machine, steps: [...machine.steps, s] });
-  };
 
   return (
     <div className="pro">
@@ -135,27 +127,12 @@ export function ProBuilder() {
 
           <div className="pro-seq">
             <section>
-              <h2>2. Sequence</h2>
-              <ol className="pro-steps">
-                {machine.steps.map((s, i) => (
-                  <li key={i}>
-                    <StepEditor machine={machine} step={s} onChange={(x) => setStep(i, x)} />
-                    <span className="step-tools">
-                      <button className="chip" onClick={() => moveStep(i, -1)} disabled={i === 0} aria-label="Move up">↑</button>
-                      <button className="chip" onClick={() => moveStep(i, 1)} disabled={i === machine.steps.length - 1} aria-label="Move down">↓</button>
-                      <button className="chip" onClick={() => setMachine({ ...machine, steps: machine.steps.filter((_, j) => j !== i) })} aria-label="Delete step">✕</button>
-                    </span>
-                  </li>
-                ))}
-              </ol>
-              {machine.steps.length === 0 && <p className="muted small">No steps yet. Add parts, then add steps that use them.</p>}
-              <div className="pro-add">
-                <select value={addKind} onChange={(e) => setAddKind(e.target.value as StepKind)} aria-label="Step to add">
-                  {STEP_KINDS.map((s) => <option key={s.k} value={s.k} disabled={!canAdd(s.k)}>{s.label}{canAdd(s.k) ? "" : ` (needs a ${kindInfo(s.needs![0]).label.toLowerCase()})`}</option>)}
-                </select>
-                <button onClick={addStep}>+ Add step</button>
-              </div>
-              <label className="small block"><input type="checkbox" checked={machine.repeat} onChange={(e) => setMachine({ ...machine, repeat: e.target.checked })} /> Repeat the sequence forever</label>
+              <h2>2. Flowchart</h2>
+              <p className="small muted">
+                What the machine does, from Start. Press <b>+</b> on any arrow to add a box there: an action (switch an LED, wait, move a servo…)
+                or a question with Yes and No paths (is the button pressed?). Click the bottom box to choose between repeating and stopping.
+              </p>
+              <FlowChart machine={machine} onChange={setMachine} />
               {problems.length > 0 && <div className="note error small">{problems.map((p) => <div key={p}>{p}</div>)}</div>}
               <button className="primary" disabled={problems.length > 0} onClick={() => setView("run")}>Next: run it →</button>
             </section>
@@ -169,58 +146,12 @@ export function ProBuilder() {
           setCode={() => {}}
           readOnly
           flashName={(machine.name || "machine").toLowerCase().replace(/[^a-z0-9]+/g, "-")}
-          helper={{ goal: `Run the machine "${machine.name}": ${machine.steps.map((s) => describeStep(machine, s)).join("; ")}.` }}
+          helper={{ goal: `Run the machine "${machine.name}": ${allNodes(machine.flow).map((n) => (n.t === "do" ? describeStep(machine, n.step) : `if ${describeCond(machine, n.cond)}`)).join("; ")}.` }}
           toolbarExtra={<button onClick={() => setView("build")}>← Edit machine</button>}
-          aboveBoard={(r, mode) => <LiveBench machine={machine} runner={r} realBoard={mode.realBoard} flashed={mode.flashed} />}
-          side={<p className="small muted">This code was written by the builder from your parts and steps. Change the machine, not the code: go back with ← Edit machine.</p>}
+          aboveBoard={(r, mode) => <LiveBench machine={machine} runner={r} realBoard={mode.realBoard} flashed={mode.flashed} lineToNode={gen.lineToNode} />}
+          side={<p className="small muted">This code was written by the builder from your parts, wires and flowchart. Change the machine, not the code: go back with ← Edit machine.</p>}
         />
       )}
     </div>
   );
-}
-
-function StepEditor({ machine, step, onChange }: { machine: Machine; step: Step; onChange: (s: Step) => void }) {
-  const mods = (...kinds: ModuleKind[]) => machine.modules.filter((m) => kinds.includes(m.kind));
-  const pick = (kinds: ModuleKind[], value: string, set: (id: string) => void) => (
-    <select value={value} onChange={(e) => set(e.target.value)}>
-      {mods(...kinds).map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-    </select>
-  );
-  const num = (value: number, set: (v: number) => void, min: number, max: number, unit: string) => (
-    <span className="num"><input type="number" value={value} min={min} max={max} onChange={(e) => set(Math.max(min, Math.min(max, Number(e.target.value) || 0)))} /> {unit}</span>
-  );
-  const cmp = (value: ">" | "<", set: (v: ">" | "<") => void) => (
-    <select value={value} onChange={(e) => set(e.target.value as ">" | "<")}><option value=">">above</option><option value="<">below</option></select>
-  );
-  const s = step;
-  let body: React.ReactNode;
-  switch (s.k) {
-    case "led":
-      body = <>
-        <select value={s.action} onChange={(e) => onChange({ ...s, action: e.target.value as "on" | "off" | "toggle" })}>
-          <option value="on">Switch on</option><option value="off">Switch off</option><option value="toggle">Toggle</option>
-        </select>
-        {pick(["led"], s.mod, (mod) => onChange({ ...s, mod }))}
-      </>;
-      break;
-    case "wait": body = <>Wait {num(s.ms, (ms) => onChange({ ...s, ms }), 0, 60000, "ms")}</>; break;
-    case "waitButton":
-      body = <>Wait until {pick(["button"], s.mod, (mod) => onChange({ ...s, mod }))} is
-        <select value={s.state} onChange={(e) => onChange({ ...s, state: e.target.value as "pressed" | "released" })}><option value="pressed">pressed</option><option value="released">released</option></select></>;
-      break;
-    case "servo": body = <>Move {pick(["servo"], s.mod, (mod) => onChange({ ...s, mod }))} to {num(s.angle, (angle) => onChange({ ...s, angle }), 0, 180, "°")}</>; break;
-    case "motor": body = <>Run {pick(["motor"], s.mod, (mod) => onChange({ ...s, mod }))} at {num(s.speed, (speed) => onChange({ ...s, speed }), 0, 100, "%")}</>; break;
-    case "buzzer": body = <>Play {pick(["buzzer"], s.mod, (mod) => onChange({ ...s, mod }))} at {num(s.hz, (hz) => onChange({ ...s, hz }), 0, 10000, "Hz (0 = silent)")}</>; break;
-    case "follow":
-      body = <>{pick(["servo", "motor", "led"], s.mod, (mod) => onChange({ ...s, mod }))} follows {pick(["knob"], s.knob, (knob) => onChange({ ...s, knob }))}
-        for {num(s.ms, (ms) => onChange({ ...s, ms }), 0, 600000, "ms (0 = read once)")}</>;
-      break;
-    case "waitKnob":
-      body = <>Wait until {pick(["knob"], s.mod, (mod) => onChange({ ...s, mod }))} is {cmp(s.cmp, (c) => onChange({ ...s, cmp: c }))} {num(s.value, (value) => onChange({ ...s, value }), 0, 100, "%")}</>;
-      break;
-    case "waitTemp":
-      body = <>Wait until {pick(["temp"], s.mod, (mod) => onChange({ ...s, mod }))} reads {cmp(s.cmp, (c) => onChange({ ...s, cmp: c }))} {num(s.value, (value) => onChange({ ...s, value }), -10, 50, "°C")}</>;
-      break;
-  }
-  return <span className="step-body" title={describeStep(machine, s)}>{body}</span>;
 }

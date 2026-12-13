@@ -1,4 +1,4 @@
-// Pro level: a machine is a set of modules wired to pins plus a sequence of steps.
+// Pro level: a machine is a set of modules wired to pins plus a flowchart of actions and decisions.
 // generateCode() turns it into a readable register-level C program that the simulator runs
 // and the flash compiler builds, so the same machine works in the browser and on the board.
 
@@ -31,11 +31,23 @@ export type Step =
   | { k: "waitKnob"; mod: string; cmp: Cmp; value: number }
   | { k: "waitTemp"; mod: string; cmp: Cmp; value: number };
 
+/** A yes/no question in the flowchart. */
+export type Cond =
+  | { c: "button"; mod: string; state: "pressed" | "released" }
+  | { c: "knob"; mod: string; cmp: Cmp; value: number }
+  | { c: "temp"; mod: string; cmp: Cmp; value: number };
+
+/** A flowchart box: an action, or a decision with a Yes and a No branch. */
+export type FlowNode =
+  | { id: string; t: "do"; step: Step }
+  | { id: string; t: "if"; cond: Cond; yes: FlowNode[]; no: FlowNode[] };
+
 export interface Machine {
   name: string;
   modules: Module[];
   wires: Wire[];
-  steps: Step[];
+  /** The flowchart from Start, top to bottom. */
+  flow: FlowNode[];
   repeat: boolean;
 }
 
@@ -209,12 +221,51 @@ export function addModule(machine: Machine, kind: ModuleKind, at?: { x: number; 
   return { ...machine, modules: [...machine.modules, { id: newId(kind), kind, name, pin: "", ...pos }] };
 }
 
+const usesMod = (st: Step, id: string) => ("mod" in st && st.mod === id) || (st.k === "follow" && st.knob === id);
+function pruneFlow(nodes: FlowNode[], id: string): FlowNode[] {
+  return nodes.flatMap((n): FlowNode[] => {
+    if (n.t === "do") return usesMod(n.step, id) ? [] : [n];
+    if (n.cond.mod === id) return [];
+    return [{ ...n, yes: pruneFlow(n.yes, id), no: pruneFlow(n.no, id) }];
+  });
+}
+
+/** Every node in the flowchart, depth first. */
+export function allNodes(nodes: FlowNode[]): FlowNode[] {
+  return nodes.flatMap((n) => (n.t === "if" ? [n, ...allNodes(n.yes), ...allNodes(n.no)] : [n]));
+}
+
+export const newNodeId = () => `n${Date.now().toString(36)}${(seq++).toString(36)}`;
+
+export const COND_KINDS: { c: Cond["c"]; label: string; needs: ModuleKind }[] = [
+  { c: "button", label: "Is a button pressed?", needs: "button" },
+  { c: "knob", label: "Is a knob above/below…?", needs: "knob" },
+  { c: "temp", label: "Is it warmer/colder than…?", needs: "temp" },
+];
+
+export function newCond(machine: Machine, c: Cond["c"]): Cond | null {
+  const first = (kind: ModuleKind) => machine.modules.find((m) => m.kind === kind)?.id;
+  if (c === "button") { const mod = first("button"); return mod ? { c, mod, state: "pressed" } : null; }
+  if (c === "knob") { const mod = first("knob"); return mod ? { c, mod, cmp: ">", value: 50 } : null; }
+  const mod = first("temp"); return mod ? { c, mod, cmp: ">", value: 30 } : null;
+}
+
+export function describeCond(machine: Machine, c: Cond): string {
+  const n = machine.modules.find((m) => m.id === c.mod)?.name ?? "?";
+  if (c.c === "button") return `${n} ${c.state}?`;
+  if (c.c === "knob") return `${n} ${c.cmp === ">" ? "above" : "below"} ${c.value} %?`;
+  return `${n} ${c.cmp === ">" ? "above" : "below"} ${c.value} °C?`;
+}
+
+/** Turn a list of steps into a straight flowchart. */
+export const stepsToFlow = (steps: Step[]): FlowNode[] => steps.map((step) => ({ id: newNodeId(), t: "do", step }));
+
 export function removeModule(machine: Machine, id: string): Machine {
   return {
     ...machine,
     modules: machine.modules.filter((m) => m.id !== id),
     wires: machine.wires.filter((w) => w.mod !== id),
-    steps: machine.steps.filter((s) => !("mod" in s && s.mod === id) && !(s.k === "follow" && s.knob === id)),
+    flow: pruneFlow(machine.flow, id),
   };
 }
 
@@ -276,12 +327,13 @@ export function describeStep(machine: Machine, s: Step): string {
 /** Problems that stop the machine from being built. */
 export function checkMachine(machine: Machine): string[] {
   const out: string[] = [];
-  if (!machine.steps.length) out.push("Add at least one step to the sequence.");
+  if (!machine.flow.length) out.push("Add at least one box to the flowchart.");
   const ids = new Set(machine.modules.map((m) => m.id));
-  machine.steps.forEach((s, i) => {
-    if ("mod" in s && !ids.has(s.mod)) out.push(`Step ${i + 1} uses a module that was removed.`);
-    if (s.k === "follow" && !ids.has(s.knob)) out.push(`Step ${i + 1} follows a knob that was removed.`);
-  });
+  for (const n of allNodes(machine.flow)) {
+    if (n.t === "do" && "mod" in n.step && !ids.has(n.step.mod)) out.push(`"${describeStep(machine, n.step)}" uses a part that was removed.`);
+    if (n.t === "do" && n.step.k === "follow" && !ids.has(n.step.knob)) out.push("A Follow box uses a knob that was removed.");
+    if (n.t === "if" && !ids.has(n.cond.mod)) out.push("A decision uses a part that was removed.");
+  }
   for (const m of machine.modules) {
     for (const t of TERMINALS[m.kind]) {
       const w = machine.wires.find((x) => x.mod === m.id && x.term === t.id);
@@ -289,9 +341,10 @@ export function checkMachine(machine: Machine): string[] {
       else { const p = wireProblem(machine, m, t, w.pin); if (p) out.push(p); }
     }
   }
-  const hasWaitOrBlock = machine.steps.some((s) => s.k === "wait" || s.k.startsWith("wait") || (s.k === "follow" && s.ms > 0));
-  if (machine.repeat && !hasWaitOrBlock && machine.steps.some((s) => s.k === "led" && s.action === "toggle")) {
-    out.push("The sequence repeats with no wait, so a toggling LED would flicker too fast to see. Add a Wait step.");
+  const steps = allNodes(machine.flow).flatMap((n) => (n.t === "do" ? [n.step] : []));
+  const hasWaitOrBlock = steps.some((s) => s.k.startsWith("wait") || (s.k === "follow" && s.ms > 0));
+  if (machine.repeat && !hasWaitOrBlock && steps.some((s) => s.k === "led" && s.action === "toggle")) {
+    out.push("The flowchart repeats with no wait, so a toggling LED would flicker too fast to see. Add a Wait box.");
   }
   return out;
 }
@@ -309,17 +362,22 @@ const bit = (pin: string) => Number(pin.slice(2));
 
 /** Generate the C program for a machine. Every line is plain register code with a comment. */
 export function generateCode(machine: Machine): string {
+  return generateCodeMap(machine).code;
+}
+
+/** The program, and which flowchart box each line of it belongs to (to light up the running box). */
+export function generateCodeMap(machine: Machine): { code: string; lineToNode: Map<number, string> } {
+  const lineToNode = new Map<number, string>();
   const L: string[] = [];
   const out = (s = "") => L.push(s);
   const mods = machine.modules;
   const of = (k: ModuleKind) => mods.filter((m) => m.kind === k);
-  const usedIds = new Set<string>();
-  for (const s of machine.steps) { if ("mod" in s) usedIds.add(s.mod); if (s.k === "follow") usedIds.add(s.knob); }
   const leds = of("led"), servos = of("servo"), motors = of("motor"), buzzers = of("buzzer"), knobs = of("knob");
   const buttons = of("button"), temp = of("temp")[0];
   const pwm = [...servos, ...motors, ...buzzers];
   const tims = [...new Set(pwm.map((m) => PWM_PIN[m.pin].tim))].sort();
 
+  const ccr = (m: Module) => `${PWM_PIN[m.pin].tim}->CCR${PWM_PIN[m.pin].ch}`;
   out(`// ${machine.name || "My machine"}`);
   out("// Generated by the Pro machine builder. Every line below is plain register code:");
   out("// open the Registers tab while it runs to see each write land.");
@@ -329,12 +387,35 @@ export function generateCode(machine: Machine): string {
   out('#include "stm32f7xx.h"');
   out();
 
+  // Every part gets a name, so the code reads like the flowchart.
+  const NAME = new Map<string, string>();
+  const taken = new Set<string>();
+  for (const m of mods) {
+    let n = cIdent(m.name).toUpperCase();
+    while (taken.has(n)) n = `${n}_2`;
+    taken.add(n); NAME.set(m.id, n);
+  }
+  const N = (m: Module) => NAME.get(m.id)!;
+  if (mods.some((m) => m.pin)) {
+    out("// Part names: change a pin here and the whole program follows.");
+    for (const m of mods.filter((x) => x.pin)) {
+      if (m.kind === "led" || m.kind === "button") {
+        out(`#define ${N(m)}_PORT GPIO${port(m.pin)}`);
+        out(`#define ${N(m)}_PIN  ${bit(m.pin)}      // ${m.name} on ${pinLabel(m)}`);
+      } else if (PWM_PIN[m.pin]) {
+        out(`#define ${N(m)}_PWM  ${ccr(m)}   // ${m.name}: its PWM compare register`);
+        if (m.kind === "buzzer") out(`#define ${N(m)}_TIMER ${PWM_PIN[m.pin].tim}`);
+      } else if (m.kind === "knob") {
+        out(`#define ${N(m)}_CH   ${KNOB_CH[m.pin].ch}      // ${m.name}: ADC channel of ${KNOB_CH[m.pin].header}`);
+      }
+    }
+    out();
+  }
+
   // ---- helpers ----
-  const ccr = (m: Module) => `${PWM_PIN[m.pin].tim}->CCR${PWM_PIN[m.pin].ch}`;
   if (servos.length) {
     out("// Servo: the timer counts in 1 µs steps, so CCR is the pulse width in µs.");
     out("// 1000 µs = 0°, 2000 µs = 180°.");
-    for (const m of servos) out(`#define ${cIdent(m.name).toUpperCase()}_CCR ${ccr(m)}`);
     out();
   }
   if (knobs.length) {
@@ -450,88 +531,107 @@ export function generateCode(machine: Machine): string {
     out("  I2C1->CR1 |= 1;               // PE");
   }
 
-  // ---- the sequence ----
+  // ---- the flowchart ----
   out();
-  out(machine.repeat ? "  // 3. The sequence, repeated forever." : "  // 3. The sequence, once.");
-  const ind = machine.repeat ? "    " : "  ";
+  out(machine.repeat ? "  // 3. The flowchart, from Start, repeated forever." : "  // 3. The flowchart, from Start, once.");
   if (machine.repeat) out("  while (1) {");
-  machine.steps.forEach((s, i) => {
+  let tmp = 0;
+  const cond = (c: Cond): string => {
+    const m = mods.find((x) => x.id === c.mod);
+    if (!m || !m.pin) return "0";
+    if (c.c === "button") return c.state === "pressed" ? `!(${N(m)}_PORT->IDR & (1 << ${N(m)}_PIN))` : `(${N(m)}_PORT->IDR & (1 << ${N(m)}_PIN))`;
+    if (c.c === "knob") return `knob_read(${N(m)}_CH) ${c.cmp} ${Math.round(c.value)}`;
+    return `temp_read() ${c.cmp} ${Math.round(c.value)}`;
+  };
+  const emit = (nodes: FlowNode[], ind: string) => {
     const say = (line: string) => out(`${ind}${line}`);
-    say(`// Step ${i + 1}: ${describeStep(machine, s)}`);
-    const m = "mod" in s ? mods.find((x) => x.id === s.mod) : undefined;
-    if (!m && s.k !== "wait") { say("// (module missing: step skipped)"); return; }
-    switch (s.k) {
-      case "led": {
-        const p = port(m!.pin), b = bit(m!.pin);
-        if (s.action === "on") say(`GPIO${p}->BSRR = (1 << ${b});          // set`);
-        else if (s.action === "off") say(`GPIO${p}->BSRR = (1 << ${b + 16});         // reset`);
-        else say(`GPIO${p}->ODR ^= (1 << ${b});`);
-        break;
+    for (const node of nodes) {
+      const mark = (from: number) => { for (let l = from + 1; l <= L.length; l++) lineToNode.set(l, node.id); };
+      if (node.t === "if") {
+        const from = L.length;
+        say(`// Decision: ${describeCond(machine, node.cond)}`);
+        say(`if (${cond(node.cond)}) {   // ${node.cond.c === "button" ? "a pressed button reads 0" : "yes"}`);
+        mark(from);
+        emit(node.yes, ind + "  ");
+        if (node.no.length) { say("} else {"); emit(node.no, ind + "  "); }
+        say("}");
+        continue;
       }
-      case "wait": say(`HAL_Delay(${Math.max(0, Math.round(s.ms))});`); break;
-      case "waitButton": {
-        const p = port(m!.pin), b = bit(m!.pin);
-        say(s.state === "pressed" ? `while (GPIO${p}->IDR & (1 << ${b})) { }      // until it reads 0 (pressed)` : `while (!(GPIO${p}->IDR & (1 << ${b}))) { }   // until it reads 1 (released)`);
-        say("HAL_Delay(20);   // let the contacts stop bouncing");
-        break;
-      }
-      case "servo": {
-        const a = Math.max(0, Math.min(180, Math.round(s.angle)));
-        say(`${ccr(m!)} = ${1000 + Math.round((a * 1000) / 180)};          // ${a}° = ${1000 + Math.round((a * 1000) / 180)} µs pulse`);
-        break;
-      }
-      case "motor": {
-        const v = Math.max(0, Math.min(100, Math.round(s.speed)));
-        say(`${ccr(m!)} = ${v * 10};          // ${v} % of 1000`);
-        break;
-      }
-      case "buzzer": {
-        const t = PWM_PIN[m!.pin].tim;
-        if (s.hz > 0) {
-          const arr = Math.max(1, Math.round(1e6 / s.hz) - 1);
-          say(`${t}->ARR = ${arr};          // 1 MHz / ${arr + 1} = ${s.hz} Hz`);
-          say(`${ccr(m!)} = ${Math.floor((arr + 1) / 2)};          // half the period: a square wave`);
-        } else say(`${ccr(m!)} = 0;          // silent`);
-        break;
-      }
-      case "follow": {
-        const k = mods.find((x) => x.id === s.knob);
-        if (!k) { say("// (knob missing: step skipped)"); break; }
-        const read = `knob_read(${KNOB_CH[k.pin].ch})`;
-        const apply = (pct: string) =>
-          m!.kind === "servo" ? `${ccr(m!)} = 1000 + ${pct} * 10;   // 0..100 % = 0..180°`
-          : m!.kind === "motor" ? `${ccr(m!)} = ${pct} * 10;          // 0..100 % speed`
-          : `if (${pct} > 50) GPIO${port(m!.pin)}->BSRR = (1 << ${bit(m!.pin)}); else GPIO${port(m!.pin)}->BSRR = (1 << ${bit(m!.pin) + 16});   // on above half`;
-        if (s.ms > 0) {
-          say(`uint32_t until${i + 1} = HAL_GetTick() + ${s.ms};`);
-          say(`while (HAL_GetTick() < until${i + 1}) {`);
-          say(`  int pct = ${read};`);
-          say(`  ${apply("pct")}`);
-          say("  HAL_Delay(10);");
-          say("}");
-        } else {
-          say(`int pct${i + 1} = ${read};`);
-          say(apply(`pct${i + 1}`));
+      const s = node.step;
+      const from = L.length;
+      say(`// ${describeStep(machine, s)}`);
+      const m = "mod" in s ? mods.find((x) => x.id === s.mod) : undefined;
+      if ((!m || !m.pin) && s.k !== "wait") { say("// (part missing or not wired: skipped)"); mark(from); continue; }
+      switch (s.k) {
+        case "led":
+          if (s.action === "on") say(`${N(m!)}_PORT->BSRR = (1 << ${N(m!)}_PIN);          // set: on`);
+          else if (s.action === "off") say(`${N(m!)}_PORT->BSRR = (1 << (${N(m!)}_PIN + 16));   // reset: off`);
+          else say(`${N(m!)}_PORT->ODR ^= (1 << ${N(m!)}_PIN);           // flip`);
+          break;
+        case "wait": say(`HAL_Delay(${Math.max(0, Math.round(s.ms))});`); break;
+        case "waitButton":
+          say(s.state === "pressed" ? `while (${N(m!)}_PORT->IDR & (1 << ${N(m!)}_PIN)) { }      // until it reads 0 (pressed)` : `while (!(${N(m!)}_PORT->IDR & (1 << ${N(m!)}_PIN))) { }   // until it reads 1 (released)`);
+          say("HAL_Delay(20);   // let the contacts stop bouncing");
+          break;
+        case "servo": {
+          const a = Math.max(0, Math.min(180, Math.round(s.angle)));
+          say(`${N(m!)}_PWM = ${1000 + Math.round((a * 1000) / 180)};          // ${a}° = ${1000 + Math.round((a * 1000) / 180)} µs pulse`);
+          break;
         }
-        break;
+        case "motor": {
+          const v = Math.max(0, Math.min(100, Math.round(s.speed)));
+          say(`${N(m!)}_PWM = ${v * 10};          // ${v} % of 1000`);
+          break;
+        }
+        case "buzzer":
+          if (s.hz > 0) {
+            const arr = Math.max(1, Math.round(1e6 / s.hz) - 1);
+            say(`${N(m!)}_TIMER->ARR = ${arr};          // 1 MHz / ${arr + 1} = ${s.hz} Hz`);
+            say(`${N(m!)}_PWM = ${Math.floor((arr + 1) / 2)};          // half the period: a square wave`);
+          } else say(`${N(m!)}_PWM = 0;          // silent`);
+          break;
+        case "follow": {
+          const k = mods.find((x) => x.id === s.knob);
+          if (!k || !k.pin) { say("// (knob missing: skipped)"); break; }
+          const read = `knob_read(${N(k)}_CH)`;
+          const apply = (pct: string) =>
+            m!.kind === "servo" ? `${N(m!)}_PWM = 1000 + ${pct} * 10;   // 0..100 % = 0..180°`
+            : m!.kind === "motor" ? `${N(m!)}_PWM = ${pct} * 10;          // 0..100 % speed`
+            : `if (${pct} > 50) ${N(m!)}_PORT->BSRR = (1 << ${N(m!)}_PIN); else ${N(m!)}_PORT->BSRR = (1 << (${N(m!)}_PIN + 16));   // on above half`;
+          tmp++;
+          if (s.ms > 0) {
+            say(`uint32_t until${tmp} = HAL_GetTick() + ${s.ms};`);
+            say(`while (HAL_GetTick() < until${tmp}) {`);
+            say(`  int pct = ${read};`);
+            say(`  ${apply("pct")}`);
+            say("  HAL_Delay(10);");
+            say("}");
+          } else {
+            say(`int pct${tmp} = ${read};`);
+            say(apply(`pct${tmp}`));
+          }
+          break;
+        }
+        case "waitKnob": say(`while (!(knob_read(${N(m!)}_CH) ${s.cmp} ${Math.round(s.value)})) { HAL_Delay(10); }`); break;
+        case "waitTemp": say(`while (!(temp_read() ${s.cmp} ${Math.round(s.value)})) { HAL_Delay(100); }`); break;
       }
-      case "waitKnob": say(`while (!(knob_read(${KNOB_CH[m!.pin].ch}) ${s.cmp} ${Math.round(s.value)})) { HAL_Delay(10); }`); break;
-      case "waitTemp": say(`while (!(temp_read() ${s.cmp} ${Math.round(s.value)})) { HAL_Delay(100); }`); break;
+      mark(from);
     }
-  });
+  };
+  emit(machine.flow, machine.repeat ? "    " : "  ");
   if (machine.repeat) out("  }");
   else out("  while (1) { }   // done: stay here");
   out("}");
-  void usedIds;
-  return L.join("\n") + "\n";
+  return { code: L.join("\n") + "\n", lineToNode };
 }
 
 // ---------------------------------------------------------------------------------------------
 // Ready-made machines
 
 /** A template: parts with their signal pins, wired up including power and GND. */
-function tpl(name: string, parts: [string, ModuleKind, string, string, number, number][], steps: Step[], repeat = true): Machine {
-  let m: Machine = { name, modules: parts.map(([id, kind, n, , x, y]) => ({ id, kind, name: n, pin: "", x, y })), wires: [], steps, repeat };
+function tpl(name: string, parts: [string, ModuleKind, string, string, number, number][], steps: Step[] | FlowNode[], repeat = true): Machine {
+  const flow = (steps as (Step | FlowNode)[]).map((x) => ("t" in x ? x : { id: newNodeId(), t: "do" as const, step: x }));
+  let m: Machine = { name, modules: parts.map(([id, kind, n, , x, y]) => ({ id, kind, name: n, pin: "", x, y })), wires: [], flow, repeat };
   for (const [id, kind, , pin] of parts) {
     if (kind === "temp") { m = setWire(m, id, "scl", "PB8"); m = setWire(m, id, "sda", "PB9"); }
     else m = setWire(m, id, "sig", pin);
@@ -543,7 +643,17 @@ function tpl(name: string, parts: [string, ModuleKind, string, string, number, n
 export const TEMPLATES: { id: string; title: string; text: string; machine: Machine }[] = [
   {
     id: "blank", title: "Blank", text: "Start from nothing.",
-    machine: { name: "My machine", modules: [], wires: [], steps: [], repeat: true },
+    machine: { name: "My machine", modules: [], wires: [], flow: [], repeat: true },
+  },
+  {
+    id: "button-led", title: "Button lights an LED", text: "Start → is the button pressed? Yes: LED on. No: LED off. Then back to Start.",
+    machine: tpl("Button lights an LED", [
+      ["b", "button", "Button", "PF13", 460, 80], ["l", "led", "Red LED", "PF12", 700, 60],
+    ], [
+      { id: "d1", t: "if", cond: { c: "button", mod: "b", state: "pressed" },
+        yes: [{ id: "y1", t: "do", step: { k: "led", mod: "l", action: "on" } }],
+        no: [{ id: "n1", t: "do", step: { k: "led", mod: "l", action: "off" } }] },
+    ]),
   },
   {
     id: "traffic", title: "Traffic light", text: "Three LEDs: green, then blue as amber, then red, on a timer.",
