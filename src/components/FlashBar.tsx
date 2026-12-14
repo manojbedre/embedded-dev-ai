@@ -1,5 +1,5 @@
 "use client";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { CompileError } from "@/sim/parser";
 import { compileForFlash } from "@/flash/compile";
 import { canFlashDirectly, downloadBin, flashToBoard } from "@/flash/flasher";
@@ -18,6 +18,9 @@ export function FlashBar({ source, name, mapLine, runLabel }: {
   const [msg, setMsg] = useState<Msg>(null);
   const [busy, setBusy] = useState(false);
   const file = `${name}.bin`;
+  // Only known in the browser: decide after the first render so the server HTML matches.
+  const [direct, setDirect] = useState(false);
+  useEffect(() => setDirect(canFlashDirectly()), []);
 
   const build = () => {
     try {
@@ -83,7 +86,7 @@ export function FlashBar({ source, name, mapLine, runLabel }: {
         {runLabel ?? "⚡ Flash to board"}
       </button>
       <button className="chip" onClick={download}>Download .bin</button>
-      {canFlashDirectly() && <button className="chip" disabled={busy} onClick={() => flash(true)} title="Pick the board's drive again">Change drive</button>}
+      {direct && <button className="chip" disabled={busy} onClick={() => flash(true)} title="Pick the board's drive again">Change drive</button>}
       {msg && <div className={`note small ${msg.kind === "err" ? "err" : msg.kind === "warn" ? "warn" : ""}`}>{msg.text}</div>}
     </div>
   );
