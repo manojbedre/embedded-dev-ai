@@ -59,6 +59,16 @@ export default function Home() {
           ))}
         </div>
       </section>
+      <section>
+        <h2>Embedded Linux</h2>
+        <div className="levels">
+          <div className="level">
+            <div className="level-top"><h3>Basic Linux</h3><span className="badge ok">New</span></div>
+            <p>Learn the terminal from zero in a practice Linux that runs in your browser: files, searching logs, permissions, processes, and finally an LED and a button driven through /sys.</p>
+            <p><Link href="/linux/">Start the Linux lessons →</Link></p>
+          </div>
+        </div>
+      </section>
     </div>
   );
 }

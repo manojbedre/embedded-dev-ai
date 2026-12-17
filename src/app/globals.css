@@ -359,3 +359,38 @@ button.fl-end { cursor: pointer; }
 button.big { font-size: 15px; padding: 8px 16px; }
 .crash { max-width: 760px; margin: 40px auto; padding: 20px; border: 1px solid #7f1d1d; border-radius: 12px; background: #1c0f12; }
 .crash pre { white-space: pre-wrap; background: #0b1220; padding: 10px; border-radius: 8px; overflow-x: auto; }
+
+/* ---------- Linux lessons ---------- */
+.lx-theory { max-width: 860px; }
+.lx-terms { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin: 0 0 1.5em; }
+.lx-terms > div { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.lx-terms dt { color: var(--accent); font-weight: 600; margin-bottom: 4px; }
+.lx-terms dd { margin: 0; }
+.lx-concept { margin: 1.5em 0; }
+.lx-example { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; margin-top: 8px; }
+.lx-example pre { margin: 4px 0 10px; padding: 8px 10px; border-radius: 6px; background: #05080f; white-space: pre-wrap; }
+.lx-ex-cmd { color: #a5f3fc; }
+.lx-ex-out { color: #d1d5db; }
+.lx-mistakes li { margin-bottom: 6px; }
+.lx-practice { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; align-items: start; }
+@media (max-width: 900px) { .lx-practice { grid-template-columns: 1fr; } }
+.lx-term { background: #05080f; border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; height: 560px; overflow-y: auto; font-family: var(--mono); font-size: 14px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; cursor: text; }
+.lx-out { color: #d1d5db; }
+.lx-err { color: #fca5a5; }
+.lx-cmd { color: #e5e7eb; }
+.lx-line { display: flex; align-items: baseline; }
+.lx-prompt { color: #4ade80; white-space: pre; }
+.lx-input { flex: 1; min-width: 0; background: transparent; border: 0; outline: none; color: #fff; font: inherit; padding: 0; caret-color: #4ade80; }
+.lx-side { display: flex; flex-direction: column; gap: 12px; }
+.lx-side .check { display: flex; gap: 8px; align-items: flex-start; }
+.lx-current { border-color: var(--accent) !important; }
+.lx-hint { margin-top: 4px; }
+.lx-hint code { background: #05080f; padding: 2px 6px; border-radius: 4px; color: #a5f3fc; }
+button.link { background: none; border: 0; color: var(--accent); padding: 0; cursor: pointer; font: inherit; font-size: 0.85rem; }
+button.link:hover { text-decoration: underline; }
+.lx-gpio { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+.lx-gpio-row { display: flex; gap: 14px; align-items: center; margin-top: 10px; }
+.lx-btn { width: 60px; height: 60px; border-radius: 8px; background: #2b2f36; border: 2px solid #4b5563; display: grid; place-items: center; cursor: pointer; touch-action: none; flex: none; }
+.lx-btn span { width: 30px; height: 30px; border-radius: 50%; background: #111; box-shadow: 0 3px 0 #000; transition: transform .05s; }
+.lx-btn.held span { transform: translateY(3px); box-shadow: 0 0 0 #000; background: #1f2937; }
+.lx-keys { padding: 0 2px; }

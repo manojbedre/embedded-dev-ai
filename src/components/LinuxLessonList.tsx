@@ -1,0 +1,34 @@
+"use client";
+import Link from "next/link";
+import { LINUX_LESSONS } from "@/linux/lessons";
+import { useProgress } from "@/lib/progress";
+
+export function LinuxLessonList() {
+  const progress = useProgress();
+  const done = LINUX_LESSONS.filter((l) => progress[`linux/${l.slug}`]?.done).length;
+  return (
+    <>
+      <div className="progress-bar"><div style={{ width: `${(done / LINUX_LESSONS.length) * 100}%` }} /></div>
+      <p className="small muted">{done} of {LINUX_LESSONS.length} lessons complete. Progress is saved in this browser.</p>
+      <ol className="lesson-list">
+        {LINUX_LESSONS.map((l) => {
+          const p = progress[`linux/${l.slug}`];
+          return (
+            <li key={l.slug} className={p?.done ? "done" : ""}>
+              <Link href={`/linux/${l.slug}/`}>
+                <div className="ll-top">
+                  <span className="badge">Basic Linux</span>
+                  <span className="small muted">{l.tasks.length} tasks</span>
+                  {l.hardware && <span className="badge">LED + button</span>}
+                  {p?.done && <span className="badge ok">Complete</span>}
+                </div>
+                <h3>{l.title}</h3>
+                <p className="muted">{l.goal}</p>
+              </Link>
+            </li>
+          );
+        })}
+      </ol>
+    </>
+  );
+}

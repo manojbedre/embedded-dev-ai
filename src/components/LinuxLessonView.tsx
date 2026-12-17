@@ -1,0 +1,150 @@
+"use client";
+import Link from "next/link";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Shell } from "@/linux/shell";
+import { LINUX_LESSONS, linuxLessonBySlug } from "@/linux/lessons";
+import { loadProgress, saveLesson } from "@/lib/progress";
+import { LinuxTerminal } from "./LinuxTerminal";
+
+/** The LED on GPIO 17 and the button on GPIO 27, as the simulated board sees them. */
+function GpioPanel({ shell, tick }: { shell: Shell; tick: number }) {
+  const on = shell.sys.ledOn();
+  const [held, setHeld] = useState(false);
+  const press = (p: boolean) => { setHeld(p); shell.sys.setButton(p); };
+  void tick;
+  return (
+    <div className="lx-gpio">
+      <h3>Board</h3>
+      <div className="lx-gpio-row">
+        <svg viewBox="0 0 60 70" width="60" height="70" aria-label={on ? "LED on" : "LED off"}>
+          {on && <circle cx="30" cy="26" r="24" fill="#22c55e" opacity="0.25" />}
+          <path d="M18 40 V24 a12 12 0 0 1 24 0 V40 Z" fill={on ? "#4ade80" : "#1e3a2a"} stroke="#3f6b52" />
+          <rect x="15" y="40" width="30" height="5" fill="#2a3b33" />
+          <line x1="24" y1="45" x2="24" y2="68" stroke="#9aa" strokeWidth="2" />
+          <line x1="36" y1="45" x2="36" y2="62" stroke="#9aa" strokeWidth="2" />
+        </svg>
+        <div><b>LED</b> on GPIO 17<div className="small muted">{on ? "ON" : "off"}</div></div>
+      </div>
+      <div className="lx-gpio-row">
+        <button
+          className={held ? "lx-btn held" : "lx-btn"}
+          onPointerDown={(e) => { e.currentTarget.setPointerCapture(e.pointerId); press(true); }}
+          onPointerUp={() => press(false)}
+          onPointerCancel={() => press(false)}
+          aria-pressed={held}
+        >
+          <span />
+        </button>
+        <div><b>Button</b> on GPIO 27<div className="small muted">{held ? "held: reads 0" : "released: reads 1"}</div><div className="small muted">Hold it, then read the value in the terminal.</div></div>
+      </div>
+    </div>
+  );
+}
+
+export function LinuxLessonView({ slug }: { slug: string }) {
+  const lesson = linuxLessonBySlug(slug)!;
+  const idx = LINUX_LESSONS.indexOf(lesson);
+  const shell = useMemo(() => new Shell(), []);
+  const [view, setView] = useState<"learn" | "practice">("learn");
+  const [tick, setTick] = useState(0);
+  const [shown, setShown] = useState<Set<number>>(new Set());
+  const typeRef = useRef<((cmd: string) => void) | null>(null);
+  const key = `linux/${slug}`;
+  const [wasDone, setWasDone] = useState(false);
+
+  useEffect(() => { setWasDone(!!loadProgress()[key]?.done); }, [key]);
+  useEffect(() => {
+    shell.sys.onChange = () => setTick((t) => t + 1);
+    return () => { shell.sys.onChange = null; };
+  }, [shell]);
+
+  const status = lesson.tasks.map((t) => t.done(shell));
+  const count = status.filter(Boolean).length;
+  const allDone = count === lesson.tasks.length;
+  const next = status.findIndex((s) => !s);
+
+  useEffect(() => {
+    if (allDone && !wasDone) { saveLesson(key, { done: true }); setWasDone(true); }
+  }, [allDone, wasDone, key]);
+
+  return (
+    <div className="lesson">
+      <div className="lesson-head">
+        <div className="crumbs small muted"><Link href="/linux/">Linux</Link> / Basic Linux</div>
+        <h1>{lesson.title}</h1>
+        <p className="lead">{lesson.goal}</p>
+        <div className="view-tabs">
+          <button className={view === "learn" ? "tab active" : "tab"} onClick={() => setView("learn")}>1. Understand it</button>
+          <button className={view === "practice" ? "tab active" : "tab"} onClick={() => setView("practice")}>2. Try it in the terminal</button>
+        </div>
+      </div>
+
+      {view === "learn" && (
+        <div className="lx-theory">
+          <div className="callout"><b>Why you need this:</b> {lesson.why}</div>
+          <h2>New words</h2>
+          <dl className="lx-terms">
+            {lesson.terms.map((t) => (
+              <div key={t.term}><dt className="mono">{t.term}</dt><dd>{t.meaning}</dd></div>
+            ))}
+          </dl>
+          {lesson.concepts.map((c, i) => (
+            <section key={i} className="lx-concept">
+              <h2>{i + 1}. {c.title}</h2>
+              {c.body.map((p, j) => <p key={j}>{p}</p>)}
+              {c.example && (
+                <div className="lx-example">
+                  <div className="small muted">You type</div>
+                  <pre className="lx-ex-cmd">{c.example.cmd.split("\n").map((l) => "$ " + l).join("\n")}</pre>
+                  <div className="small muted">You see</div>
+                  <pre className="lx-ex-out">{c.example.out}</pre>
+                  <p className="small">{c.example.note}</p>
+                </div>
+              )}
+            </section>
+          ))}
+          <h2>Common mistakes</h2>
+          <ul className="lx-mistakes">{lesson.mistakes.map((m, i) => <li key={i}>{m}</li>)}</ul>
+          <div className="lesson-nav"><button className="primary" onClick={() => setView("practice")}>Next: try it in the terminal →</button></div>
+        </div>
+      )}
+
+      {view === "practice" && (
+        <div className="lx-practice">
+          <LinuxTerminal shell={shell} onRan={() => setTick((t) => t + 1)} typeRef={typeRef} />
+          <div className="lx-side">
+            <div className="checks">
+              <h3>Tasks {allDone && <span className="badge ok">Lesson complete</span>}</h3>
+              <p className="small muted">{count} of {lesson.tasks.length} done. Each one ticks itself when you do it.</p>
+              {lesson.tasks.map((t, i) => (
+                <div key={i} className={status[i] ? "check ok" : i === next ? "check lx-current" : "check"}>
+                  <span>{status[i] ? "✓" : "○"}</span>
+                  <div>
+                    {t.text}
+                    {!status[i] && (
+                      shown.has(i)
+                        ? <div className="lx-hint"><code>{t.hint}</code> {!t.hint.includes("<") && !t.hint.includes("then") && <button className="link" onClick={() => typeRef.current?.(t.hint)}>Type it for me</button>}</div>
+                        : <div><button className="link" onClick={() => setShown(new Set(shown).add(i))}>Show me</button></div>
+                    )}
+                  </div>
+                </div>
+              ))}
+              {allDone && idx < LINUX_LESSONS.length - 1 && (
+                <p className="small"><b>Well done.</b> Next: <Link href={`/linux/${LINUX_LESSONS[idx + 1].slug}/`}>{LINUX_LESSONS[idx + 1].title}</Link></p>
+              )}
+            </div>
+            {lesson.hardware && <GpioPanel shell={shell} tick={tick} />}
+            <div className="small muted lx-keys">
+              <b>Keys:</b> ↑ ↓ earlier commands · Tab finishes names · Ctrl+C stops a running command · Ctrl+L clears the screen
+            </div>
+          </div>
+        </div>
+      )}
+
+      <div className="lesson-nav">
+        {idx > 0 ? <Link href={`/linux/${LINUX_LESSONS[idx - 1].slug}/`}>← {LINUX_LESSONS[idx - 1].title}</Link> : <span />}
+        {idx < LINUX_LESSONS.length - 1 && <Link href={`/linux/${LINUX_LESSONS[idx + 1].slug}/`}>{LINUX_LESSONS[idx + 1].title} →</Link>}
+      </div>
+    </div>
+  );
+}

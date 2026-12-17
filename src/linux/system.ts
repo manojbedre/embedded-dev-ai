@@ -1,0 +1,245 @@
+// A small simulated Linux system for the basic lessons: a file system, users and permissions,
+// processes, a kernel log and /sys/class/gpio wired to a simulated LED and button.
+// It is not a real kernel: it behaves like one for the commands the lessons teach, instantly,
+// so every lesson can check what the learner did.
+
+export interface FileNode {
+  kind: "file" | "dir" | "dev";
+  name: string;
+  mode: number; // permission bits, such as 0o644
+  owner: string;
+  content: string;
+  children: Map<string, FileNode>;
+  mtime: Date;
+  /** For files under /sys and /proc: produce the content when read. */
+  read?: () => string;
+  /** For files under /sys: react when written. */
+  write?: (text: string) => string | null; // returns an error message, or null
+}
+
+export interface Proc { pid: number; user: string; cmd: string; cpu: number; mem: number }
+
+const BOOT = new Date(2026, 11, 17, 9, 0, 0);
+
+export class LinuxSystem {
+  root: FileNode;
+  cwd = "/home/learner";
+  user = "learner";
+  hostname = "embedded-lab";
+  env: Record<string, string> = {
+    HOME: "/home/learner", USER: "learner", SHELL: "/bin/bash", PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8",
+  };
+  procs: Proc[] = [];
+  nextPid = 1200;
+  dmesg: string[] = [];
+  history: string[] = [];
+  lastStatus = 0;
+  startedAt = Date.now();
+  /** GPIO lines exported through /sys/class/gpio, with direction and value. */
+  gpio = new Map<number, { direction: "in" | "out"; value: 0 | 1 }>();
+  /** The simulated button on GPIO 27 (pressed = 0, it has a pull-up). */
+  buttonPressed = false;
+  /** Set once the learner read GPIO 27 while the button was held. */
+  sawButtonPressed = false;
+  /** Listeners redraw the hardware picture when a GPIO changes. */
+  onChange: (() => void) | null = null;
+
+  constructor() {
+    this.root = dir("", 0o755, "root");
+    this.build();
+  }
+
+  // ---------------------------------------------------------------- building the tree
+
+  private build() {
+    const d = (path: string, mode = 0o755, owner = "root") => this.mkdirs(path, mode, owner);
+    const f = (path: string, content: string, mode = 0o644, owner = "root") => this.writeNew(path, content, mode, owner);
+    for (const p of ["/bin", "/sbin", "/usr/bin", "/usr/lib", "/lib/modules/6.12.0", "/boot", "/etc", "/tmp", "/var/log", "/root", "/mnt", "/opt", "/srv"]) d(p);
+    this.find("/tmp")!.mode = 0o1777;
+    this.find("/root")!.mode = 0o700;
+    d("/home/learner", 0o755, "learner");
+    d("/home/learner/projects", 0o755, "learner");
+    f("/home/learner/notes.txt", "Things to learn:\n- the shell\n- files and folders\n- permissions\n- processes\n- talking to hardware\n", 0o644, "learner");
+    f("/home/learner/projects/blink.sh", "#!/bin/sh\n# Blink the LED on GPIO 17 three times\necho 17 > /sys/class/gpio/export\necho out > /sys/class/gpio/gpio17/direction\nfor i in 1 2 3; do\n  echo 1 > /sys/class/gpio/gpio17/value\n  sleep 1\n  echo 0 > /sys/class/gpio/gpio17/value\n  sleep 1\ndone\necho done\n", 0o644, "learner");
+    f("/home/learner/projects/sensor.log", Array.from({ length: 24 }, (_, i) => `2026-12-17 ${String(8 + Math.floor(i / 4)).padStart(2, "0")}:${String((i % 4) * 15).padStart(2, "0")} temp=${(21 + Math.sin(i / 3) * 3 + (i === 17 ? 14 : 0)).toFixed(1)}C${i === 17 ? " WARNING overheat" : ""}`).join("\n") + "\n", 0o644, "learner");
+    f("/home/learner/.bashrc", "# ~/.bashrc: runs when you open a shell\nexport EDITOR=nano\nalias ll='ls -l'\n", 0o644, "learner");
+    f("/etc/hostname", "embedded-lab\n");
+    f("/etc/os-release", 'NAME="Embedded Lab Linux"\nVERSION="1.0"\nID=embeddedlab\nPRETTY_NAME="Embedded Lab Linux 1.0 (simulated)"\n');
+    f("/etc/passwd", "root:x:0:0:root:/root:/bin/sh\nlearner:x:1000:1000:Learner:/home/learner:/bin/bash\n");
+    f("/etc/group", "root:x:0:\ngpio:x:997:learner\nlearner:x:1000:\n");
+    f("/etc/shadow", "root:*:19000:0:99999:7:::\nlearner:*:19000:0:99999:7:::\n", 0o600);
+    f("/etc/fstab", "/dev/mmcblk0p2  /      ext4  defaults  0 1\n/dev/mmcblk0p1  /boot  vfat  defaults  0 2\n");
+    f("/boot/config.txt", "# Board firmware settings\nenable_uart=1\ndtparam=i2c_arm=on\n");
+    f("/var/log/syslog", "");
+    d("/proc"); d("/sys/class/gpio"); d("/dev");
+    this.dyn("/proc/cpuinfo", () => "processor\t: 0\nmodel name\t: ARMv8 Processor rev 4 (v8l)\nBogoMIPS\t: 108.00\nFeatures\t: fp asimd evtstrm crc32 cpuid\nCPU architecture: 8\n\nprocessor\t: 1\nmodel name\t: ARMv8 Processor rev 4 (v8l)\n\nHardware\t: Embedded Lab board (simulated)\n");
+    this.dyn("/proc/meminfo", () => "MemTotal:         948056 kB\nMemFree:          611204 kB\nMemAvailable:     782340 kB\nBuffers:           21532 kB\nCached:           168220 kB\n");
+    this.dyn("/proc/uptime", () => `${this.uptime().toFixed(2)} ${(this.uptime() * 1.8).toFixed(2)}\n`);
+    this.dyn("/proc/version", () => "Linux version 6.12.0-embedded (gcc 14.2) #1 SMP PREEMPT\n");
+    for (const name of ["null", "zero", "random", "ttyS0", "i2c-1", "spidev0.0", "gpiochip0", "mmcblk0", "mmcblk0p1", "mmcblk0p2"]) {
+      const n = this.writeNew(`/dev/${name}`, "", name.startsWith("tty") ? 0o660 : 0o666, "root");
+      n.kind = "dev";
+      if (name === "null") { n.read = () => ""; n.write = () => null; }
+    }
+    // /sys/class/gpio: the classic sysfs GPIO interface
+    this.dyn("/sys/class/gpio/export", () => "", (t) => this.gpioExport(t, true), 0o220);
+    this.dyn("/sys/class/gpio/unexport", () => "", (t) => this.gpioExport(t, false), 0o220);
+    this.dmesg = [
+      "[    0.000000] Booting Linux on physical CPU 0x0",
+      "[    0.000000] Linux version 6.12.0-embedded (gcc 14.2) #1 SMP PREEMPT",
+      "[    0.000000] Machine model: Embedded Lab board (simulated)",
+      "[    0.000000] Memory: 948056K/1048576K available",
+      "[    0.512301] gpiochip0: registered GPIOs 0 to 53 on pinctrl",
+      "[    0.733812] i2c_dev: i2c /dev entries driver",
+      "[    0.801224] mmc0: new high speed SDHC card at address 59b4",
+      "[    0.845571] mmcblk0: mmc0:59b4 SD16G 14.8 GiB",
+      "[    1.203411] EXT4-fs (mmcblk0p2): mounted filesystem with ordered data mode",
+      "[    1.981004] usb 1-1: new high-speed USB device number 2 using dwc2",
+      "[    2.410775] brcmfmac: Firmware version = wl0: Oct 2026",
+      "[    3.002318] systemd[1]: Started Journal Service.",
+      "[    3.874422] random: crng init done",
+    ];
+    const ps: [string, string][] = [["root", "/sbin/init"], ["root", "[kthreadd]"], ["root", "/lib/systemd/systemd-journald"], ["root", "/usr/sbin/sshd -D"], ["root", "/usr/sbin/cron -f"], ["learner", "-bash"], ["learner", "python3 sensor_logger.py"]];
+    ps.forEach(([user, cmd], i) => this.procs.push({ pid: i === 0 ? 1 : i === 1 ? 2 : 300 + i * 97, user, cmd, cpu: cmd.startsWith("python") ? 12.5 : 0.1 * i, mem: cmd.startsWith("python") ? 3.2 : 0.4 }));
+  }
+
+  private dyn(path: string, read: () => string, write?: (t: string) => string | null, mode = 0o444) {
+    const n = this.writeNew(path, "", write ? mode | 0o200 : mode, "root");
+    n.read = read;
+    if (write) n.write = write;
+    return n;
+  }
+
+  uptime() { return 754.2 + (Date.now() - this.startedAt) / 1000; }
+  now() { return new Date(BOOT.getTime() + this.uptime() * 1000); }
+
+  // ---------------------------------------------------------------- GPIO through /sys
+
+  private gpioExport(text: string, on: boolean): string | null {
+    const n = Number(text.trim());
+    if (!Number.isInteger(n) || n < 0 || n > 53) return "write error: Invalid argument";
+    const base = `/sys/class/gpio/gpio${n}`;
+    if (on) {
+      if (this.gpio.has(n)) return "write error: Device or resource busy";
+      this.gpio.set(n, { direction: "in", value: 0 });
+      this.mkdirs(base, 0o755, "root");
+      this.dyn(`${base}/direction`, () => `${this.gpio.get(n)?.direction ?? "in"}\n`, (t) => {
+        const v = t.trim();
+        if (v !== "in" && v !== "out") return "write error: Invalid argument";
+        this.gpio.get(n)!.direction = v; this.onChange?.(); return null;
+      }, 0o644);
+      this.dyn(`${base}/value`, () => `${this.gpioValue(n)}\n`, (t) => {
+        const g = this.gpio.get(n)!;
+        if (g.direction !== "out") return "write error: Operation not permitted (set direction to out first)";
+        const v = t.trim();
+        if (v !== "0" && v !== "1") return "write error: Invalid argument";
+        g.value = v === "1" ? 1 : 0; this.onChange?.(); return null;
+      }, 0o644);
+      this.dmesg.push(`[${this.uptime().toFixed(6).padStart(12)}] gpio-${n}: exported to user space`);
+    } else {
+      if (!this.gpio.has(n)) return "write error: Invalid argument";
+      this.gpio.delete(n);
+      this.find("/sys/class/gpio")!.children.delete(`gpio${n}`);
+    }
+    this.onChange?.();
+    return null;
+  }
+
+  /** What reading a GPIO's value gives: the LED line returns what was written, the button its level. */
+  gpioValue(n: number): 0 | 1 {
+    const g = this.gpio.get(n);
+    if (!g) return 0;
+    if (g.direction === "out") return g.value;
+    if (n === 27) { if (this.buttonPressed) this.sawButtonPressed = true; return this.buttonPressed ? 0 : 1; }
+    return 0;
+  }
+
+  /** The LED on GPIO 17 is lit when the line is an output driven high. */
+  ledOn() { const g = this.gpio.get(17); return !!g && g.direction === "out" && g.value === 1; }
+
+  setButton(pressed: boolean) { this.buttonPressed = pressed; this.onChange?.(); }
+
+  // ---------------------------------------------------------------- paths
+
+  resolve(path: string): string {
+    if (!path) return this.cwd;
+    const home = this.env.HOME;
+    if (path === "~" || path.startsWith("~/")) path = home + path.slice(1);
+    const parts = (path.startsWith("/") ? path : `${this.cwd}/${path}`).split("/");
+    const out: string[] = [];
+    for (const p of parts) {
+      if (!p || p === ".") continue;
+      if (p === "..") out.pop(); else out.push(p);
+    }
+    return "/" + out.join("/");
+  }
+
+  find(abs: string): FileNode | null {
+    let n = this.root;
+    for (const p of abs.split("/").filter(Boolean)) {
+      if (n.kind !== "dir") return null;
+      const c = n.children.get(p);
+      if (!c) return null;
+      n = c;
+    }
+    return n;
+  }
+
+  parentOf(abs: string): { parent: FileNode | null; name: string } {
+    const i = abs.lastIndexOf("/");
+    return { parent: this.find(abs.slice(0, i) || "/"), name: abs.slice(i + 1) };
+  }
+
+  mkdirs(abs: string, mode = 0o755, owner = this.user): FileNode {
+    let n = this.root;
+    for (const p of abs.split("/").filter(Boolean)) {
+      let c = n.children.get(p);
+      if (!c) { c = dir(p, mode, owner); n.children.set(p, c); }
+      n = c;
+    }
+    return n;
+  }
+
+  writeNew(abs: string, content: string, mode = 0o644, owner = this.user): FileNode {
+    const { name } = this.parentOf(abs);
+    const parent = this.mkdirs(abs.slice(0, abs.lastIndexOf("/")) || "/", 0o755, "root");
+    const n: FileNode = { kind: "file", name, mode, owner, content, children: new Map(), mtime: new Date() };
+    parent.children.set(name, n);
+    return n;
+  }
+
+  // ---------------------------------------------------------------- permissions
+
+  isRoot() { return this.user === "root"; }
+
+  can(n: FileNode, what: "r" | "w" | "x"): boolean {
+    if (this.isRoot()) return what !== "x" || n.kind === "dir" || (n.mode & 0o111) !== 0;
+    // The learner is in the gpio group, so /sys/class/gpio is theirs to read and write.
+    if (this.inGpioTree(n) && what !== "x") return true;
+    const bit = what === "r" ? 4 : what === "w" ? 2 : 1;
+    const shift = n.owner === this.user ? 6 : 0;
+    return ((n.mode >> shift) & bit) !== 0;
+  }
+
+  private inGpioTree(n: FileNode) {
+    const g = this.find("/sys/class/gpio");
+    if (!g) return false;
+    const walk = (d: FileNode): boolean => d === n || [...d.children.values()].some(walk);
+    return walk(g);
+  }
+}
+
+function dir(name: string, mode: number, owner: string): FileNode {
+  return { kind: "dir", name, mode, owner, content: "", children: new Map(), mtime: new Date() };
+}
+
+export function modeString(n: FileNode): string {
+  const t = n.kind === "dir" ? "d" : n.kind === "dev" ? "c" : "-";
+  let s = "";
+  for (let i = 2; i >= 0; i--) {
+    const b = (n.mode >> (i * 3)) & 7;
+    s += (b & 4 ? "r" : "-") + (b & 2 ? "w" : "-") + (b & 1 ? "x" : "-");
+  }
+  if (n.mode & 0o1000) s = s.slice(0, 8) + "t";
+  return t + s;
+}
