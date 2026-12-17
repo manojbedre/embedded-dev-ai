@@ -421,9 +421,15 @@ button.link:hover { text-decoration: underline; }
 
 /* ---------- Notes ---------- */
 .notes-fab { position: fixed; left: 20px; bottom: 20px; z-index: 50; border-radius: 999px; padding: 10px 16px; background: #a16207; color: #fff; border: none; font-weight: 600; box-shadow: 0 6px 20px rgba(0,0,0,.4); cursor: pointer; }
-.notes-dock { position: fixed; left: 20px; bottom: 20px; z-index: 60; width: min(380px, calc(100vw - 40px)); height: min(540px, calc(100vh - 100px)); display: flex; flex-direction: column; background: var(--panel); border: 1px solid #a16207; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.5); }
-.notes-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
-.notes-x { margin-left: auto; background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 16px; }
+.notes-dock { position: fixed; z-index: 60; display: flex; flex-direction: column; background: var(--panel); border: 1px solid #a16207; border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.5); transition: opacity .15s; }
+.notes-dock.faded { opacity: 0.55; }
+.notes-dock.faded:hover { opacity: 0.95; }
+.notes-dock.min .notes-head { border-bottom: 0; }
+.notes-head { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 12px; border-bottom: 1px solid var(--line); cursor: move; user-select: none; touch-action: none; }
+.notes-ctl { margin-left: auto; display: flex; gap: 2px; }
+.notes-ctl button { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 14px; width: 28px; height: 26px; border-radius: 5px; padding: 0; }
+.notes-ctl button:hover { background: var(--panel-2); color: var(--text); }
+.notes-grip { position: absolute; right: 0; bottom: 0; width: 18px; height: 18px; cursor: nwse-resize; touch-action: none; background: linear-gradient(135deg, transparent 50%, #a16207 50%, #a16207 60%, transparent 60%, transparent 70%, #a16207 70%, #a16207 80%, transparent 80%); border-bottom-right-radius: 12px; }
 .notes-edit, .notes-list-wrap { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; flex: 1; min-height: 0; }
 .notes-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .notes-bar .small { flex: 1; }

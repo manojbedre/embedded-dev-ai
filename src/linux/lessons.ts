@@ -399,7 +399,7 @@ export const LINUX_LESSONS: LinuxLesson[] = [
         title: "The same steps as on the STM32",
         body: [
           "On the STM32 you enabled the clock, set MODER, then wrote ODR. On Linux the kernel driver does the register work; you just ask for it through files:",
-          "1) export the pin  →  2) set direction  →  3) write or read value. The LED here is on GPIO 17, the button on GPIO 27.",
+          "1) Export the pin.  2) Set its direction.  3) Write or read its value.  The LED here is on GPIO 17, the button on GPIO 27.",
         ],
         example: {
           cmd: "echo 17 > /sys/class/gpio/export\necho out > /sys/class/gpio/gpio17/direction\necho 1 > /sys/class/gpio/gpio17/value",

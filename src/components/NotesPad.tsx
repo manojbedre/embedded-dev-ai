@@ -3,6 +3,21 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { usePathname } from "next/navigation";
 
 const KEY = "eda.notes.v1";
+const WIN_KEY = "eda.notes.win.v1";
+
+type Win = { x: number; y: number; w: number; h: number; mode: "normal" | "min" | "max"; faded: boolean };
+const MIN_W = 280, MIN_H = 220;
+
+function clampWin(w: Win): Win {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const width = Math.min(Math.max(w.w, MIN_W), vw - 16);
+  const height = Math.min(Math.max(w.h, MIN_H), vh - 16);
+  return { ...w, w: width, h: height, x: Math.min(Math.max(w.x, 8 - width + 120), vw - 120), y: Math.min(Math.max(w.y, 8), vh - 44) };
+}
+function defaultWin(): Win {
+  const h = Math.min(540, window.innerHeight - 100);
+  return { x: 20, y: window.innerHeight - h - 20, w: Math.min(380, window.innerWidth - 40), h, mode: "normal", faded: false };
+}
 
 export interface Note { id: string; title: string; body: string; page: string; pageTitle: string; updated: number }
 
@@ -24,6 +39,34 @@ export function NotesPad() {
   const [confirmDel, setConfirmDel] = useState(false);
   const body = useRef<HTMLTextAreaElement>(null);
   const picked = useRef("");
+  const [win, setWinState] = useState<Win | null>(null);
+  const drag = useRef<{ kind: "move" | "size"; px: number; py: number; start: Win } | null>(null);
+
+  const setWin = (w: Win) => { const c = clampWin(w); setWinState(c); localStorage.setItem(WIN_KEY, JSON.stringify(c)); };
+  useEffect(() => {
+    let w: Win | null = null;
+    try { w = JSON.parse(localStorage.getItem(WIN_KEY) || "null"); } catch { /* use default */ }
+    setWinState(clampWin(w ?? defaultWin()));
+    const onResize = () => setWinState((cur) => (cur ? clampWin(cur) : cur));
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const startDrag = (kind: "move" | "size") => (e: React.PointerEvent) => {
+    if (!win || win.mode === "max") return;
+    if (kind === "move" && (e.target as HTMLElement).closest("button")) return;
+    e.preventDefault();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    drag.current = { kind, px: e.clientX, py: e.clientY, start: win };
+  };
+  const onDrag = (e: React.PointerEvent) => {
+    const d = drag.current; if (!d) return;
+    const dx = e.clientX - d.px, dy = e.clientY - d.py;
+    const next = d.kind === "move" ? { ...d.start, x: d.start.x + dx, y: d.start.y + dy } : { ...d.start, w: d.start.w + dx, h: d.start.h + dy };
+    setWinState(clampWin(next));
+  };
+  const endDrag = () => { if (drag.current && win) setWin(win); drag.current = null; };
+  const setMode = (mode: Win["mode"]) => win && setWin({ ...win, mode: win.mode === mode ? "normal" : mode });
 
   useEffect(() => { setNotes(load()); }, []);
   useEffect(() => {
@@ -78,13 +121,32 @@ export function NotesPad() {
     );
   }
 
+  if (!win) return null;
+  const style: React.CSSProperties = win.mode === "max"
+    ? { left: 8, top: 8, width: "calc(100vw - 16px)", height: "calc(100vh - 16px)" }
+    : { left: win.x, top: win.y, width: win.w, height: win.mode === "min" ? "auto" : win.h };
+
   return (
-    <div className="notes-dock" role="dialog" aria-label="Notes">
-      <div className="notes-head">
+    <div className={`notes-dock ${win.mode} ${win.faded ? "faded" : ""}`} role="dialog" aria-label="Notes" style={style}>
+      <div
+        className="notes-head"
+        onPointerDown={startDrag("move")}
+        onPointerMove={onDrag}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onDoubleClick={(e) => { if (!(e.target as HTMLElement).closest("button")) setMode("max"); }}
+        title="Drag to move · double-click to maximise"
+      >
         <b>📝 My notes</b>
-        <span className="small muted">saved in this browser</span>
-        <button className="notes-x" onClick={() => setOpen(false)} aria-label="Close notes">✕</button>
+        {win.mode === "min" && current && <span className="small muted notes-where">{current.title || "Untitled"}</span>}
+        <span className="notes-ctl">
+          <button onClick={() => setWin({ ...win, faded: !win.faded })} aria-label="See-through" title={win.faded ? "Solid" : "See-through (read the lesson behind it)"}>👁</button>
+          <button onClick={() => setMode("min")} aria-label={win.mode === "min" ? "Restore" : "Minimise"} title={win.mode === "min" ? "Restore" : "Minimise"}>{win.mode === "min" ? "▢" : "—"}</button>
+          <button onClick={() => setMode("max")} aria-label={win.mode === "max" ? "Restore size" : "Maximise"} title={win.mode === "max" ? "Restore size" : "Maximise"}>{win.mode === "max" ? "❐" : "□"}</button>
+          <button onClick={() => setOpen(false)} aria-label="Close notes" title="Close (notes are kept)">✕</button>
+        </span>
       </div>
+      {win.mode !== "min" && <>
       {current ? (
         <div className="notes-edit">
           <div className="notes-bar">
@@ -123,6 +185,10 @@ export function NotesPad() {
           </ul>
         </div>
       )}
+      {win.mode === "normal" && (
+        <div className="notes-grip" onPointerDown={startDrag("size")} onPointerMove={onDrag} onPointerUp={endDrag} onPointerCancel={endDrag} title="Drag to resize" aria-hidden />
+      )}
+      </>}
     </div>
   );
 }
