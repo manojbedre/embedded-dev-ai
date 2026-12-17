@@ -5,6 +5,7 @@ import { Shell } from "@/linux/shell";
 import { LINUX_LESSONS, linuxLessonBySlug } from "@/linux/lessons";
 import { loadProgress, saveLesson } from "@/lib/progress";
 import { LinuxTerminal } from "./LinuxTerminal";
+import { LinuxLayers } from "./LinuxLayers";
 
 /** The LED on GPIO 17 and the button on GPIO 27, as the simulated board sees them. */
 function GpioPanel({ shell, tick }: { shell: Shell; tick: number }) {
@@ -51,8 +52,19 @@ export function LinuxLessonView({ slug }: { slug: string }) {
   const typeRef = useRef<((cmd: string) => void) | null>(null);
   const key = `linux/${slug}`;
   const [wasDone, setWasDone] = useState(false);
+  const [layer, setLayer] = useState<string | undefined>(undefined);
 
   useEffect(() => { setWasDone(!!loadProgress()[key]?.done); }, [key]);
+  useEffect(() => {
+    if (!lesson.diagram || view !== "learn") return;
+    const secs = [...document.querySelectorAll<HTMLElement>(".lx-concept[data-layer]")];
+    const io = new IntersectionObserver((entries) => {
+      const vis = entries.filter((e) => e.isIntersecting).sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top)[0];
+      if (vis) setLayer((vis.target as HTMLElement).dataset.layer);
+    }, { rootMargin: "-30% 0px -55% 0px" });
+    secs.forEach((s) => io.observe(s));
+    return () => io.disconnect();
+  }, [lesson.diagram, view]);
   useEffect(() => {
     shell.sys.onChange = () => setTick((t) => t + 1);
     return () => { shell.sys.onChange = null; };
@@ -80,6 +92,8 @@ export function LinuxLessonView({ slug }: { slug: string }) {
       </div>
 
       {view === "learn" && (
+        <div className={lesson.diagram ? "lx-theory-wrap" : undefined}>
+        {lesson.diagram && <aside className="lx-diagram"><LinuxLayers active={layer as never} /></aside>}
         <div className="lx-theory">
           <div className="callout"><b>Why you need this:</b> {lesson.why}</div>
           <h2>New words</h2>
@@ -89,9 +103,17 @@ export function LinuxLessonView({ slug }: { slug: string }) {
             ))}
           </dl>
           {lesson.concepts.map((c, i) => (
-            <section key={i} className="lx-concept">
+            <section key={i} className="lx-concept" data-layer={c.layer} onMouseEnter={() => c.layer && setLayer(c.layer)}>
               <h2>{i + 1}. {c.title}</h2>
-              {c.body.map((p, j) => <p key={j}>{p}</p>)}
+              {c.body.map((p, j) => /^1\) /.test(p)
+                ? <ol key={j} className="lx-flow">{p.split(/\s+(?=\d\) )/).map((st, k) => <li key={k}>{st.replace(/^\d\)\s*/, "")}</li>)}</ol>
+                : <p key={j}>{p}</p>)}
+              {c.table && (
+                <table className="lx-table">
+                  <thead><tr>{c.table[0].map((h, j) => <th key={j}>{h}</th>)}</tr></thead>
+                  <tbody>{c.table.slice(1).map((r, j) => <tr key={j}>{r.map((v, k) => k === 0 ? <th key={k}>{v}</th> : <td key={k}>{v}</td>)}</tr>)}</tbody>
+                </table>
+              )}
               {c.example && (
                 <div className="lx-example">
                   <div className="small muted">You type</div>
@@ -106,6 +128,7 @@ export function LinuxLessonView({ slug }: { slug: string }) {
           <h2>Common mistakes</h2>
           <ul className="lx-mistakes">{lesson.mistakes.map((m, i) => <li key={i}>{m}</li>)}</ul>
           <div className="lesson-nav"><button className="primary" onClick={() => setView("practice")}>Next: try it in the terminal →</button></div>
+        </div>
         </div>
       )}
 

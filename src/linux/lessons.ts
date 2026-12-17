@@ -18,6 +18,10 @@ export interface LinuxConcept {
   body: string[];
   /** A worked example: what you type, what you see. */
   example?: { cmd: string; out: string; note: string };
+  /** A small comparison table: the first row is the header. */
+  table?: string[][];
+  /** Which layer of the diagram this section is about. */
+  layer?: "hardware" | "kernel" | "syscall" | "user" | "boot";
 }
 
 export interface LinuxLesson {
@@ -32,6 +36,8 @@ export interface LinuxLesson {
   mistakes: string[];
   /** Show the LED and button panel next to the terminal. */
   hardware?: boolean;
+  /** Show the Linux layer diagram at the top of the theory. */
+  diagram?: "layers";
 }
 
 /** Did the learner run a command whose words match? (successful runs only unless any is true) */
@@ -40,6 +46,99 @@ const exists = (sh: Shell, path: string) => !!sh.sys.find(path);
 const read = (sh: Shell, path: string) => sh.sys.find(path)?.content ?? "";
 
 export const LINUX_LESSONS: LinuxLesson[] = [
+  {
+    slug: "what-is-linux",
+    title: "0. What is Linux?",
+    goal: "Understand what Linux is made of, the kernel and user space, and how a Linux board starts, before typing any commands.",
+    why: "Every command you will type later is a request from user space to the kernel. Once you see the layers, errors like \"Permission denied\" or \"No such device\" stop being mysterious: you know which layer said no.",
+    diagram: "layers",
+    terms: [
+      { term: "Kernel", meaning: "The core program of Linux. It owns the hardware: the CPU time, the memory, and every device. Linux, strictly speaking, is just the kernel." },
+      { term: "User space", meaning: "Everything that is not the kernel: the shell, commands like ls, your own programs. They can't touch hardware directly; they ask the kernel." },
+      { term: "System call", meaning: "The doorway between the two: a request like open, read or write that a program makes to the kernel." },
+      { term: "Driver", meaning: "Kernel code that knows one piece of hardware, for example the GPIO controller. It is where the register writes you did on the STM32 happen." },
+      { term: "Distribution (distro)", meaning: "The kernel plus all the user-space tools, packaged together: Raspberry Pi OS, Ubuntu, Debian, or a custom Yocto/Buildroot image." },
+      { term: "Bootloader", meaning: "A small program (often U-Boot) that runs first after power-on and loads the kernel into memory." },
+      { term: "Device tree", meaning: "A file that describes the board's hardware (which chip, which pins, which sensors) so one kernel can run on many boards." },
+      { term: "MMU", meaning: "Memory Management Unit: hardware in the CPU that gives every program its own private memory, so one crashing program can't damage another." },
+    ],
+    concepts: [
+      {
+        title: "From the STM32 to Linux",
+        layer: "hardware",
+        body: [
+          "On the STM32 your program was the only thing running. It wrote GPIOB->ODR directly, and if it crashed, everything stopped. That is called bare metal.",
+          "A Linux board (Raspberry Pi, BeagleBone, STM32MP1) has a bigger processor with an MMU and runs many programs at once: a web server, a logger, your app, the shell. Letting all of them write registers directly would be chaos, so one program, the kernel, is put in charge of the hardware and everyone else must ask it.",
+        ],
+        table: [
+          ["", "STM32 (bare metal)", "Embedded Linux"],
+          ["Programs running", "One: yours", "Many at the same time"],
+          ["Who touches registers", "Your code, directly", "Only kernel drivers"],
+          ["If your program crashes", "The whole chip stops", "Only that program stops"],
+          ["Memory", "KB, shared by everything", "MB to GB, private per program"],
+          ["Starts in", "Milliseconds", "Seconds"],
+          ["Good at", "Exact timing, low power", "Networking, files, screens, many tasks"],
+        ],
+      },
+      {
+        title: "The kernel: the only one allowed to touch hardware",
+        layer: "kernel",
+        body: [
+          "The CPU itself has two modes. Code in kernel mode can do anything: write any register, reach any memory. Code in user mode can't; if it tries, the CPU stops it and the kernel ends that program.",
+          "The kernel runs in kernel mode and does four big jobs: it shares CPU time between programs (scheduling), gives each program its own memory, keeps the files, and runs the drivers that talk to the hardware.",
+        ],
+        example: { cmd: "uname -r\ncat /proc/version", out: "6.12.0-embedded\nLinux version 6.12.0-embedded (gcc 14.2) #1 SMP PREEMPT", note: "This asks the kernel which version it is. -r means release." },
+      },
+      {
+        title: "User space: where your programs live",
+        layer: "user",
+        body: [
+          "The shell, ls, grep, Python, and the C programs you will write all run in user mode. Each one is a process with its own private memory.",
+          "That protection is why Linux is safe to experiment on: a bug in your program gets it killed with a message like \"Segmentation fault\" while the rest of the system keeps running.",
+        ],
+        example: { cmd: "ps aux", out: "USER       PID %CPU %MEM COMMAND\nroot         1  0.0  0.4 /sbin/init\n...\nlearner    882 12.5  3.2 python3 sensor_logger.py", note: "Every line is a user-space program. PID 1 is the first one the kernel starts." },
+      },
+      {
+        title: "System calls: how user space asks the kernel",
+        layer: "syscall",
+        body: [
+          "When a program wants hardware, a file or memory, it makes a system call. Follow one command all the way down, the one you will use in lesson 6 to light an LED:",
+          "1) You type echo 1 > /sys/class/gpio/gpio17/value. The shell (user space) opens that file and writes \"1\" with the open and write system calls.  2) The CPU switches to kernel mode.  3) The kernel sees the file belongs to the GPIO driver and passes it the \"1\".  4) The driver writes the GPIO controller's output register, exactly like GPIOB->ODR |= (1<<0) on the STM32.  5) The LED turns on and the CPU goes back to user mode.",
+          "So on Linux you still have registers; the driver just writes them for you, and your program uses files instead.",
+        ],
+      },
+      {
+        title: "Everything is a file",
+        layer: "kernel",
+        body: [
+          "The kernel shows almost everything as files, so the same few commands work on all of it: /dev holds devices (serial ports like /dev/ttyS0, I2C buses like /dev/i2c-1), /sys holds live driver settings like GPIO, and /proc holds live information about the kernel and processes.",
+          "None of these are stored on the SD card. When you read them, the kernel makes up the answer on the spot.",
+        ],
+        example: { cmd: "ls /dev", out: "gpiochip0  i2c-1  mmcblk0  mmcblk0p1  mmcblk0p2  null  random  spidev0.0  ttyS0  zero", note: "Each name is a door into a driver." },
+      },
+      {
+        title: "How a Linux board starts",
+        layer: "boot",
+        body: [
+          "1) Power on: a tiny program in the chip's ROM runs and finds the boot device (SD card, eMMC or flash).  2) The bootloader (U-Boot) starts, sets up the RAM and loads two files into memory: the kernel (Image) and the device tree (.dtb).  3) The kernel starts, reads the device tree to learn what hardware exists, and loads the right drivers. You see this in dmesg.  4) The kernel mounts the root file system and starts the first user-space program, init (usually systemd), with PID 1.  5) init starts services (network, SSH, your app) and finally a login prompt. Then you get a shell.",
+          "Compare that with the STM32: there, reset jumps straight to your Reset_Handler and main(). On Linux there are several stages first, which is why it takes seconds instead of milliseconds.",
+        ],
+        example: { cmd: "ls /boot", out: "board.dtb  config.txt  Image  u-boot.bin", note: "The bootloader, the kernel and the device tree, sitting on the boot partition." },
+      },
+    ],
+    tasks: [
+      { text: "Ask the kernel its version.", hint: "uname -r", done: (sh) => ran(sh, /^uname\b/) || ran(sh, /^cat\s+\/proc\/version/) },
+      { text: "Look at the boot files: bootloader, kernel and device tree.", hint: "ls /boot", done: (sh) => ran(sh, /^ls\s+(-\w+\s+)?\/boot\/?$/) },
+      { text: "See the user-space programs that are running.", hint: "ps aux", done: (sh) => ran(sh, /^ps\b/) },
+      { text: "See the devices the kernel offers as files.", hint: "ls /dev", done: (sh) => ran(sh, /^ls\s+(-\w+\s+)?\/dev\/?$/) },
+      { text: "Read the first kernel messages from boot.", hint: "dmesg | head", done: (sh) => ran(sh, /^dmesg\b/) },
+    ],
+    mistakes: [
+      "Thinking Linux = Ubuntu: Ubuntu is one distribution. Linux is the kernel inside it, and the same kernel runs your phone, routers and the Raspberry Pi.",
+      "Expecting to write registers from your program like on the STM32: on Linux the kernel blocks that. You go through a driver (files in /dev or /sys) instead.",
+      "Using Linux where a microcontroller fits better: for exact microsecond timing or battery life, a bare-metal MCU is often the right choice. Many products use both.",
+    ],
+  },
   {
     slug: "navigation",
     title: "1. Finding your way around",

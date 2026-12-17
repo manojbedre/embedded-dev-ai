@@ -394,3 +394,27 @@ button.link:hover { text-decoration: underline; }
 .lx-btn span { width: 30px; height: 30px; border-radius: 50%; background: #111; box-shadow: 0 3px 0 #000; transition: transform .05s; }
 .lx-btn.held span { transform: translateY(3px); box-shadow: 0 0 0 #000; background: #1f2937; }
 .lx-keys { padding: 0 2px; }
+.lx-theory-wrap { display: grid; grid-template-columns: minmax(0, 860px) 360px; gap: 28px; align-items: start; }
+.lx-diagram { order: 2; position: sticky; top: 72px; }
+@media (max-width: 1100px) { .lx-theory-wrap { grid-template-columns: 1fr; } .lx-diagram { order: 0; position: static; max-width: 420px; } }
+.lx-layers { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+.lx-layers svg { width: 100%; height: auto; display: block; }
+.lx-layer { transition: opacity .2s; }
+.lx-layer.dim { opacity: 0.3; }
+.lx-layer.on rect:first-child { stroke-width: 2.5; }
+.ly-user { fill: #0f2a3d; stroke: #38bdf8; }
+.ly-sys { fill: #3a2e0b; stroke: #fbbf24; }
+.ly-kernel { fill: #2a1838; stroke: #c084fc; }
+.ly-hw { fill: #12301f; stroke: #4ade80; }
+.ly-box { fill: #0b1020; stroke: #475569; }
+.ly-box.drv { stroke: #c084fc; }
+.ly-title { fill: #e6ebf5; font: 600 14px system-ui, sans-serif; }
+.ly-note { fill: #94a3b8; font: 10.5px system-ui, sans-serif; }
+.ly-box-t { fill: #e6ebf5; font: 11px ui-monospace, monospace; text-anchor: middle; }
+.mid { text-anchor: middle; }
+.ly-arrow { stroke: #fbbf24; stroke-width: 2; stroke-dasharray: 4 3; fill: none; }
+.lx-table { border-collapse: collapse; margin: 8px 0 12px; width: 100%; font-size: 0.92rem; }
+.lx-table th, .lx-table td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+.lx-table thead th { background: var(--panel-2); }
+.lx-table tbody th { color: var(--muted); font-weight: 500; }
+.lx-flow li { margin-bottom: 6px; }

@@ -69,6 +69,11 @@ export class LinuxSystem {
     f("/etc/group", "root:x:0:\ngpio:x:997:learner\nlearner:x:1000:\n");
     f("/etc/shadow", "root:*:19000:0:99999:7:::\nlearner:*:19000:0:99999:7:::\n", 0o600);
     f("/etc/fstab", "/dev/mmcblk0p2  /      ext4  defaults  0 1\n/dev/mmcblk0p1  /boot  vfat  defaults  0 2\n");
+    f("/boot/Image", "(the Linux kernel: about 25 MB of ARM machine code)\n", 0o644, "root");
+    f("/boot/board.dtb", "(the device tree: a description of this board's hardware for the kernel)\n", 0o644, "root");
+    f("/boot/u-boot.bin", "(the bootloader: starts first and loads the kernel)\n", 0o644, "root");
+    f("/lib/modules/6.12.0/i2c-dev.ko", "(a kernel module: a driver that can be loaded while the system runs)\n", 0o644, "root");
+    f("/lib/modules/6.12.0/spidev.ko", "(a kernel module)\n", 0o644, "root");
     f("/boot/config.txt", "# Board firmware settings\nenable_uart=1\ndtparam=i2c_arm=on\n");
     f("/var/log/syslog", "");
     d("/proc"); d("/sys/class/gpio"); d("/dev");
