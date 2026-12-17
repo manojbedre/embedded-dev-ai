@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import "./globals.css";
+import { NotesPad } from "@/components/NotesPad";
 
 export const metadata: Metadata = {
   title: "Embedded Dev AI",
@@ -24,6 +25,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           </nav>
         </header>
         <main>{children}</main>
+        <NotesPad />
         <footer className="site-foot small muted">
           Simulator models the STM32F767ZI on a NUCLEO-F767ZI. Register details follow ST&apos;s RM0410 reference manual.
         </footer>
