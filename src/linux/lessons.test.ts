@@ -39,7 +39,7 @@ describe("linux lessons", () => {
         } else if (t.hint.startsWith("press the button, then")) {
           sh.sys.setButton(true); sh.sys.setButton(false); sh.sys.setButton(true); sh.sys.setButton(false);
           await sh.run("cat /proc/interrupts", io);
-        } else if (t.hint.startsWith("kill")) {
+        } else if (t.hint.startsWith("kill <PID")) {
           const pid = sh.sys.procs.find((p) => p.cmd.includes("sensor_logger"))!.pid;
           await sh.run(`kill ${pid}`, io);
         } else if (lesson.slug === "gpio" && t.hint.includes("hold the button")) {
@@ -52,7 +52,9 @@ describe("linux lessons", () => {
           if (!t.done(sh)) await runThenStop(sh, "./button.sh", () => sh.sys.setButton(true));
           sh.sys.setButton(false);
         } else if (/Ctrl\+C/.test(t.hint)) {
-          await runThenStop(sh, t.hint.split(/\s{3}then\s{3}/)[0]);
+          const parts = t.hint.replace(/\s+then press Ctrl\+C$/, "").split(/\s{3}then\s{3}/);
+          for (const c of parts.slice(0, -1)) await sh.run(c.trim(), io);
+          await runThenStop(sh, parts[parts.length - 1]);
         } else {
           for (const cmd of t.hint.split(/\s{3}(?:then|and)\s{3}/)) await sh.run(cmd.trim(), io);
         }

@@ -15,6 +15,8 @@ export interface FileNode {
   read?: () => string;
   /** For files under /sys: react when written. */
   write?: (text: string) => string | null; // returns an error message, or null
+  /** A symbolic link: where it points (shown by ls -l). */
+  link?: string;
 }
 
 export interface Proc {
@@ -27,7 +29,7 @@ export interface Proc {
   /** Real-time priority 1..99 for FF and RR. */
   rtprio?: number;
   /** R running, S sleeping, D waiting for I/O, Z zombie. */
-  state?: "R" | "S" | "D" | "Z";
+  state?: "R" | "S" | "D" | "Z" | "T";
   threads?: string[];
   vctx?: number; nvctx?: number;
 }
@@ -144,10 +146,21 @@ export class LinuxSystem {
   /** Live /proc/PID files for a process. */
   procFiles(p: Proc) {
     const policyName = { TS: "SCHED_OTHER (normal)", FF: "SCHED_FIFO (real-time)", RR: "SCHED_RR (real-time)" };
-    const stateName = { R: "R (running)", S: "S (sleeping)", D: "D (disk sleep)", Z: "Z (zombie)" };
+    const stateName = { R: "R (running)", S: "S (sleeping)", D: "D (disk sleep)", Z: "Z (zombie)", T: "T (stopped)" };
     this.dyn(`/proc/${p.pid}/status`, () => `Name:\t${p.cmd.replace(/^\[|\]$/g, "").split(" ")[0].split("/").pop()}\nState:\t${stateName[p.state ?? "S"]}\nPid:\t${p.pid}\nPPid:\t${p.ppid ?? 1}\nUid:\t${p.user === "root" ? 0 : 1000}\nThreads:\t${p.threads?.length ?? 1}\nVmRSS:\t${Math.round(p.mem * 9480)} kB\nvoluntary_ctxt_switches:\t${p.vctx ?? 0}\nnonvoluntary_ctxt_switches:\t${p.nvctx ?? 0}\n`);
     this.dyn(`/proc/${p.pid}/sched`, () => `${p.cmd.split(" ")[0]} (${p.pid})\npolicy: ${policyName[p.policy ?? "TS"]}\nnice: ${p.nice ?? 0}\nprio: ${p.policy && p.policy !== "TS" ? 99 - (p.rtprio ?? 1) : 120 + (p.nice ?? 0)}\nse.load.weight: ${Math.round(1024 / 1.25 ** (p.nice ?? 0))}\nnr_switches: ${(p.vctx ?? 0) + (p.nvctx ?? 0)}\n`);
     this.dyn(`/proc/${p.pid}/cmdline`, () => p.cmd + "\n");
+    // Open files: 0 stdin, 1 stdout, 2 stderr, then whatever the program opened.
+    const fds: Record<number, string[]> = {
+      785: ["/dev/pts/0", "/dev/pts/0", "/dev/pts/0"],
+      882: ["/dev/null", "/home/learner/projects/sensor.log", "/dev/pts/0", "/dev/i2c-1"],
+      1031: ["/dev/null", "/var/log/camera.log", "/var/log/camera.log", "/dev/video0", "socket:[20481]", "pipe:[19876]", "anon_inode:[eventfd]"],
+      1059: ["/dev/null", "pipe:[19876]", "/dev/null", "/dev/gpiochip0", "/dev/ttyS0"],
+    };
+    if (fds[p.pid]) fds[p.pid].forEach((target, fd) => {
+      const n = this.writeNew(`/proc/${p.pid}/fd/${fd}`, "", 0o700, p.user);
+      n.link = target; n.read = () => `(file descriptor ${fd} of process ${p.pid} points to ${target})\n`;
+    });
     if (p.pid === 1031) this.dyn(`/proc/${p.pid}/maps`, () => [
       "00400000-00452000 r-xp 00000000 b3:02 4012  /usr/bin/camera_app      <- code (text): read + execute",
       "00462000-00464000 rw-p 00052000 b3:02 4012  /usr/bin/camera_app      <- global variables (data, bss)",
@@ -227,6 +240,8 @@ export class LinuxSystem {
     if (pressed && !this.buttonPressed) this.irqCount++;
     this.buttonPressed = pressed; this.onChange?.();
   }
+  /** Signals sent with kill (and Ctrl+C caught by trap), for lesson checks. */
+  signals: { pid: number; sig: string }[] = [];
   /** Interrupts from the button (GPIO 27 is wired to IRQ 45). */
   irqCount = 3;
   /** The button counts seen each time /proc/interrupts was read. */
@@ -307,7 +322,7 @@ function dir(name: string, mode: number, owner: string): FileNode {
 }
 
 export function modeString(n: FileNode): string {
-  const t = n.kind === "dir" ? "d" : n.kind === "dev" ? "c" : "-";
+  const t = n.link ? "l" : n.kind === "dir" ? "d" : n.kind === "dev" ? "c" : "-";
   let s = "";
   for (let i = 2; i >= 0; i--) {
     const b = (n.mode >> (i * 3)) & 7;

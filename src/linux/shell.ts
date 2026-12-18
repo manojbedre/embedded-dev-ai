@@ -78,6 +78,8 @@ export class Shell {
   /** Every command line the learner ran, with its exit status (lessons check these). */
   log: { line: string; status: number; out: string }[] = [];
 
+  /** trap handlers set in the running script: signal name -> command. */
+  traps = new Map<string, string>();
   /** Things the learner did outside the terminal (in the simulators), for lesson checks. */
   events = new Set<string>();
   /** Shell functions the learner defined: name() { ... } */
@@ -411,7 +413,17 @@ export class Shell {
       if (e instanceof ScriptSyntaxError) { io.err(`${name}: ${e.message}\n`); return 2; }
       throw e;
     }
-    return this.withArgs(name, args, () => this.execNodes(nodes, io));
+    const savedTraps = this.traps;
+    this.traps = new Map();
+    let st = await this.withArgs(name, args, () => this.execNodes(nodes, io));
+    const calm: IO = { ...io, cancelled: () => false };
+    if (st === 130 && this.traps.has("INT")) {
+      this.sys.signals.push({ pid: 0, sig: "INT-trapped" });
+      st = await this.withArgs(name, args, () => this.execNodes(parse(this.traps.get("INT")!), calm));
+    }
+    if (this.traps.has("EXIT")) await this.withArgs(name, args, () => this.execNodes(parse(this.traps.get("EXIT")!), calm));
+    this.traps = savedTraps;
+    return st;
   }
 
   complete(line: string): string[] {
@@ -453,6 +465,18 @@ const inputs = (sh: Shell, files: string[], stdin: string, io: IO, cmd: string):
   for (const f of files) { const t = readNode(sh, f, io, cmd); if (t === null) return null; all += t; }
   return all;
 };
+/** Signals: number and default action. */
+const SIGNALS: Record<string, [number, string]> = {
+  HUP: [1, "terminate (often used as \"reload config\")"], INT: [2, "terminate (Ctrl+C)"], QUIT: [3, "core dump (Ctrl+\\)"], ILL: [4, "core dump"], ABRT: [6, "core dump (abort())"],
+  FPE: [8, "core dump (divide by zero)"], KILL: [9, "terminate, can't be caught"], USR1: [10, "terminate (free for your program)"], SEGV: [11, "core dump (bad memory access)"],
+  USR2: [12, "terminate (free for your program)"], PIPE: [13, "terminate (writing to a closed pipe)"], ALRM: [14, "terminate (alarm())"], TERM: [15, "terminate (polite stop)"],
+  CHLD: [17, "ignore (a child finished)"], CONT: [18, "continue"], STOP: [19, "stop, can't be caught"], TSTP: [20, "stop (Ctrl+Z)"], WINCH: [28, "ignore (window resized)"],
+};
+const sigName = (x: string) => {
+  const u = x.toUpperCase().replace(/^SIG/, "");
+  if (/^\d+$/.test(u)) return Object.entries(SIGNALS).find(([, [n]]) => n === Number(u))?.[0] ?? u;
+  return u;
+};
 const lines = (t: string) => (t.endsWith("\n") ? t.slice(0, -1) : t).split("\n");
 const fmtDate = (d: Date) => d.toLocaleString("en-GB", { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).replace(",", "");
 
@@ -461,8 +485,8 @@ const MAN: Record<string, string> = {
   cat: "print a file", echo: "print text (echo hi > file writes it)", mkdir: "make a folder (-p makes parents)", touch: "make an empty file",
   rm: "remove files (-r folders)", cp: "copy", mv: "move or rename", head: "first lines (-n N)", tail: "last lines (-n N)", wc: "count lines, words, bytes",
   grep: "find lines that match (-i ignore case, -n line numbers, -c count)", chmod: "change permissions (chmod +x file, chmod 644 file)",
-  whoami: "your user name", sudo: "run one command as root", ps: "list processes (ps aux)", kill: "stop a process by PID", uname: "kernel and machine (-a)",
-  top: "busiest processes (one snapshot)", nice: "start a command with lower priority", renice: "change a running process's nice value", chrt: "show or set real-time scheduling",
+  whoami: "your user name", sudo: "run one command as root", ps: "list processes (ps aux)", kill: "send a signal to a process (kill -l lists them)", uname: "kernel and machine (-a)",
+  top: "busiest processes (one snapshot)", pstree: "processes as a family tree", trap: "run a command when a signal arrives (in scripts)", seq: "count: seq 1 5", test: "check files, text and numbers ([ ] is the same)", nice: "start a command with lower priority", renice: "change a running process's nice value", chrt: "show or set real-time scheduling",
   free: "memory use (-h)", df: "disk space (-h)", dmesg: "kernel messages", history: "commands you ran", clear: "clear the screen", man: "a short manual",
   find: "search for files (find . -name '*.txt')", sort: "sort lines", uniq: "drop repeated lines", which: "where a command lives", env: "environment variables",
   export: "set an environment variable", sleep: "wait N seconds", date: "the date and time", uptime: "how long the system has run", hostname: "the machine name",
@@ -506,7 +530,7 @@ const COMMANDS: Record<string, Cmd> = {
         if (n.kind === "dir") io.out(`total ${items.length * 4}\n`);
         for (const c of items) {
           const size = c.read ? 4096 : c.kind === "dir" ? 4096 : c.content.length;
-          io.out(`${modeString(c)} 1 ${c.owner.padEnd(7)} ${(c.owner === "learner" ? "learner" : c.name.startsWith("gpio") ? "gpio" : "root").padEnd(7)} ${String(size).padStart(5)} ${fmtDate(c.mtime)} ${show(c)}${c.kind === "dir" ? "/" : ""}\n`);
+          io.out(`${modeString(c)} 1 ${c.owner.padEnd(7)} ${(c.owner === "learner" ? "learner" : c.name.startsWith("gpio") ? "gpio" : "root").padEnd(7)} ${String(size).padStart(5)} ${fmtDate(c.mtime)} ${show(c)}${c.kind === "dir" ? "/" : ""}${c.link ? ` -> ${c.link}` : ""}\n`);
         }
       } else if (items.length) io.out(items.map((c) => show(c) + (c.kind === "dir" ? "/" : (c.mode & 0o111) ? "*" : "")).join("  ") + "\n");
     }
@@ -843,16 +867,40 @@ const COMMANDS: Record<string, Cmd> = {
   },
   kill: (args, _i, io, sh) => {
     const s = sh.sys;
-    const pids = args.filter((a) => !a.startsWith("-")).map(Number);
-    if (!pids.length) { io.err("kill: usage: kill [-9] pid\n"); return 2; }
+    if (args[0] === "-l" || args[0] === "-L") { io.out(Object.entries(SIGNALS).map(([n, [num]]) => `${String(num).padStart(2)}) SIG${n}`).join("\n") + "\n"); return 0; }
+    let sig = "TERM";
+    const pids: number[] = [];
+    for (let k = 0; k < args.length; k++) {
+      const a = args[k];
+      if (a === "-s" || a === "-n") { sig = sigName(args[++k] ?? ""); continue; }
+      if (a.startsWith("-")) { sig = sigName(a.slice(1)); continue; }
+      pids.push(Number(a));
+    }
+    if (!SIGNALS[sig]) { io.err(`bash: kill: ${sig}: invalid signal specification (kill -l lists them)\n`); return 1; }
+    if (!pids.length) { io.err("kill: usage: kill [-SIGNAL] PID   (kill -l lists the signals)\n"); return 2; }
     for (const pid of pids) {
-      const i = s.procs.findIndex((p) => p.pid === pid);
-      if (i < 0) { io.err(`bash: kill: (${pid}) - No such process\n`); return 1; }
-      if (s.procs[i].user !== s.user && !s.isRoot()) { io.err(`bash: kill: (${pid}) - Operation not permitted\n`); return 1; }
+      const p = s.findProc(pid);
+      if (!p) { io.err(`bash: kill: (${pid}) - No such process\n`); return 1; }
+      if (p.user !== s.user && !s.isRoot()) { io.err(`bash: kill: (${pid}) - Operation not permitted\n`); return 1; }
       if (pid === 1) { io.err("bash: kill: (1) - Operation not permitted (that is init: the system needs it)\n"); return 1; }
-      s.dmesg.push(`[${s.uptime().toFixed(6).padStart(12)}] process ${pid} (${s.procs[i].cmd.split(" ")[0]}) killed`);
+      const name = p.cmd.split(" ")[0].split("/").pop();
+      s.signals.push({ pid, sig });
+      if (sig === "STOP" || sig === "TSTP") { p.state = "T"; io.out(`[${name} ${pid} is stopped (state T). kill -CONT ${pid} resumes it]\n`); continue; }
+      if (sig === "CONT") { p.state = "S"; continue; }
+      if (sig === "USR1" && pid === 1059) { io.out(`[motor_ctrl caught SIGUSR1: printing its status]\nmotor_ctrl: speed=1200rpm temp=41C errors=0\n`); continue; }
+      if (sig === "HUP" && pid === 1059) { io.out("[motor_ctrl caught SIGHUP: reloading /etc/motor.conf]\n"); continue; }
+      if (sig === "TERM" && pid === 1059) io.out("[motor_ctrl caught SIGTERM: ramping the motor down safely, closing files, then exiting]\n");
+      else if (sig === "KILL" && pid === 1059) io.out("[motor_ctrl got SIGKILL: it can't catch this, so it died instantly. The motor was left running!]\n");
+      else if (["USR1", "USR2", "HUP", "CHLD", "WINCH"].includes(sig)) { io.out(`[${name} has no handler for SIG${sig}${sig === "CHLD" || sig === "WINCH" ? ", which is ignored by default" : ", so the default action applies: it terminates"}]\n`); if (sig === "CHLD" || sig === "WINCH") continue; }
+      s.dmesg.push(`[${s.uptime().toFixed(6).padStart(12)}] process ${pid} (${name}) ended by SIG${sig}`);
       s.removeProc(pid);
     }
+    return 0;
+  },
+  trap: (args, _i, io, sh) => {
+    if (!args.length) { for (const [k, v] of sh.traps) io.out(`trap -- '${v}' ${k}\n`); return 0; }
+    const [cmd, ...sigs] = args;
+    for (const x of sigs) { const n = x === "0" || x.toUpperCase() === "EXIT" ? "EXIT" : sigName(x); if (cmd === "-" || cmd === "") sh.traps.delete(n); else sh.traps.set(n, cmd); }
     return 0;
   },
   uname: (args, _i, io) => {

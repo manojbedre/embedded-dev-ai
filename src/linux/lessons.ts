@@ -1061,6 +1061,98 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     ],
     hardware: true,
   },
+  {
+    slug: "ipc",
+    track: "How Linux works",
+    title: "16. Files, signals and talking between programs",
+    goal: "Understand file descriptors, how pipes and redirection really work, what signals are, and the ways processes exchange data (IPC).",
+    why: "Real embedded products are several programs working together: a sensor reader, a controller, a web UI. How they talk, and how they shut down cleanly when told to, is everyday design work and a favourite interview topic.",
+    terms: [
+      { term: "File descriptor (fd)", meaning: "A small number a process uses for an open file, pipe, device or socket. 0 = standard input, 1 = standard output, 2 = standard error." },
+      { term: "Redirection", meaning: "Pointing an fd somewhere else: > file for fd 1, 2> file for fd 2, 2>&1 sends errors where output goes." },
+      { term: "Pipe", meaning: "A one-way channel in the kernel: what one process writes into one end, the other reads from the other. cmd1 | cmd2 connects cmd1's fd 1 to cmd2's fd 0." },
+      { term: "Signal", meaning: "A tiny notification the kernel delivers to a process: SIGINT (Ctrl+C), SIGTERM (please stop), SIGKILL (stop now), SIGSEGV (bad memory access)…" },
+      { term: "Signal handler", meaning: "A function the program registers to run when a signal arrives, for example to save data before exiting. In a script: trap." },
+      { term: "IPC", meaning: "Inter-process communication: pipes, FIFOs, message queues, shared memory, sockets, signals, D-Bus." },
+    ],
+    concepts: [
+      {
+        title: "Everything open is a numbered file descriptor",
+        body: [
+          "When a program calls open(\"/dev/ttyS0\", O_RDWR), the kernel returns the lowest free number, say 3. From then on the program just says read(3, …) and write(3, …). The same calls work for files, serial ports, pipes and network sockets, which is the \"everything is a file\" idea from lesson 0, seen from C.",
+          "Every process starts with three already open: 0 (stdin, the keyboard), 1 (stdout, the screen) and 2 (stderr, also the screen, kept separate so errors don't get mixed into data).",
+        ],
+        example: { cmd: "ls -l /proc/1031/fd", out: "lrwx------ 1 learner ... 0 -> /dev/null\nlrwx------ 1 learner ... 1 -> /var/log/camera.log\nlrwx------ 1 learner ... 2 -> /var/log/camera.log\nlrwx------ 1 learner ... 3 -> /dev/video0\nlrwx------ 1 learner ... 4 -> socket:[20481]\nlrwx------ 1 learner ... 5 -> pipe:[19876]\n...", note: "camera_app's fd 3 is the camera, fd 4 a network socket, fd 5 a pipe. motor_ctrl's fd 1 is the other end of the same pipe [19876]: that is how the two talk." },
+      },
+      {
+        title: "Redirection and pipes, from the inside",
+        body: [
+          "Before starting a command, the shell rearranges its file descriptors. For ls > out.txt, it opens out.txt and puts it at fd 1 (the dup2() call), then runs ls. ls has no idea: it just writes to fd 1 as always.",
+          "For a | b, the shell asks the kernel for a pipe (the pipe() call gives two fds, a read end and a write end), starts both programs, and connects a's fd 1 to the write end and b's fd 0 to the read end. Both run at the same time; if b is slow, a blocks when the pipe's buffer (64 KB) is full.",
+        ],
+        example: { cmd: "ls notes.txt nothing.txt > out.txt 2> err.txt\ncat out.txt\ncat err.txt", out: "notes.txt\nls: cannot access 'nothing.txt': No such file or directory", note: "Output and errors went to different files because they are different fds." },
+      },
+      {
+        title: "Signals: tapping a process on the shoulder",
+        body: [
+          "A signal interrupts a process wherever it is and runs a handler, or the default action: terminate, dump core, stop or ignore. Ctrl+C sends SIGINT to the foreground program; kill PID sends SIGTERM; a crash sends SIGSEGV; a child ending sends SIGCHLD to its parent.",
+          "Two signals can't be caught or ignored: SIGKILL (9) and SIGSTOP. That's why kill -9 always works, and also why it's a last resort: the program gets no chance to save files, release hardware or stop a motor. Always try SIGTERM first.",
+        ],
+        table: [
+          ["Signal", "Number", "Sent by", "Default", "Can catch?"],
+          ["SIGINT", "2", "Ctrl+C", "Terminate", "Yes"],
+          ["SIGTERM", "15", "kill PID, systemd at shutdown", "Terminate", "Yes: clean up and exit"],
+          ["SIGKILL", "9", "kill -9 PID, the OOM killer", "Terminate", "No"],
+          ["SIGSEGV", "11", "The kernel, after a bad memory access", "Core dump", "Yes, but rarely useful"],
+          ["SIGCHLD", "17", "The kernel, when a child exits", "Ignore", "Yes: call wait() here"],
+          ["SIGUSR1/2", "10/12", "Your own programs", "Terminate", "Yes: use them for \"print status\" or \"rotate logs\""],
+          ["SIGHUP", "1", "Terminal closed; by convention \"reload config\"", "Terminate", "Yes"],
+        ],
+        example: { cmd: "kill -USR1 1059\nkill 1059", out: "[motor_ctrl caught SIGUSR1: printing its status]\nmotor_ctrl: speed=1200rpm temp=41C errors=0\n[motor_ctrl caught SIGTERM: ramping the motor down safely, closing files, then exiting]", note: "In C: signal(SIGTERM, on_term) or better sigaction(). In a shell script: trap." },
+      },
+      {
+        title: "Choosing an IPC method",
+        body: ["Every method below is a different trade-off between speed, simplicity and whether the programs must be on the same machine."],
+        table: [
+          ["Method", "How it works", "Good for"],
+          ["Pipe", "One-way byte stream between related processes", "Chaining commands, parent to child"],
+          ["Named pipe (FIFO)", "A pipe with a name in the file system (mkfifo)", "Unrelated processes, simple streams"],
+          ["Message queue", "The kernel keeps separate messages, optionally with priorities (mq_open)", "Commands and events between daemons"],
+          ["Shared memory", "The same physical pages mapped into both processes (shm_open + mmap)", "Fastest: camera frames, big buffers. Needs a semaphore or mutex"],
+          ["Unix socket", "Like a network socket, but local; two-way", "Client and server on one board (many daemons use these)"],
+          ["TCP/UDP socket", "Network communication", "Talking to other machines, web UIs"],
+          ["Signal", "A number, no data", "Notifications: stop, reload, print status"],
+          ["D-Bus", "A message bus built on Unix sockets", "System services (Bluetooth, NetworkManager)"],
+        ],
+      },
+    ],
+    tasks: [
+      { text: "List camera_app's open file descriptors.", hint: "ls -l /proc/1031/fd", done: (sh) => ran(sh, /^ls\b.*\/proc\/\d+\/fd/) },
+      { text: "Send errors to their own file with 2>, then read it.", hint: "ls notes.txt nothing.txt > out.txt 2> err.txt   then   cat err.txt", done: (sh) => sh.log.some((e) => /\s2>\s*\S/.test(e.line)) && [...(sh.sys.find("/home/learner")?.children.values() ?? [])].some((n) => n.kind === "file" && /No such file/.test(n.content)) },
+      { text: "List all the signals.", hint: "kill -l", done: (sh) => ran(sh, /^kill\s+-l/) },
+      { text: "Ask motor_ctrl (PID 1059) for its status with SIGUSR1.", hint: "kill -USR1 1059", done: (sh) => sh.sys.signals.some((x) => x.pid === 1059 && x.sig === "USR1") },
+      { text: "Stop motor_ctrl politely, with SIGTERM (not -9).", hint: "kill 1059", done: (sh) => sh.sys.signals.some((x) => x.pid === 1059 && x.sig === "TERM") },
+      {
+        text: "Write cleanup.sh that loops forever but catches Ctrl+C with trap, prints a goodbye and exits. Run it and press Ctrl+C.",
+        hint: "nano cleanup.sh   then   chmod +x cleanup.sh   then   ./cleanup.sh   then press Ctrl+C",
+        code: "#!/bin/bash\non_stop() {\n  echo \"Caught Ctrl+C: switching the LED off and exiting cleanly\"\n  exit 0\n}\ntrap on_stop INT\necho \"Working... press Ctrl+C\"\nwhile true; do\n  sleep 1\ndone",
+        done: (sh) => sh.sys.signals.some((x) => x.sig === "INT-trapped"),
+      },
+    ],
+    mistakes: [
+      "Reaching for kill -9 first: the program can't clean up. Send SIGTERM, wait a moment, and only then use -9.",
+      "Writing 2>&1 > file and expecting both in the file: order matters. > file 2>&1 is the one that works.",
+      "Using shared memory without a lock: it is the fastest IPC precisely because the kernel does nothing to keep the two sides apart.",
+      "Doing real work inside a C signal handler (printf, malloc): only async-signal-safe functions are allowed there. Set a flag and handle it in the main loop.",
+    ],
+    interview: [
+      { q: "What is a file descriptor?", a: "A small non-negative integer that indexes the process's table of open files. Each entry points to a kernel open-file object (with its offset and flags) for a file, device, pipe or socket. 0, 1 and 2 are stdin, stdout and stderr. fork() copies the table, so parent and child share open files; dup2() duplicates an fd onto a chosen number, which is how redirection works." },
+      { q: "How does the shell implement cmd1 | cmd2?", a: "It calls pipe() to get a read fd and a write fd, then forks twice. In the first child it dup2()s the write end onto fd 1 and execs cmd1; in the second it dup2()s the read end onto fd 0 and execs cmd2. All unused ends are closed (otherwise cmd2 never sees end-of-file), and the shell waits for both." },
+      { q: "Difference between SIGTERM and SIGKILL?", a: "SIGTERM (15) is a request: the process can catch it, clean up (flush files, release hardware, stop actuators) and exit, or even ignore it. SIGKILL (9) can't be caught, blocked or ignored; the kernel terminates the process immediately. Graceful shutdown should always try SIGTERM first; systemd does exactly that, then sends SIGKILL after a timeout." },
+      { q: "Which IPC mechanism would you choose to send video frames between two processes, and why?", a: "Shared memory (shm_open + mmap, or DMA-BUF for hardware buffers), because frames are large and copying them through a pipe or socket wastes CPU and memory bandwidth. I'd pair it with a synchronization mechanism, such as a POSIX semaphore, a futex-based mutex in the shared area, or an eventfd/socket message to signal that a frame is ready, and use a ring of buffers so producer and consumer don't block each other." },
+      { q: "What can and can't you do in a signal handler?", a: "The handler can interrupt the program at any instruction, so it may only call async-signal-safe functions (write, _exit, sem_post, setting a volatile sig_atomic_t flag…). printf, malloc and most library calls aren't safe because they may hold internal locks. Best practice: set a flag or write to a self-pipe/eventfd, and do the real work in the main loop. Use sigaction() rather than signal() for well-defined behaviour." },
+    ],
+  },
 ];
 
 export const linuxLessonBySlug = (slug: string) => LINUX_LESSONS.find((l) => l.slug === slug);
