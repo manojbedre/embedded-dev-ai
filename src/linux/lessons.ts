@@ -688,7 +688,7 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     hardware: true,
   },
   {
-    slug: "processes",
+    slug: "processes-threads",
     track: "How Linux works",
     title: "11. Processes and threads",
     goal: "Know what a process and a thread really are, how they are created, the states they move through, and what a context switch costs.",
