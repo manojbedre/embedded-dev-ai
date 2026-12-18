@@ -41,6 +41,8 @@ export class LinuxSystem {
   buttonPressed = false;
   /** Set once the learner read GPIO 27 while the button was held. */
   sawButtonPressed = false;
+  /** Set once GPIO 17 was switched on while the button was held (a button script works). */
+  ledFollowedButton = false;
   /** Listeners redraw the hardware picture when a GPIO changes. */
   onChange: (() => void) | null = null;
 
@@ -138,7 +140,9 @@ export class LinuxSystem {
         if (g.direction !== "out") return "write error: Operation not permitted (set direction to out first)";
         const v = t.trim();
         if (v !== "0" && v !== "1") return "write error: Invalid argument";
-        g.value = v === "1" ? 1 : 0; this.onChange?.(); return null;
+        g.value = v === "1" ? 1 : 0;
+        if (n === 17 && g.value === 1 && this.buttonPressed && g.direction === "out") this.ledFollowedButton = true;
+        this.onChange?.(); return null;
       }, 0o644);
       this.dmesg.push(`[${this.uptime().toFixed(6).padStart(12)}] gpio-${n}: exported to user space`);
     } else {

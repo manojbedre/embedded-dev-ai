@@ -10,14 +10,17 @@ export function LinuxLessonList() {
     <>
       <div className="progress-bar"><div style={{ width: `${(done / LINUX_LESSONS.length) * 100}%` }} /></div>
       <p className="small muted">{done} of {LINUX_LESSONS.length} lessons complete. Progress is saved in this browser.</p>
+      {(["Basic Linux", "Shell scripting"] as const).map((track) => (
+      <section key={track}>
+      <h2 className="track-title">{track}</h2>
       <ol className="lesson-list">
-        {LINUX_LESSONS.map((l) => {
+        {LINUX_LESSONS.filter((l) => (l.track ?? "Basic Linux") === track).map((l) => {
           const p = progress[`linux/${l.slug}`];
           return (
             <li key={l.slug} className={p?.done ? "done" : ""}>
               <Link href={`/linux/${l.slug}/`}>
                 <div className="ll-top">
-                  <span className="badge">Basic Linux</span>
+                  <span className="badge">{track}</span>
                   <span className="small muted">{l.tasks.length} tasks</span>
                   {l.hardware && <span className="badge">LED + button</span>}
                   {p?.done && <span className="badge ok">Complete</span>}
@@ -29,6 +32,8 @@ export function LinuxLessonList() {
           );
         })}
       </ol>
+      </section>
+      ))}
     </>
   );
 }

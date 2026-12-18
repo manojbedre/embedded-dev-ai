@@ -444,3 +444,13 @@ button.link:hover { text-decoration: underline; }
 .notes-empty { padding: 10px 2px; }
 button.danger { background: var(--err); color: #fff; border-color: var(--err); }
 .ok-text { color: var(--ok); } .err-text { color: var(--err); } .backup { margin-bottom: 2em; } .backup .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+.lx-term-wrap { position: relative; }
+.lx-editor { position: absolute; inset: 0; z-index: 5; display: flex; flex-direction: column; background: #05080f; border: 1px solid var(--accent); border-radius: 8px; }
+.lx-ed-head { display: flex; gap: 10px; align-items: baseline; padding: 8px 12px; border-bottom: 1px solid var(--line); background: #0d1526; border-radius: 8px 8px 0 0; flex-wrap: wrap; }
+.lx-ed-head .small { margin-left: auto; }
+.lx-ed-text { flex: 1; resize: none; background: transparent; color: #e5e7eb; border: 0; outline: none; padding: 12px 14px; font: 14px/1.5 var(--mono); tab-size: 2; }
+.lx-ed-bar { display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); }
+.track-title { margin-top: 1.4em; }
+.lx-code { margin-top: 6px; border: 1px solid var(--line); border-radius: 6px; background: #05080f; }
+.lx-code-bar { display: flex; gap: 8px; justify-content: space-between; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.lx-code pre { margin: 0; padding: 8px 10px; font-size: 12.5px; line-height: 1.45; color: #a5f3fc; overflow-x: auto; max-height: 260px; }

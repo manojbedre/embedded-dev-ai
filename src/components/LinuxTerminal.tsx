@@ -19,6 +19,22 @@ export function LinuxTerminal({ shell, onRan, typeRef }: {
   const [busy, setBusy] = useState(false);
   const [prompt, setPrompt] = useState(() => shell.prompt());
   const histPos = useRef<number | null>(null);
+  const pending = useRef<string[]>([]);
+  const [more, setMore] = useState(false);
+  const [edit, setEdit] = useState<{ path: string; text: string; done: (t: string | null) => void } | null>(null);
+  const editBox = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    shell.editor = (path, text) => new Promise((done) => setEdit({ path, text, done }));
+    return () => { shell.editor = null; };
+  }, [shell]);
+  useEffect(() => { if (edit) setTimeout(() => editBox.current?.focus(), 0); }, [edit]);
+  const closeEditor = (save: boolean) => {
+    if (!edit) return;
+    edit.done(save ? editBox.current?.value ?? edit.text : null);
+    setEdit(null);
+    setTimeout(() => input.current?.focus(), 0);
+  };
   const cancel = useRef(false);
   const input = useRef<HTMLInputElement>(null);
   const screen = useRef<HTMLDivElement>(null);
@@ -43,10 +59,15 @@ export function LinuxTerminal({ shell, onRan, typeRef }: {
 
   const submit = async () => {
     if (busy) return;
-    const cmd = line;
+    const typed = line;
     setLine("");
     histPos.current = null;
-    add(prompt + cmd + "\n", "cmd");
+    add((more ? "> " : prompt) + typed + "\n", "cmd");
+    pending.current.push(typed);
+    const cmd = pending.current.join("\n");
+    if (shell.needsMore(cmd)) { setMore(true); return; }
+    pending.current = [];
+    setMore(false);
     cancel.current = false;
     setBusy(true);
     try {
@@ -70,7 +91,7 @@ export function LinuxTerminal({ shell, onRan, typeRef }: {
     else if (e.key === "c" && e.ctrlKey) {
       e.preventDefault();
       if (busy) { cancel.current = true; add("^C\n", "err"); }
-      else { add(prompt + line + "^C\n", "cmd"); setLine(""); }
+      else { add((more ? "> " : prompt) + line + "^C\n", "cmd"); setLine(""); pending.current = []; setMore(false); }
     } else if (e.key === "l" && e.ctrlKey) { e.preventDefault(); setChunks([]); }
     else if (e.key === "ArrowUp") {
       e.preventDefault();
@@ -96,10 +117,35 @@ export function LinuxTerminal({ shell, onRan, typeRef }: {
   };
 
   return (
+    <div className="lx-term-wrap">
+    {edit && (
+      <div className="lx-editor" role="dialog" aria-label={`Editing ${edit.path}`}>
+        <div className="lx-ed-head"><b>nano</b> <span className="mono">{edit.path}</span><span className="small muted">Ctrl+S save and close · Esc close without saving · Tab inserts 2 spaces</span></div>
+        <textarea
+          ref={editBox}
+          className="lx-ed-text"
+          defaultValue={edit.text}
+          spellCheck={false}
+          onKeyDown={(e) => {
+            if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "o")) { e.preventDefault(); closeEditor(true); }
+            else if (e.key === "Escape" || ((e.ctrlKey || e.metaKey) && e.key === "x")) { e.preventDefault(); closeEditor(false); }
+            else if (e.key === "Tab") {
+              e.preventDefault();
+              const t = e.currentTarget, a = t.selectionStart;
+              t.setRangeText("  ", a, t.selectionEnd, "end");
+            }
+          }}
+        />
+        <div className="lx-ed-bar">
+          <button className="primary" onClick={() => closeEditor(true)}>Save and close</button>
+          <button onClick={() => closeEditor(false)}>Close without saving</button>
+        </div>
+      </div>
+    )}
     <div className="lx-term" ref={screen} onClick={() => { if (!window.getSelection()?.toString()) input.current?.focus(); }}>
       {chunks.map((c, i) => <span key={i} className={`lx-${c.kind}`}>{c.text}</span>)}
       <div className="lx-line">
-        {!busy && <span className="lx-prompt">{prompt}</span>}
+        {!busy && <span className="lx-prompt">{more ? "> " : prompt}</span>}
         <input
           ref={input}
           className="lx-input"
@@ -113,6 +159,7 @@ export function LinuxTerminal({ shell, onRan, typeRef }: {
           placeholder={busy ? "running… (Ctrl+C stops it)" : ""}
         />
       </div>
+    </div>
     </div>
   );
 }

@@ -4,13 +4,27 @@ import { LINUX_LESSONS } from "./lessons";
 
 const io = { out: () => {}, err: () => {}, cancelled: () => false };
 
-/** Solve each lesson with the hint commands; a few need a little help. */
+/** Run a command and press Ctrl+C after a moment, as a learner would. */
+async function runThenStop(sh: Shell, cmd: string, during?: () => void) {
+  let stop = false;
+  const p = sh.run(cmd, { ...io, cancelled: () => stop });
+  await new Promise((r) => setTimeout(r, 400));
+  during?.();
+  await new Promise((r) => setTimeout(r, 400));
+  stop = true;
+  await p;
+}
+
+/** Solve each lesson the way its hints say, and check every task ticks. */
 describe("linux lessons", () => {
   for (const lesson of LINUX_LESSONS) {
     it(`${lesson.slug}: every task can be completed`, async () => {
       const sh = new Shell();
+      let code = "";
+      sh.editor = async () => code;
       expect(lesson.tasks.every((t) => !t.done(sh))).toBe(true);
       for (const t of lesson.tasks) {
+        if (t.code) code = t.code;
         if (t.hint.startsWith("kill")) {
           const pid = sh.sys.procs.find((p) => p.cmd.includes("sensor_logger"))!.pid;
           await sh.run(`kill ${pid}`, io);
@@ -19,8 +33,14 @@ describe("linux lessons", () => {
           sh.sys.setButton(true);
           await sh.run("cat /sys/class/gpio/gpio27/value", io);
           sh.sys.setButton(false);
+        } else if (lesson.slug === "button-script" && /\.\/button\.sh|press and hold|Ctrl\+C/.test(t.hint)) {
+          if (t.hint.startsWith("chmod")) await sh.run("chmod +x button.sh", io);
+          if (!t.done(sh)) await runThenStop(sh, "./button.sh", () => sh.sys.setButton(true));
+          sh.sys.setButton(false);
+        } else if (/Ctrl\+C/.test(t.hint)) {
+          await runThenStop(sh, t.hint.split(/\s{3}then\s{3}/)[0]);
         } else {
-          for (const cmd of t.hint.split(/\s{3}then\s{3}/)) await sh.run(cmd.trim(), io);
+          for (const cmd of t.hint.split(/\s{3}(?:then|and)\s{3}/)) await sh.run(cmd.trim(), io);
         }
         expect(t.done(sh), `${lesson.slug}: ${t.text}`).toBe(true);
       }

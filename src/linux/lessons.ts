@@ -8,6 +8,8 @@ export interface LinuxTask {
   text: string;
   /** A command that does it, shown on "Show me". */
   hint: string;
+  /** An example script for this task, shown with a Copy button. */
+  code?: string;
   /** True once the learner has done it. */
   done: (sh: Shell) => boolean;
 }
@@ -26,6 +28,8 @@ export interface LinuxConcept {
 
 export interface LinuxLesson {
   slug: string;
+  /** Which part of the Linux track this lesson belongs to. */
+  track?: "Basic Linux" | "Shell scripting";
   title: string;
   goal: string;
   /** Why an embedded developer needs this. */
@@ -44,6 +48,10 @@ export interface LinuxLesson {
 const ran = (sh: Shell, re: RegExp, any = false) => sh.log.some((e) => re.test(e.line.trim()) && (any || e.status === 0));
 const exists = (sh: Shell, path: string) => !!sh.sys.find(path);
 const read = (sh: Shell, path: string) => sh.sys.find(path)?.content ?? "";
+const file = (sh: Shell, name: string) => read(sh, `/home/learner/${name}`);
+/** Runs of a command (any status) with what they printed. */
+const runs = (sh: Shell, re: RegExp) => sh.log.filter((e) => re.test(e.line.trim()));
+
 
 export const LINUX_LESSONS: LinuxLesson[] = [
   {
@@ -430,6 +438,247 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       "Writing to value before setting direction out: the pin is still an input, so nothing lights.",
       "export twice: the second time says Device or resource busy. The pin is already yours; just carry on.",
       "Forgetting the pin numbers are the chip's GPIO numbers, not the header pin numbers printed on the board.",
+    ],
+    hardware: true,
+  },
+  {
+    slug: "first-script",
+    track: "Shell scripting",
+    title: "7. Your first script: variables and arguments",
+    goal: "Write a script in an editor, store values in variables, do maths, and pass values in from the command line.",
+    why: "On a real board you automate everything with scripts: start-up jobs, test sequences, flashing, collecting logs. A script is just the commands you already know, saved in a file so they run the same way every time.",
+    terms: [
+      { term: "Script", meaning: "A text file of shell commands that runs from top to bottom, like a program." },
+      { term: "#!/bin/bash (shebang)", meaning: "The first line. It tells Linux which program should run the file: here bash." },
+      { term: "Variable", meaning: "A named value: name=Manoj stores it, $name uses it. No spaces around =." },
+      { term: "$(command)", meaning: "Runs a command and puts its output right there: now=$(date)." },
+      { term: "$(( maths ))", meaning: "Whole-number arithmetic: $((3 * 4 + 1)) becomes 13." },
+      { term: "$1 $2 … $#", meaning: "Arguments: the words typed after the script's name. $1 is the first, $# how many there are." },
+      { term: "nano", meaning: "A small text editor. Here it opens over the terminal: Ctrl+S saves and closes, Esc closes without saving." },
+    ],
+    concepts: [
+      {
+        title: "Variables",
+        body: [
+          "A variable is a box with a name. You fill it with NAME=value and read it with $NAME. The shell replaces $NAME with the value before running the command.",
+          "Two rules catch everyone: no spaces around the = (name = x means \"run a command called name\"), and put \"double quotes\" around $NAME when the value might contain spaces.",
+        ],
+        example: { cmd: "board=\"Raspberry Pi\"\necho \"Hello from $board\"", out: "Hello from Raspberry Pi", note: "Single quotes would print $board literally: '$board' is never replaced." },
+      },
+      {
+        title: "Using the output of a command, and doing maths",
+        body: [
+          "$(command) runs the command first and drops its output in place. This is how scripts read sensors and files: v=$(cat /sys/class/gpio/gpio27/value).",
+          "$(( )) does whole-number maths with + - * / and % (remainder). Inside it you can drop the $ from variable names.",
+        ],
+        example: { cmd: "n=$(grep -c temp projects/sensor.log)\necho \"readings: $n, doubled: $((n * 2))\"", out: "readings: 24, doubled: 48", note: "grep -c counts matching lines." },
+      },
+      {
+        title: "A script, step by step",
+        body: [
+          "1) Open an editor: nano hello.sh.  2) Write #!/bin/bash on the first line, then your commands.  3) Save with Ctrl+S.  4) Make it executable: chmod +x hello.sh.  5) Run it: ./hello.sh.",
+          "Arguments make one script work for many cases. ./hello.sh Manoj puts Manoj into $1. ${1:-friend} means \"use $1, or the word friend if nothing was given\".",
+        ],
+        example: {
+          cmd: "cat hello.sh\n./hello.sh Manoj",
+          out: "#!/bin/bash\nname=${1:-friend}\necho \"Hello, $name!\"\necho \"You gave $# argument(s).\"\nHello, Manoj!\nYou gave 1 argument(s).",
+          note: "The first four lines are the file; the last two are what running it prints.",
+        },
+      },
+    ],
+    tasks: [
+      { text: "Store your name in a variable and print it with echo.", hint: "name=\"Manoj\"   then   echo \"Hello $name\"", done: (sh) => ran(sh, /^[A-Za-z_]\w*=/) && sh.log.some((e) => /^echo\b.*\$\{?[A-Za-z_]/.test(e.line) && e.status === 0) },
+      { text: "Do some maths with $(( )).", hint: "echo $((7 * 6))", done: (sh) => sh.log.some((e) => e.line.includes("$((") && e.status === 0) },
+      { text: "Save a command's output in a variable with $( ).", hint: "n=$(grep -c temp projects/sensor.log)   then   echo $n", done: (sh) => sh.log.some((e) => /^[A-Za-z_]\w*=\$\(/.test(e.line) && e.status === 0) },
+      {
+        text: "Write hello.sh with nano. Start it with #!/bin/bash and make it greet $1.",
+        hint: "nano hello.sh",
+        code: "#!/bin/bash\nname=${1:-friend}\necho \"Hello, $name!\"\necho \"You gave $# argument(s).\"",
+        done: (sh) => file(sh, "hello.sh").startsWith("#!") && /\$\{?1/.test(file(sh, "hello.sh")),
+      },
+      { text: "Make it executable and run it with your name after it.", hint: "chmod +x hello.sh   then   ./hello.sh Manoj", done: (sh) => runs(sh, /^(\.\/|bash\s+|sh\s+)hello\.sh\s+\S/).some((e) => e.status === 0) },
+    ],
+    mistakes: [
+      "name = Manoj (spaces around =): bash runs a command called name. Write name=Manoj.",
+      "echo '$name' prints $name: single quotes switch off variables. Use double quotes.",
+      "Forgetting #!/bin/bash or chmod +x: the script won't start with ./ (you can still run it as bash hello.sh).",
+    ],
+  },
+  {
+    slug: "decisions",
+    track: "Shell scripting",
+    title: "8. Making decisions: if, test and exit codes",
+    goal: "Make a script react to what it finds: a value too high, a missing file, a command that failed.",
+    why: "Board scripts constantly check things: is the sensor connected, did the build succeed, is the temperature too high. if and exit codes are how a script decides what to do next.",
+    terms: [
+      { term: "Exit code", meaning: "The number every command leaves behind when it finishes. 0 means success; anything else means a problem. $? holds the last one." },
+      { term: "if … then … fi", meaning: "Runs a block only when a command succeeds (exit code 0). fi is if backwards and closes it." },
+      { term: "[ ] (test)", meaning: "A command that checks something and exits 0 (true) or 1 (false). The spaces inside the brackets are required." },
+      { term: "-eq -ne -gt -lt -ge -le", meaning: "Number comparisons: equal, not equal, greater than, less than, greater or equal, less or equal." },
+      { term: "= and !=", meaning: "Text comparisons: [ \"$mode\" = \"auto\" ]." },
+      { term: "-f -d -e", meaning: "File checks: is it a file, a folder, does it exist at all." },
+      { term: "&& and ||", meaning: "Short ifs: a && b runs b only if a succeeded; a || b runs b only if a failed." },
+    ],
+    concepts: [
+      {
+        title: "Every command says if it worked",
+        body: [
+          "In C, main() returns 0 on success. Linux commands do the same, and the shell keeps the number in $?. This is the foundation for every decision in a script.",
+        ],
+        example: { cmd: "ls notes.txt\necho $?\nls nothing.txt\necho $?", out: "notes.txt\n0\nls: cannot access 'nothing.txt': No such file or directory\n2", note: "0 = it worked. 2 = ls's code for \"couldn't find it\"." },
+      },
+      {
+        title: "if runs a command and looks at its exit code",
+        body: [
+          "if is not like C's if (x > 3). It runs a command and checks whether it succeeded. Most of the time that command is [ ], which compares things.",
+          "So [ $t -gt 70 ] means \"is t greater than 70?\". Use -gt for numbers; > inside [ ] would mean \"redirect output to a file\".",
+        ],
+        example: {
+          cmd: "t=75\nif [ $t -gt 70 ]; then echo HOT; else echo OK; fi",
+          out: "HOT",
+          note: "On one line, ; separates the parts. In a script you can put then, else and fi on their own lines.",
+        },
+      },
+      {
+        title: "Several choices with elif, and stopping with exit",
+        body: [
+          "elif adds another check. exit 1 stops a script early with an error code, so whoever ran it (you, or another script) knows something went wrong.",
+          "A good habit: check the arguments first. If $# is 0, print how to use the script and exit 1.",
+        ],
+        example: {
+          cmd: "cat temp.sh",
+          out: "#!/bin/bash\nif [ $# -lt 1 ]; then\n  echo \"usage: $0 TEMPERATURE\"\n  exit 1\nfi\nif [ $1 -gt 70 ]; then\n  echo \"HOT: $1\"\nelif [ $1 -gt 40 ]; then\n  echo \"WARM: $1\"\nelse\n  echo \"OK: $1\"\nfi",
+          note: "Indenting the inside of each block is optional, but it makes scripts much easier to read.",
+        },
+      },
+    ],
+    tasks: [
+      { text: "Run a command that fails, then look at its exit code.", hint: "ls nothing.txt   then   echo $?", done: (sh) => runs(sh, /^echo\s+\$\?$/).some((e) => e.out.trim() !== "0") },
+      { text: "Write an if on one line that prints HOT when t is over 70.", hint: "t=75; if [ $t -gt 70 ]; then echo HOT; fi", done: (sh) => runs(sh, /\bif\b.*\bfi\b/).some((e) => e.status === 0 && /HOT/i.test(e.out)) },
+      { text: "Use && or || to run a command only if a file exists.", hint: "[ -f notes.txt ] && echo \"notes found\"", done: (sh) => runs(sh, /\[\s+-[fde]\s+\S+\s+\]\s*(&&|\|\|)/).length > 0 },
+      {
+        text: "Write temp.sh: it prints HOT above 70, WARM above 40, otherwise OK, and a usage message if no number is given.",
+        hint: "nano temp.sh",
+        code: "#!/bin/bash\nif [ $# -lt 1 ]; then\n  echo \"usage: $0 TEMPERATURE\"\n  exit 1\nfi\nif [ $1 -gt 70 ]; then\n  echo \"HOT: $1\"\nelif [ $1 -gt 40 ]; then\n  echo \"WARM: $1\"\nelse\n  echo \"OK: $1\"\nfi",
+        done: (sh) => /\bif\b/.test(file(sh, "temp.sh")) && /\belif\b/.test(file(sh, "temp.sh")),
+      },
+      {
+        text: "Test it three times: with 80, with 50 and with 20.",
+        hint: "chmod +x temp.sh   then   ./temp.sh 80   and   ./temp.sh 50   and   ./temp.sh 20",
+        done: (sh) => {
+          const r = runs(sh, /^(\.\/|bash\s+|sh\s+)temp\.sh\s+\d+/);
+          const out = (min: number, max: number, word: RegExp) => r.some((e) => { const n = Number(e.line.split(/\s+/)[1]); return n > min && n <= max && word.test(e.out); });
+          return out(70, 1e9, /HOT/i) && out(40, 70, /WARM/i) && out(-1e9, 40, /OK/i);
+        },
+      },
+      { text: "Run it with no number and check it stops with exit code 1.", hint: "./temp.sh   then   echo $?", done: (sh) => runs(sh, /^(\.\/|bash\s+|sh\s+)temp\.sh$/).some((e) => e.status === 1) },
+    ],
+    mistakes: [
+      "[$t -gt 70] without spaces: [ is a command, so it needs spaces around it just like any other command.",
+      "if [ $t > 70 ]: > means \"write to a file\" and creates a file called 70. Use -gt for numbers.",
+      "[ $mode = auto ] when mode is empty becomes [ = auto ], an error. Quote it: [ \"$mode\" = auto ].",
+    ],
+  },
+  {
+    slug: "loops",
+    track: "Shell scripting",
+    title: "9. Repeating work: for and while loops",
+    goal: "Repeat commands over a list of items or until something changes.",
+    why: "Reading a sensor every second, processing every log file, retrying until a device appears: all of these are loops. They are the heart of any monitoring or test script.",
+    terms: [
+      { term: "for … in … do … done", meaning: "Runs the block once for each item in a list, putting the item into a variable." },
+      { term: "while … do … done", meaning: "Keeps running the block as long as a command succeeds (exit code 0)." },
+      { term: "until", meaning: "The opposite of while: keeps going until the command succeeds." },
+      { term: "seq", meaning: "Prints a range of numbers: seq 1 5 gives 1 2 3 4 5, one per line." },
+      { term: "break / continue", meaning: "break leaves the loop now; continue skips to the next round." },
+      { term: "Ctrl+C", meaning: "Stops a running command or a loop that never ends." },
+    ],
+    concepts: [
+      {
+        title: "for: once per item",
+        body: [
+          "for takes a list and runs the block for each item. The list can be written out, come from seq, or be file names from a pattern like *.txt.",
+        ],
+        example: { cmd: "for pin in 17 27 22; do echo \"setting up GPIO $pin\"; done", out: "setting up GPIO 17\nsetting up GPIO 27\nsetting up GPIO 22", note: "Same idea as for (int i...) in C, but over a list of words." },
+      },
+      {
+        title: "while: keep going while something is true",
+        body: [
+          "while runs a check, and if it passes, runs the block, then checks again. Change something inside the loop (like a counter), or it never ends.",
+          "Board scripts often use while true with sleep inside: an endless loop that checks a sensor every second until you press Ctrl+C. That's the same as the while (1) loop in your STM32 main().",
+        ],
+        example: { cmd: "i=3\nwhile [ $i -gt 0 ]; do echo $i; i=$((i - 1)); done\necho Go!", out: "3\n2\n1\nGo!", note: "i=$((i - 1)) counts down, so the check eventually fails and the loop ends." },
+      },
+    ],
+    tasks: [
+      { text: "Print three GPIO numbers with a for loop.", hint: "for pin in 17 27 22; do echo \"GPIO $pin\"; done", done: (sh) => runs(sh, /^for\s/).some((e) => e.status === 0 && e.out.split("\n").filter(Boolean).length >= 3) },
+      { text: "Loop over numbers made by seq.", hint: "for n in $(seq 1 5); do echo \"reading $n\"; done", done: (sh) => runs(sh, /^for\s.*\bseq\b/).some((e) => e.status === 0) },
+      { text: "Count down from 3 with a while loop.", hint: "i=3; while [ $i -gt 0 ]; do echo $i; i=$((i - 1)); done", done: (sh) => runs(sh, /\bwhile\b.*\bdone\b/).some((e) => e.status === 0 && /3\s+2\s+1/.test(e.out)) },
+      {
+        text: "Write countdown.sh that counts down from $1 and then prints Go!",
+        hint: "nano countdown.sh   then   chmod +x countdown.sh   then   ./countdown.sh 3",
+        code: "#!/bin/bash\ni=${1:-3}\nwhile [ $i -gt 0 ]; do\n  echo $i\n  sleep 1\n  i=$((i - 1))\ndone\necho \"Go!\"",
+        done: (sh) => runs(sh, /^(\.\/|bash\s+|sh\s+)countdown\.sh\s+\d+/).some((e) => e.status === 0 && /Go/.test(e.out)),
+      },
+      { text: "Start an endless loop and stop it with Ctrl+C.", hint: "while true; do date; sleep 1; done   then press Ctrl+C", done: (sh) => runs(sh, /^while\s+(true|:)/).some((e) => e.status === 130) },
+    ],
+    mistakes: [
+      "Forgetting to change the counter in a while loop: it runs forever. Ctrl+C gets you out.",
+      "for f in ls: loops over the single word ls. You meant for f in $(ls), or better, for f in *.",
+      "No sleep in a polling loop: it uses 100% of the CPU. Even sleep 0.1 makes a huge difference on a small board.",
+    ],
+  },
+  {
+    slug: "button-script",
+    track: "Shell scripting",
+    title: "10. Project: a button that controls the LED",
+    goal: "Combine everything: a script that watches the button on GPIO 27 and switches the LED on GPIO 17.",
+    why: "This is a complete little embedded Linux program: set up hardware, loop forever, read an input, drive an output. Many real products start life as a script like this before being rewritten in C.",
+    terms: [
+      { term: "Polling", meaning: "Checking an input again and again in a loop, like reading IDR in your STM32 while (1) loop." },
+      { term: "Active low", meaning: "The button reads 0 when pressed because a pull-up resistor holds it at 1 otherwise." },
+      { term: "2>/dev/null", meaning: "Throws away error messages. Handy when export complains the pin is already exported." },
+    ],
+    concepts: [
+      {
+        title: "The plan",
+        body: [
+          "1) Export GPIO 17 and 27 and make 17 an output (from lesson 6).  2) Loop forever.  3) Read the button's value into a variable.  4) If it is 0 (pressed), write 1 to the LED, otherwise write 0.  5) Sleep a little so the CPU can rest.",
+          "Compare it with the STM32 version you wrote: the structure is identical. Only the way you reach the pins changed, from registers to files.",
+        ],
+        table: [
+          ["Step", "STM32 (registers)", "Linux (shell)"],
+          ["Set up output", "GPIOB->MODER |= 1 << 0", "echo out > …/gpio17/direction"],
+          ["Loop forever", "while (1) { … }", "while true; do … done"],
+          ["Read button", "GPIOC->IDR & (1 << 13)", "v=$(cat …/gpio27/value)"],
+          ["LED on", "GPIOB->ODR |= 1 << 0", "echo 1 > …/gpio17/value"],
+        ],
+      },
+      {
+        title: "The script",
+        body: ["Read it line by line before you type it. Every line is something you have already used."],
+        example: {
+          cmd: "cat button.sh",
+          out: "#!/bin/bash\nG=/sys/class/gpio\necho 17 > $G/export 2>/dev/null\necho 27 > $G/export 2>/dev/null\necho out > $G/gpio17/direction\necho \"Press the button (Ctrl+C to stop)\"\nwhile true; do\n  v=$(cat $G/gpio27/value)\n  if [ \"$v\" = \"0\" ]; then\n    echo 1 > $G/gpio17/value\n  else\n    echo 0 > $G/gpio17/value\n  fi\n  sleep 0.1\ndone",
+          note: "G=/sys/class/gpio saves typing the long path every time.",
+        },
+      },
+    ],
+    tasks: [
+      {
+        text: "Write button.sh with nano.",
+        hint: "nano button.sh",
+        code: "#!/bin/bash\nG=/sys/class/gpio\necho 17 > $G/export 2>/dev/null\necho 27 > $G/export 2>/dev/null\necho out > $G/gpio17/direction\necho \"Press the button (Ctrl+C to stop)\"\nwhile true; do\n  v=$(cat $G/gpio27/value)\n  if [ \"$v\" = \"0\" ]; then\n    echo 1 > $G/gpio17/value\n  else\n    echo 0 > $G/gpio17/value\n  fi\n  sleep 0.1\ndone",
+        done: (sh) => /gpio27/.test(file(sh, "button.sh")) && /gpio17/.test(file(sh, "button.sh")) && /\bwhile\b/.test(file(sh, "button.sh")),
+      },
+      { text: "Make it executable and start it.", hint: "chmod +x button.sh   then   ./button.sh", done: (sh) => sh.sys.ledFollowedButton || runs(sh, /^(\.\/|bash\s+|sh\s+)button\.sh/).some((e) => e.status !== 126 && e.status !== 127) },
+      { text: "Hold the button in the Board panel: the LED should light while you hold it.", hint: "press and hold the button on the right while the script runs", done: (sh) => sh.sys.ledFollowedButton },
+      { text: "Stop the script with Ctrl+C.", hint: "click in the terminal and press Ctrl+C", done: (sh) => runs(sh, /^(\.\/|bash\s+|sh\s+)button\.sh/).some((e) => e.status === 130) },
+    ],
+    mistakes: [
+      "Writing if [ $v = 0 ] while the pin isn't exported yet: $v is empty, and [ = 0 ] is an error. Export first, and quote \"$v\".",
+      "Using == inside [ ]: it works in bash but not in plain sh. = is the safe choice.",
+      "Forgetting sleep: the loop spins as fast as it can and the board feels slow.",
     ],
     hardware: true,
   },

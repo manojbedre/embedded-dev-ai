@@ -42,6 +42,20 @@ function GpioPanel({ shell, tick }: { shell: Shell; tick: number }) {
   );
 }
 
+/** An example script with a Copy button, to paste into nano. */
+function CodeSample({ code }: { code: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div className="lx-code">
+      <div className="lx-code-bar small muted">
+        Example script. Open nano, paste it (Ctrl+V), then save with Ctrl+S.
+        <button className="link" onClick={() => { navigator.clipboard?.writeText(code).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }); }}>{copied ? "Copied ✓" : "Copy"}</button>
+      </div>
+      <pre>{code}</pre>
+    </div>
+  );
+}
+
 export function LinuxLessonView({ slug }: { slug: string }) {
   const lesson = linuxLessonBySlug(slug)!;
   const idx = LINUX_LESSONS.indexOf(lesson);
@@ -82,7 +96,7 @@ export function LinuxLessonView({ slug }: { slug: string }) {
   return (
     <div className="lesson">
       <div className="lesson-head">
-        <div className="crumbs small muted"><Link href="/linux/">Linux</Link> / Basic Linux</div>
+        <div className="crumbs small muted"><Link href="/linux/">Linux</Link> / {lesson.track ?? "Basic Linux"}</div>
         <h1>{lesson.title}</h1>
         <p className="lead">{lesson.goal}</p>
         <div className="view-tabs">
@@ -146,7 +160,10 @@ export function LinuxLessonView({ slug }: { slug: string }) {
                     {t.text}
                     {!status[i] && (
                       shown.has(i)
-                        ? <div className="lx-hint"><code>{t.hint}</code> {!t.hint.includes("<") && !t.hint.includes("then") && <button className="link" onClick={() => typeRef.current?.(t.hint)}>Type it for me</button>}</div>
+                        ? <div className="lx-hint">
+                            <code>{t.hint}</code> {!t.hint.includes("<") && !t.hint.includes("then") && !t.hint.startsWith("press") && <button className="link" onClick={() => typeRef.current?.(t.hint)}>Type it for me</button>}
+                            {t.code && <CodeSample code={t.code} />}
+                          </div>
                         : <div><button className="link" onClick={() => setShown(new Set(shown).add(i))}>Show me</button></div>
                     )}
                   </div>

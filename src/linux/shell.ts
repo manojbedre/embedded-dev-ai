@@ -2,6 +2,7 @@
 // ; && ||, simple for loops, scripts with #!, sudo, and the commands the basic lessons use.
 
 import { LinuxSystem, modeString, type FileNode } from "./system";
+import { arith, Flow, Incomplete, parse, ScriptSyntaxError, testCmd, type Node } from "./script";
 
 export interface IO {
   out: (text: string) => void;
@@ -21,7 +22,14 @@ export function tokenize(line: string, env: Record<string, string>, status: numb
   let cur = "", has = false, i = 0;
   const expand = (s: string, j: number): [string, number] => {
     if (s[j + 1] === "?") return [String(status), j + 2];
-    if (s[j + 1] === "{") { const e = s.indexOf("}", j); const name = s.slice(j + 2, e); return [env[name] ?? "", e + 1]; }
+    if (/[0-9#@*]/.test(s[j + 1] ?? "")) return [env[s[j + 1] === "*" ? "@" : s[j + 1]] ?? "", j + 2];
+    if (s[j + 1] === "{") {
+      const e = s.indexOf("}", j); const inner = s.slice(j + 2, e);
+      const d = inner.indexOf(":-");
+      if (d > 0) { const v = env[inner.slice(0, d)]; return [v ? v : inner.slice(d + 2), e + 1]; }
+      if (inner.startsWith("#")) return [String((env[inner.slice(1)] ?? "").length), e + 1];
+      return [env[inner] ?? "", e + 1];
+    }
     const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s.slice(j + 1));
     if (!m) return ["$", j + 1];
     return [env[m[0]] ?? "", j + 1 + m[0].length];
@@ -41,7 +49,12 @@ export function tokenize(line: string, env: Record<string, string>, status: numb
     }
     if (c === "\\" && i + 1 < line.length) { cur += line[i + 1]; has = true; i += 2; continue; }
     if (c === "$") { const [v, n] = expand(line, i); cur += v; has = true; i = n; continue; }
-    if (c === " " || c === "\t") { if (has) { out.push(cur); cur = ""; has = false; } i++; continue; }
+    if (c === " " || c === "\t" || c === "\n") { if (has) { out.push(cur); cur = ""; has = false; } i++; continue; }
+    if (c === "2" && !has && line[i + 1] === ">") {
+      if (line.startsWith("2>&1", i)) { out.push("\u00002>&1"); i += 4; continue; }
+      out.push("\u00002>"); i += 2; continue;
+    }
+    if (c === "&" && line[i + 1] === ">") { out.push("\u0000&>"); i += 2; continue; }
     if ("|;&<>".includes(c)) {
       if (has) { out.push(cur); cur = ""; has = false; }
       const two = line.slice(i, i + 2);
@@ -62,7 +75,14 @@ export class Shell {
   commands: Record<string, Cmd>;
   aliases: Record<string, string> = { ll: "ls -l" };
   /** Every command line the learner ran, with its exit status (lessons check these). */
-  log: { line: string; status: number }[] = [];
+  log: { line: string; status: number; out: string }[] = [];
+
+  /** Shell functions the learner defined: name() { ... } */
+  functions = new Map<string, Node[]>();
+  /** How deep we are inside scripts and functions (0 = typing at the prompt). */
+  depth = 0;
+  /** Opens the page's text editor for nano; resolves with the new text, or null if closed without saving. */
+  editor: ((path: string, text: string) => Promise<string | null>) | null = null;
 
   constructor(sys = new LinuxSystem()) {
     this.sys = sys;
@@ -78,26 +98,147 @@ export class Shell {
 
   /** Run one line the learner typed. */
   async run(line: string, io: IO): Promise<number> {
-    if (line.trim()) this.sys.history.push(line);
-    const status = await this.runLine(line, io);
+    const flat = line.trim().split("\n").map((l) => l.trim()).filter(Boolean).join(" ; ").replace(/\s;\s(then|do|else|fi|done|\})\b/g, "; $1").replace(/\b(then|do|else|\{) ;/g, "$1");
+    if (line.trim()) this.sys.history.push(line.includes("\n") ? flat : line);
+    let status: number;
+    let seen = "";
+    const outer = io;
+    io = { ...outer, out: (t) => { if (seen.length < 4000) seen += t; outer.out(t); } };
+    try {
+      status = await this.execNodes(parse(line), io);
+    } catch (e) {
+      if (e instanceof Flow) status = e.code;
+      else if (e instanceof Incomplete) { io.err("bash: syntax error: unexpected end of input (an if, while or for is missing its fi or done)\n"); status = 2; }
+      else if (e instanceof ScriptSyntaxError) { io.err(`bash: ${e.message}\n`); status = 2; }
+      else throw e;
+    }
     this.sys.lastStatus = status;
-    if (line.trim()) this.log.push({ line: line.trim(), status });
+    if (line.trim()) this.log.push({ line: flat, status, out: seen });
     return status;
   }
 
-  async runLine(line: string, io: IO): Promise<number> {
-    // for VAR in a b c; do ...; done (on one line)
-    const forM = /^\s*for\s+([A-Za-z_]\w*)\s+in\s+(.*?);\s*do\s+(.*);\s*done\s*$/.exec(line);
-    if (forM) {
-      const items = tokenize(forM[2], this.sys.env, this.sys.lastStatus) ?? [];
-      let st = 0;
-      for (const it of items.flatMap((x) => this.glob(x))) {
-        if (io.cancelled()) return 130;
-        this.sys.env[forM[1]] = it;
-        st = await this.runLine(forM[3], io);
+  /** True when the text stops in the middle of an if, while, for or function: the terminal shows "> " and waits for more. */
+  needsMore(text: string): boolean {
+    try { parse(text); return false; } catch (e) { return e instanceof Incomplete; }
+  }
+
+  /** Run parsed script nodes. */
+  async execNodes(nodes: Node[], io: IO): Promise<number> {
+    let st = this.sys.lastStatus;
+    for (const n of nodes) {
+      if (io.cancelled()) throw new Flow("exit", 130);
+      if (n.k === "cmd") st = await this.runCmd(n.line, io);
+      else if (n.k === "func") { this.functions.set(n.name, n.body); st = 0; }
+      else if (n.k === "if") {
+        st = 0;
+        let hit = false;
+        for (const arm of n.arms) {
+          if ((await this.execNodes(arm.cond, io)) === 0) { st = await this.execNodes(arm.body, io); hit = true; break; }
+        }
+        if (!hit && n.els) st = await this.execNodes(n.els, io);
+        else if (!hit) st = 0;
+      } else if (n.k === "loop") {
+        st = 0;
+        for (let count = 0; ; count++) {
+          if (io.cancelled()) throw new Flow("exit", 130);
+          if (count % 20 === 19) await sleepMs(0); // let the page breathe (and Ctrl+C work) in tight loops
+          if (count > 20000) { io.err("bash: stopped a loop that ran 20000 times (is the condition ever false?)\n"); throw new Flow("exit", 1); }
+          const c = await this.execNodes(n.cond, io);
+          if ((c === 0) === n.until) break;
+          try { st = await this.execNodes(n.body, io); } catch (e) {
+            if (e instanceof Flow && e.kind === "break") break;
+            if (e instanceof Flow && e.kind === "continue") continue;
+            throw e;
+          }
+        }
+      } else if (n.k === "for") {
+        st = 0;
+        const items = (tokenize(await this.substitute(n.items, io), this.sys.env, this.sys.lastStatus) ?? []).flatMap((x) => this.glob(x));
+        const list = n.items === '"$@"' ? (this.sys.env["@"] ?? "").split(" ").filter(Boolean) : items;
+        for (const it of list) {
+          if (io.cancelled()) throw new Flow("exit", 130);
+          this.sys.env[n.v] = it;
+          try { st = await this.execNodes(n.body, io); } catch (e) {
+            if (e instanceof Flow && e.kind === "break") break;
+            if (e instanceof Flow && e.kind === "continue") continue;
+            throw e;
+          }
+        }
       }
-      return st;
+      this.sys.lastStatus = st;
     }
+    return st;
+  }
+
+  /** One command line: $(( )) and $( ) first, then the usual ; && || | handling. */
+  async runCmd(line: string, io: IO): Promise<number> {
+    let l: string;
+    try { l = await this.substitute(line, io); } catch (e) {
+      if (e instanceof Flow) throw e;
+      io.err(`bash: ${(e as Error).message}\n`); return 1;
+    }
+    return this.runLine(l, io);
+  }
+
+  /** Replace $(( expr )) with its value and $( cmd ) or `cmd` with the command's output. */
+  async substitute(line: string, io: IO): Promise<string> {
+    let out = "", q: string | null = null;
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (q === "'") { out += c; if (c === "'") q = null; continue; }
+      if (c === "'" && !q) { q = "'"; out += c; continue; }
+      if (c === '"') { q = q === '"' ? null : '"'; out += c; continue; }
+      if (c === "\\") { out += c + (line[i + 1] ?? ""); i++; continue; }
+      if (c === "$" && line.startsWith("((", i + 1)) {
+        let d = 0, j = i + 1;
+        for (; j < line.length; j++) { if (line[j] === "(") d++; else if (line[j] === ")") { d--; if (d === 0) break; } }
+        const inner = line.slice(i + 3, j - 1);
+        out += String(arith(inner, this.sys.env));
+        i = j; continue;
+      }
+      if ((c === "$" && line[i + 1] === "(") || c === "`") {
+        let j: number, inner: string;
+        if (c === "`") { j = line.indexOf("`", i + 1); if (j < 0) throw new Error("unexpected end of line: a ` was not closed"); inner = line.slice(i + 1, j); }
+        else {
+          let d = 0; j = i + 1;
+          for (; j < line.length; j++) { if (line[j] === "(") d++; else if (line[j] === ")") { d--; if (d === 0) break; } }
+          if (j >= line.length) throw new Error("unexpected end of line: a $( was not closed");
+          inner = line.slice(i + 2, j);
+        }
+        let buf = "";
+        const saved = this.sys.lastStatus;
+        await this.execNodes(parse(inner), { out: (t) => { buf += t; }, err: io.err, cancelled: io.cancelled });
+        this.sys.lastStatus = saved;
+        out += buf.replace(/\n+$/, "");
+        i = j; continue;
+      }
+      out += c;
+    }
+    return out;
+  }
+
+  /** Run a function or script body with its own $1 $2 ... $# $@. */
+  async withArgs(name: string, args: string[], body: () => Promise<number>): Promise<number> {
+    const env = this.sys.env;
+    const keys = ["0", "#", "@", ...Array.from({ length: 10 }, (_, i) => String(i + 1))];
+    const saved = Object.fromEntries(keys.map((k) => [k, env[k]]));
+    for (const k of keys) delete env[k];
+    env["0"] = name; env["#"] = String(args.length); env["@"] = args.join(" ");
+    args.forEach((a, i) => { env[String(i + 1)] = a; });
+    this.depth++;
+    try {
+      return await body();
+    } catch (e) {
+      if (e instanceof Flow && (e.kind === "return" || e.kind === "exit")) return e.code;
+      if (e instanceof Flow) return 0;
+      throw e;
+    } finally {
+      this.depth--;
+      for (const k of keys) { if (saved[k] === undefined) delete env[k]; else env[k] = saved[k]!; }
+    }
+  }
+
+  async runLine(line: string, io: IO): Promise<number> {
     const toks = tokenize(line, this.sys.env, this.sys.lastStatus);
     if (!toks) { io.err("bash: unexpected end of line: a quote was not closed\n"); return 2; }
     let status = 0;
@@ -151,6 +292,8 @@ export class Shell {
     let words: string[] = [];
     let redirect: { file: string; append: boolean } | null = null;
     let inFile: string | null = null;
+    let errFile: string | null = null;
+    let errToOut = false;
     for (let i = 0; i < toks.length; i++) {
       const t = toks[i];
       if (isOp(t) && (op(t) === ">" || op(t) === ">>")) {
@@ -159,6 +302,13 @@ export class Shell {
         redirect = { file: f, append: op(t) === ">>" }; i++; continue;
       }
       if (isOp(t) && op(t) === "<") { inFile = toks[i + 1]; i++; continue; }
+      if (isOp(t) && op(t) === "2>&1") { errToOut = true; continue; }
+      if (isOp(t) && (op(t) === "2>" || op(t) === "&>")) {
+        const f = toks[i + 1];
+        if (!f || isOp(f)) { io.err("bash: syntax error near unexpected token `newline'\n"); return 2; }
+        errFile = f; if (op(t) === "&>") redirect = { file: f, append: false };
+        i++; continue;
+      }
       words.push(...this.glob(t));
     }
     // VAR=value
@@ -174,12 +324,18 @@ export class Shell {
       if (!n || n.kind === "dir") { io.err(`bash: ${inFile}: No such file or directory\n`); return 1; }
       stdin = n.read ? n.read() : n.content;
     }
-    let captured = "";
-    const runIO: IO = redirect ? { out: (t) => { captured += t; }, err: io.err, cancelled: io.cancelled } : io;
+    let captured = "", errText = "";
+    const outFn = redirect ? (t: string) => { captured += t; } : io.out;
+    const errFn = errFile ? (t: string) => { errText += t; } : errToOut ? outFn : io.err;
+    const runIO: IO = { out: outFn, err: errFn, cancelled: io.cancelled };
     const status = await this.exec(words, stdin, runIO);
-    if (redirect) {
+    if (redirect && this.sys.resolve(redirect.file) !== "/dev/null") {
       const err = this.writeFile(redirect.file, captured, redirect.append);
       if (err) { io.err(`bash: ${redirect.file}: ${err}\n`); return 1; }
+    }
+    if (errFile && errFile !== redirect?.file && this.sys.resolve(errFile) !== "/dev/null") {
+      const err = this.writeFile(errFile, errText, false);
+      if (err) { io.err(`bash: ${errFile}: ${err}\n`); return 1; }
     }
     return status;
   }
@@ -209,6 +365,8 @@ export class Shell {
     const [name, ...args] = words;
     const s = this.sys;
     if (name.includes("/")) return this.runScript(name, args, io);
+    const fn = this.functions.get(name);
+    if (fn) return this.withArgs(name, args, () => this.execNodes(fn, io));
     const c = this.commands[name];
     if (!c) {
       const near = Object.keys(this.commands).find((k) => lev(k, name) === 1);
@@ -219,6 +377,7 @@ export class Shell {
     try {
       return await c(args, stdin, io, this);
     } catch (e) {
+      if (e instanceof Flow) throw e;
       io.err(`${name}: ${(e as Error).message}\n`);
       return 1;
     }
@@ -231,40 +390,23 @@ export class Shell {
     if (!n) { io.err(`bash: ${path}: No such file or directory\n`); return 127; }
     if (n.kind === "dir") { io.err(`bash: ${path}: Is a directory\n`); return 126; }
     if (!s.can(n, "x")) { io.err(`bash: ${path}: Permission denied\n(Hint: a script needs the execute permission. Try: chmod +x ${path})\n`); return 126; }
-    return this.runText(n.content, args, io);
+    return this.runText(n.content, args, io, path);
   }
 
-  async runText(text: string, args: string[], io: IO): Promise<number> {
-    const lines = text.split("\n");
-    let st = 0;
-    const saved = { ...this.sys.env };
-    args.forEach((a, i) => { this.sys.env[String(i + 1)] = a; });
-    for (let i = 0; i < lines.length; i++) {
-      if (io.cancelled()) return 130;
-      let l = lines[i].trim();
-      if (!l || l.startsWith("#")) continue;
-      // Gather a multi-line for loop into one line.
-      if (/^for\s/.test(l) && !/;\s*done\s*$/.test(l)) {
-        const body: string[] = [];
-        let header = l.replace(/;?\s*do\s*$/, "");
-        i++;
-        if (!/do\s*$/.test(l)) { while (i < lines.length && lines[i].trim() !== "do") i++; i++; }
-        while (i < lines.length && lines[i].trim() !== "done") { if (lines[i].trim()) body.push(lines[i].trim()); i++; }
-        header = header.replace(/;\s*$/, "");
-        l = `${header}; do ${body.join("; ")}; done`;
-      }
-      st = await this.runLine(l, io);
+  async runText(text: string, args: string[], io: IO, name = "script"): Promise<number> {
+    let nodes: Node[];
+    try { nodes = parse(text); } catch (e) {
+      if (e instanceof Incomplete) { io.err(`${name}: syntax error: unexpected end of file (an if, while or for is missing its fi or done)\n`); return 2; }
+      if (e instanceof ScriptSyntaxError) { io.err(`${name}: ${e.message}\n`); return 2; }
+      throw e;
     }
-    for (const k of Object.keys(this.sys.env)) if (/^\d+$/.test(k)) delete this.sys.env[k];
-    Object.assign(this.sys.env, Object.fromEntries(Object.entries(saved).filter(([k]) => !/^\d+$/.test(k))));
-    return st;
+    return this.withArgs(name, args, () => this.execNodes(nodes, io));
   }
 
-  /** Completions for the last word (Tab key). */
   complete(line: string): string[] {
     const words = line.split(/\s+/);
     const last = words[words.length - 1] ?? "";
-    if (words.length === 1) return Object.keys(this.commands).filter((c) => c.startsWith(last)).sort();
+    if (words.length === 1) return Object.keys(this.commands).filter((c) => c.startsWith(last) && /^[a-z][a-z0-9]*$/.test(c)).sort();
     const dirPart = last.includes("/") ? last.slice(0, last.lastIndexOf("/") + 1) : "";
     const d = this.sys.find(this.sys.resolve(dirPart || "."));
     if (!d || d.kind !== "dir") return [];
@@ -312,7 +454,7 @@ const MAN: Record<string, string> = {
   free: "memory use (-h)", df: "disk space (-h)", dmesg: "kernel messages", history: "commands you ran", clear: "clear the screen", man: "a short manual",
   find: "search for files (find . -name '*.txt')", sort: "sort lines", uniq: "drop repeated lines", which: "where a command lives", env: "environment variables",
   export: "set an environment variable", sleep: "wait N seconds", date: "the date and time", uptime: "how long the system has run", hostname: "the machine name",
-  id: "your user and groups", file: "what kind of file it is", tree: "show folders as a tree", nano: "a text editor (here: use echo > or cat > instead)",
+  id: "your user and groups", file: "what kind of file it is", tree: "show folders as a tree", nano: "edit a file in a simple editor (Ctrl+S saves)",
 };
 
 const COMMANDS: Record<string, Cmd> = {
@@ -503,7 +645,7 @@ const COMMANDS: Record<string, Cmd> = {
         const hit = re.test(l) !== f.has("v");
         if (!hit) return;
         found++;
-        if (!f.has("c")) io.out(`${label ? label + ":" : ""}${f.has("n") ? `${i + 1}:` : ""}${l}\n`);
+        if (!f.has("c") && !f.has("q")) io.out(`${label ? label + ":" : ""}${f.has("n") ? `${i + 1}:` : ""}${l}\n`);
       });
     };
     if (!files.length) scan(stdin, null);
@@ -636,12 +778,59 @@ const COMMANDS: Record<string, Cmd> = {
     }
     return 0;
   },
-  nano: (args, _i, io) => { io.err(`nano: there is no full-screen editor in this web terminal. Write files with echo instead:\n  echo "your text" > ${args[0] ?? "file.txt"}      (replace)\n  echo "more text" >> ${args[0] ?? "file.txt"}     (add a line)\n`); return 1; },
+  nano: async (args, i, io, sh) => {
+    if (sh.editor && args[0]) {
+      const abs = sh.sys.resolve(args[0]);
+      const n = sh.sys.find(abs);
+      if (n && n.kind === "dir") { io.err(`nano: ${args[0]} is a directory\n`); return 1; }
+      if (n && (n.read || n.write)) { io.err(`nano: ${args[0]} is made by the kernel, not stored on disk. Use echo VALUE > ${args[0]} instead.\n`); return 1; }
+      if (n && !sh.sys.can(n, "r")) { io.err(`nano: ${args[0]}: Permission denied\n`); return 1; }
+      const text = await sh.editor(abs, n ? n.content : "");
+      if (text === null) return 0;
+      const err = sh.writeFile(args[0], text, false);
+      if (err) { io.err(`nano: could not save ${args[0]}: ${err}\n`); return 1; }
+      return 0;
+    }
+    return COMMANDS.nanoHelp(args, i, io, sh);
+  },
+  nanoHelp: (args, _i, io) => { io.err(`nano: there is no full-screen editor in this web terminal. Write files with echo instead:\n  echo "your text" > ${args[0] ?? "file.txt"}      (replace)\n  echo "more text" >> ${args[0] ?? "file.txt"}     (add a line)\n`); return 1; },
   vi: (args, i, io, sh) => COMMANDS.nano(args, i, io, sh),
   vim: (args, i, io, sh) => COMMANDS.nano(args, i, io, sh),
   less: (args, stdin, io, sh) => COMMANDS.cat(args, stdin, io, sh),
   more: (args, stdin, io, sh) => COMMANDS.cat(args, stdin, io, sh),
-  sh: (args, _i, io, sh) => (args[0] ? (() => { const n = sh.sys.find(sh.sys.resolve(args[0])); if (!n) { io.err(`sh: ${args[0]}: No such file\n`); return 127; } return sh.runText(n.content, args.slice(1), io); })() : 0),
+  sh: (args, _i, io, sh) => (args[0] ? (() => { const n = sh.sys.find(sh.sys.resolve(args[0])); if (!n) { io.err(`sh: ${args[0]}: No such file\n`); return 127; } return sh.runText(n.content, args.slice(1), io, args[0]); })() : 0),
   bash: (args, i, io, sh) => COMMANDS.sh(args, i, io, sh),
-  exit: (_a, _i, io) => { io.out("logout (this terminal stays open on the web page)\n"); return 0; },
+  exit: (a, _i, io, sh) => {
+    if (sh.depth > 0) throw new Flow("exit", Number(a[0] ?? sh.sys.lastStatus) || 0);
+    io.out("logout (this terminal stays open on the web page)\n"); return 0;
+  },
+  return: (a, _i, io, sh) => { if (sh.depth === 0) { io.err("bash: return: can only be used in a function or script\n"); return 1; } throw new Flow("return", Number(a[0] ?? sh.sys.lastStatus) || 0); },
+  break: () => { throw new Flow("break"); },
+  continue: () => { throw new Flow("continue"); },
+  test: (a, _i, io, sh) => testCmd(a, (p) => { const n = sh.sys.find(sh.sys.resolve(p)); return n ? n.kind : null; }, io.err),
+  "[": (a, i, io, sh) => {
+    if (a[a.length - 1] !== "]") { io.err("[: missing `]' (it needs a space before it, like [ $x -gt 3 ])\n"); return 2; }
+    return COMMANDS.test(a.slice(0, -1), i, io, sh);
+  },
+  "[[": (a, i, io, sh) => {
+    if (a[a.length - 1] !== "]]") { io.err("[[: missing `]]'\n"); return 2; }
+    return COMMANDS.test(a.slice(0, -1).map((x) => (x === "&&" ? "-a" : x === "||" ? "-o" : x)), i, io, sh);
+  },
+  seq: (a, _i, io) => {
+    const n = a.map(Number);
+    const [from, step, to] = n.length >= 3 ? [n[0], n[1], n[2]] : n.length === 2 ? [n[0], 1, n[1]] : [1, 1, n[0]];
+    if ([from, step, to].some((x) => !Number.isFinite(x)) || !step) { io.err("seq: give numbers, like seq 5 or seq 1 10\n"); return 1; }
+    let out = "";
+    for (let v = from, c = 0; (step > 0 ? v <= to : v >= to) && c < 10000; v += step, c++) out += v + "\n";
+    io.out(out); return 0;
+  },
+  read: (a, stdin, io, sh) => {
+    const names = a.filter((x) => !x.startsWith("-"));
+    if (!stdin) { io.err("read: in this web terminal read only works with a pipe (echo 5 | read n) or a file (read n < file). In scripts, pass values as arguments: ./script.sh 5\n"); return 1; }
+    const words = stdin.split("\n")[0].trim().split(/\s+/);
+    names.forEach((n, i) => { sh.sys.env[n] = i === names.length - 1 ? words.slice(i).join(" ") : words[i] ?? ""; });
+    return 0;
+  },
+  local: (a, _i, _io, sh) => { for (const x of a) { const i = x.indexOf("="); if (i > 0) sh.sys.env[x.slice(0, i)] = x.slice(i + 1); } return 0; },
+  basename: (a, _i, io) => { io.out((a[0] ?? "").replace(/\/+$/, "").split("/").pop()!.replace(a[1] ?? "\u0000", "") + "\n"); return 0; },
 };
