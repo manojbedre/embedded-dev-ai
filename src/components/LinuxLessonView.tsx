@@ -2,6 +2,7 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Shell } from "@/linux/shell";
+import { LinuxSystem } from "@/linux/system";
 import { LINUX_LESSONS, linuxLessonBySlug } from "@/linux/lessons";
 import { loadProgress, saveLesson } from "@/lib/progress";
 import { LinuxTerminal } from "./LinuxTerminal";
@@ -10,14 +11,15 @@ import { SchedulerSim } from "./SchedulerSim";
 import { RaceSim } from "./RaceSim";
 
 /** The LED on GPIO 17 and the button on GPIO 27, as the simulated board sees them. */
-function GpioPanel({ shell, tick }: { shell: Shell; tick: number }) {
+function GpioPanel({ shell, tick, remote }: { shell: Shell; tick: number; remote?: boolean }) {
   const on = shell.sys.ledOn();
   const [held, setHeld] = useState(false);
   const press = (p: boolean) => { setHeld(p); shell.sys.setButton(p); };
   void tick;
   return (
     <div className="lx-gpio">
-      <h3>Board</h3>
+      <h3>{remote ? "The board (learner@embedded-lab)" : "Board"}</h3>
+      {remote && <p className="small muted">Your terminal is the PC. This is the board it reaches over the network.</p>}
       <div className="lx-gpio-row">
         <svg viewBox="0 0 60 70" width="60" height="70" aria-label={on ? "LED on" : "LED off"}>
           {on && <circle cx="30" cy="26" r="24" fill="#22c55e" opacity="0.25" />}
@@ -61,7 +63,7 @@ function CodeSample({ code }: { code: string }) {
 export function LinuxLessonView({ slug }: { slug: string }) {
   const lesson = linuxLessonBySlug(slug)!;
   const idx = LINUX_LESSONS.indexOf(lesson);
-  const shell = useMemo(() => new Shell(), []);
+  const shell = useMemo(() => new Shell(lesson.machine === "pc" ? new LinuxSystem("pc") : undefined), [lesson.machine]);
   const [view, setView] = useState<"learn" | "practice">("learn");
   const [tick, setTick] = useState(0);
   const [shown, setShown] = useState<Set<number>>(new Set());
@@ -82,9 +84,12 @@ export function LinuxLessonView({ slug }: { slug: string }) {
     return () => io.disconnect();
   }, [lesson.diagram, view]);
   useEffect(() => {
-    shell.sys.onChange = () => setTick((t) => t + 1);
-    return () => { shell.sys.onChange = null; };
-  }, [shell]);
+    const redraw = () => setTick((t) => t + 1);
+    shell.sys.onChange = redraw;
+    shell.onBoardChange = redraw;
+    if (lesson.machine === "pc") shell.board.sys.onChange = redraw;
+    return () => { shell.sys.onChange = null; shell.onBoardChange = null; if (lesson.machine === "pc") shell.board.sys.onChange = null; };
+  }, [shell, lesson.machine]);
 
   const mark = (e: string) => { shell.events.add(e); setTick((t) => t + 1); };
   const simTasks = lesson.concepts.some((c) => c.sim);
@@ -201,7 +206,7 @@ export function LinuxLessonView({ slug }: { slug: string }) {
                 <p className="small"><b>Well done.</b> Next: <Link href={`/linux/${LINUX_LESSONS[idx + 1].slug}/`}>{LINUX_LESSONS[idx + 1].title}</Link></p>
               )}
             </div>
-            {lesson.hardware && <GpioPanel shell={shell} tick={tick} />}
+            {lesson.hardware && <GpioPanel shell={lesson.machine === "pc" ? shell.board : shell} tick={tick} remote={lesson.machine === "pc"} />}
             <div className="small muted lx-keys">
               <b>Keys:</b> ↑ ↓ earlier commands · Tab finishes names · Ctrl+C stops a running command · Ctrl+L clears the screen
             </div>

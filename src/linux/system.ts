@@ -34,6 +34,73 @@ export interface Proc {
   vctx?: number; nvctx?: number;
 }
 
+const HELLO_C = `#include <stdio.h>
+
+int main(void)
+{
+    printf("Hello from C!\\n");
+
+#if defined(__aarch64__)
+    printf("Built for: ARM 64-bit (aarch64), the board's CPU\\n");
+#elif defined(__x86_64__)
+    printf("Built for: x86-64, the PC's CPU\\n");
+#endif
+    return 0;
+}
+`;
+
+const LED_C = `// Blink the LED on GPIO 17 from C, using libgpiod (the v1 API).
+#include <stdio.h>
+#include <unistd.h>
+#include <gpiod.h>
+
+#define LED_LINE 17
+#define BLINKS   3
+
+int main(void)
+{
+    struct gpiod_chip *chip = gpiod_chip_open("/dev/gpiochip0");
+    if (!chip) {
+        perror("gpiod_chip_open");
+        return 1;
+    }
+
+    struct gpiod_line *led = gpiod_chip_get_line(chip, LED_LINE);
+    gpiod_line_request_output(led, "blink", 0);
+
+    for (int i = 0; i < BLINKS; i++) {
+        gpiod_line_set_value(led, 1);
+        printf("LED on\\n");
+        sleep(1);
+        gpiod_line_set_value(led, 0);
+        printf("LED off\\n");
+        sleep(1);
+    }
+
+    gpiod_line_release(led);
+    gpiod_chip_close(chip);
+    return 0;
+}
+`;
+
+const MAKEFILE = `# Build the programs for the board.
+# Run "make" for the PC, or "make CROSS_COMPILE=aarch64-linux-gnu-" for the board.
+CROSS_COMPILE ?=
+CC     = $(CROSS_COMPILE)gcc
+CFLAGS = -Wall -O2
+
+all: hello led
+
+hello: hello.c
+\t$(CC) $(CFLAGS) -o $@ $<
+
+led: led.c
+\t$(CC) $(CFLAGS) -o $@ $< -lgpiod
+
+clean:
+\trm -f hello led
+`;
+
 const BOOT = new Date(2026, 11, 17, 9, 0, 0);
 
 export class LinuxSystem {
@@ -61,9 +128,44 @@ export class LinuxSystem {
   /** Listeners redraw the hardware picture when a GPIO changes. */
   onChange: (() => void) | null = null;
 
-  constructor() {
+  /** "board" is the embedded Linux board; "pc" is the developer's computer used to cross-compile. */
+  machine: "board" | "pc";
+  /** What uname -m prints and which programs this CPU can run. */
+  arch: "aarch64" | "x86_64";
+  /** How many times a compiled C program switched the LED (set by the C runner). */
+  cLedToggles = 0;
+
+  constructor(machine: "board" | "pc" = "board") {
+    this.machine = machine;
+    this.arch = machine === "pc" ? "x86_64" : "aarch64";
+    if (machine === "pc") this.hostname = "dev-pc";
     this.root = dir("", 0o755, "root");
     this.build();
+    if (machine === "pc") this.buildPc();
+  }
+
+  /** The developer PC: an x86 machine with a cross toolchain and a C project for the board. */
+  private buildPc() {
+    const f = (p: string, c: string, mode = 0o644, owner = "learner") => this.writeNew(p, c, mode, owner);
+    this.find("/etc/hostname")!.content = "dev-pc\n";
+    this.find("/etc/os-release")!.content = 'NAME="Dev PC Linux"\nPRETTY_NAME="Dev PC Linux (simulated x86-64 workstation)"\n';
+    this.dyn("/proc/cpuinfo", () => "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Core(TM) i5-1235U\nflags\t\t: fpu sse sse2 avx avx2\n\nprocessor\t: 1\nmodel name\t: Intel(R) Core(TM) i5-1235U\n");
+    for (const n of ["gpiochip0", "i2c-1", "spidev0.0", "ttyS0", "mmcblk0", "mmcblk0p1", "mmcblk0p2"]) this.find("/dev")!.children.delete(n);
+    this.find("/sys/class")!.children.delete("gpio");
+    this.mkdirs("/home/learner/project", 0o755, "learner");
+    f("/home/learner/project/hello.c", HELLO_C);
+    f("/home/learner/project/led.c", LED_C);
+    f("/home/learner/project/Makefile", MAKEFILE);
+    f("/home/learner/project/README.txt", "Cross-compiling practice.\n\nhello.c   prints a greeting and the CPU it was built for\nled.c     blinks the LED on GPIO 17 using libgpiod\nMakefile  builds both for the board\n\nThe board is reachable as learner@embedded-lab (192.168.1.50).\n");
+    this.mkdirs("/usr/aarch64-linux-gnu/lib", 0o755, "root");
+    f("/usr/aarch64-linux-gnu/lib/libc.so.6", "(the C library compiled for ARM: used when linking for the board)\n", 0o755, "root");
+    f("/usr/aarch64-linux-gnu/lib/libgpiod.so.2", "(libgpiod compiled for ARM)\n", 0o755, "root");
+    f("/usr/aarch64-linux-gnu/lib/ld-linux-aarch64.so.1", "(the ARM program loader)\n", 0o755, "root");
+    this.mkdirs("/usr/aarch64-linux-gnu/include", 0o755, "root");
+    f("/usr/aarch64-linux-gnu/include/gpiod.h", "/* libgpiod: talk to GPIO lines through /dev/gpiochipN */\n", 0o644, "root");
+    this.dmesg.length = 0;
+    this.dmesg.push("[    0.000000] Linux version 6.12.0-generic (x86_64)", "[    1.204411] e1000e 0000:00:1f.6 eth0: link up, 1000 Mbps");
+    this.cwd = "/home/learner/project";
   }
 
   // ---------------------------------------------------------------- building the tree

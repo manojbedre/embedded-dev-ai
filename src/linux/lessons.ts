@@ -31,7 +31,9 @@ export interface LinuxConcept {
 export interface LinuxLesson {
   slug: string;
   /** Which part of the Linux track this lesson belongs to. */
-  track?: "Basic Linux" | "Shell scripting" | "How Linux works";
+  track?: "Basic Linux" | "Shell scripting" | "How Linux works" | "Programming the board";
+  /** "pc": the terminal is the developer PC, which reaches the board over the network. */
+  machine?: "pc";
   title: string;
   goal: string;
   /** Why an embedded developer needs this. */
@@ -1151,6 +1153,195 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { q: "Difference between SIGTERM and SIGKILL?", a: "SIGTERM (15) is a request: the process can catch it, clean up (flush files, release hardware, stop actuators) and exit, or even ignore it. SIGKILL (9) can't be caught, blocked or ignored; the kernel terminates the process immediately. Graceful shutdown should always try SIGTERM first; systemd does exactly that, then sends SIGKILL after a timeout." },
       { q: "Which IPC mechanism would you choose to send video frames between two processes, and why?", a: "Shared memory (shm_open + mmap, or DMA-BUF for hardware buffers), because frames are large and copying them through a pipe or socket wastes CPU and memory bandwidth. I'd pair it with a synchronization mechanism, such as a POSIX semaphore, a futex-based mutex in the shared area, or an eventfd/socket message to signal that a frame is ready, and use a ring of buffers so producer and consumer don't block each other." },
       { q: "What can and can't you do in a signal handler?", a: "The handler can interrupt the program at any instruction, so it may only call async-signal-safe functions (write, _exit, sem_post, setting a volatile sig_atomic_t flag…). printf, malloc and most library calls aren't safe because they may hold internal locks. Best practice: set a flag or write to a self-pipe/eventfd, and do the real work in the main loop. Use sigaction() rather than signal() for well-defined behaviour." },
+    ],
+  },
+  {
+    slug: "cross-compiling",
+    track: "Programming the board",
+    machine: "pc",
+    hardware: true,
+    title: "17. Cross-compiling C for the board",
+    goal: "Build a C program on your PC that runs on the ARM board, copy it over the network and run it there, the way every embedded Linux developer works.",
+    why: "Boards are slow, small and often have no compiler at all. So you write and build on a fast PC, then send the program to the board. Knowing why a program says \"Exec format error\", what a toolchain and a sysroot are, and how to link a library is day-one knowledge in any embedded Linux job.",
+    terms: [
+      { term: "Native compiling", meaning: "Building a program on the same kind of computer that will run it. gcc on your PC makes PC programs." },
+      { term: "Cross-compiling", meaning: "Building on one kind of CPU (your x86-64 PC) for another (the board's ARM aarch64)." },
+      { term: "Toolchain", meaning: "The set of tools that turns C into a program for one CPU: compiler (gcc), assembler, linker (ld), C library. A cross toolchain's tools have a prefix, like aarch64-linux-gnu-gcc." },
+      { term: "Target triple", meaning: "The name for what you are building for: aarch64-linux-gnu means 64-bit ARM, Linux kernel, GNU C library." },
+      { term: "Architecture (arch)", meaning: "The CPU's instruction set. x86-64 (PC) and aarch64 (ARM) machine code are completely different, so a program only runs on the arch it was built for." },
+      { term: "ELF", meaning: "The file format of Linux programs and libraries. Its header records the arch, which is how the kernel (and the file command) know who can run it." },
+      { term: "Linker", meaning: "The last step of building: joins your code with the libraries it calls. \"undefined reference\" is a linker error: a function was declared but its code wasn't found." },
+      { term: "Sysroot", meaning: "A folder on the PC holding the board's headers and libraries (here /usr/aarch64-linux-gnu), so the cross compiler can build against them." },
+      { term: "QEMU (user mode)", meaning: "A program that translates ARM instructions so you can test an ARM program on the PC without the board." },
+      { term: "scp and ssh", meaning: "Secure copy and secure shell: copy files to the board and run commands on it over the network." },
+      { term: "Makefile", meaning: "A recipe file for make: which files to build, from what, with which command. make rebuilds only what changed." },
+    ],
+    concepts: [
+      {
+        title: "Why not just compile on the board?",
+        body: [
+          "You can on a big board, but a real product board may have 256 MB of RAM, a slow CPU and no compiler installed at all; building a large program there could take hours or simply fail. Your PC does the same job in seconds.",
+          "So the normal loop is: edit on the PC, build with the cross compiler, copy to the board (scp, NFS or a new image), run and test, repeat. Lesson 0 said the board's CPU is ARM; this lesson's terminal is a different machine, your PC (dev-pc, x86-64), which can reach the board learner@embedded-lab over the network.",
+        ],
+        table: [
+          ["", "Native: gcc on the PC", "Cross: aarch64-linux-gnu-gcc on the PC"],
+          ["Runs where it's built?", "Yes", "No: the program is for ARM"],
+          ["Program's arch", "x86-64", "aarch64"],
+          ["Headers and libraries from", "The PC's /usr/include, /usr/lib", "The sysroot /usr/aarch64-linux-gnu"],
+          ["Used for", "Tools that run on your PC", "Everything that runs on the board"],
+        ],
+      },
+      {
+        title: "Step by step: what gcc really does",
+        body: [
+          "1) Preprocess: handle #include and #define, and pick #if blocks. hello.c uses #if defined(__aarch64__), which each compiler answers differently, so the same source says which CPU it was built for. 2) Compile: turn C into assembly for one CPU. 3) Assemble: turn that into machine code (an object file .o). 4) Link: join the object file with the C library and any -l libraries into an ELF program.",
+          "Errors tell you which step failed. \"fatal error: gpiod.h: No such file or directory\" is the preprocessor (it can't find a header). \"expected ';'\" is the compiler. \"undefined reference to `gpiod_chip_open'\" is the linker: the header promised the function exists, but you didn't say which library contains it. Add -lgpiod, which means \"link libgpiod.so\".",
+        ],
+        example: { cmd: "aarch64-linux-gnu-gcc led.c -o led\naarch64-linux-gnu-gcc led.c -o led -lgpiod", out: "aarch64-linux-gnu-ld: ... undefined reference to `gpiod_chip_open'\ncollect2: error: ld returned 1 exit status\n(the second command prints nothing: success)", note: "In gcc, no output means it worked. Put -l options after the source files." },
+      },
+      {
+        title: "How Linux knows who can run a program",
+        body: [
+          "Every program starts with an ELF header that names its architecture. When you run ./hello_arm, the kernel's execve() reads that header, sees ARM code on an x86 CPU, and refuses with \"Exec format error\". The file command reads the same header for you.",
+          "QEMU's user mode can still run it on the PC by translating each ARM instruction. A dynamically linked program also needs the ARM loader and C library (ld-linux-aarch64.so.1, libc.so.6), so you point QEMU at the sysroot with -L. Or link everything inside the program with -static, which makes it bigger but self-contained.",
+        ],
+        example: { cmd: "file hello_arm\n./hello_arm\nqemu-aarch64 -L /usr/aarch64-linux-gnu ./hello_arm", out: "hello_arm: ELF 64-bit LSB pie executable, ARM aarch64, ...\nbash: ./hello_arm: cannot execute binary file: Exec format error\nHello from C!\nBuilt for: ARM 64-bit (aarch64), the board's CPU", note: "QEMU is great for quick logic tests. It can't reach the board's GPIO, so hardware code is still tested on the board." },
+      },
+      {
+        title: "Getting the program onto the board",
+        body: [
+          "scp file user@host:path copies over SSH (an empty path after the colon means the home folder). ssh user@host command runs one command on the board and shows its output on your PC; plain ssh user@host logs you in until you type exit. Watch the prompt: learner@dev-pc is the PC, learner@embedded-lab is the board.",
+          "scp keeps the execute permission, so ./led works straight away. In companies the same idea is automated: deploy scripts, the board mounting the PC's folder over NFS, or building a full image with Buildroot or Yocto (a later lesson).",
+        ],
+        example: { cmd: "scp led learner@embedded-lab:\nssh learner@embedded-lab ./led", out: "led                              100%    16KB   1.3MB/s   00:00\nLED on\nLED off\n...", note: "Watch the board's LED next to the terminal while it runs." },
+      },
+      {
+        title: "make: building with one word",
+        body: [
+          "Typing long gcc lines gets old fast, so projects have a Makefile. Each rule says target: what it needs, then a tab-indented command. make compares file times and rebuilds only targets older than their sources.",
+          "The common embedded trick is the CROSS_COMPILE variable: the Makefile uses CC = $(CROSS_COMPILE)gcc, so plain make builds for the PC and make CROSS_COMPILE=aarch64-linux-gnu- builds for the board. The Linux kernel and U-Boot use exactly this variable. If the programs already exist, make says \"Nothing to be done\", so run make clean when switching between PC and board builds.",
+        ],
+        example: { cmd: "cat Makefile\nmake clean\nmake CROSS_COMPILE=aarch64-linux-gnu-", out: "CC     = $(CROSS_COMPILE)gcc\n...\nrm -f hello led\naarch64-linux-gnu-gcc -Wall -O2 -o hello hello.c\naarch64-linux-gnu-gcc -Wall -O2 -o led led.c -lgpiod", note: "$@ means the target's name and $< the first thing it needs." },
+      },
+    ],
+    tasks: [
+      { text: "Check which CPU this machine (the PC) has.", hint: "uname -m", done: (sh) => ran(sh, /^uname\s+(-m|-a)/) },
+      { text: "Build hello.c natively for the PC and run it.", hint: "gcc hello.c -o hello   then   ./hello", done: (sh) => ran(sh, /^(gcc|cc)\b.*hello\.c/) && ran(sh, /^\.\/hello$/) },
+      { text: "Ask file what kind of program hello is.", hint: "file hello", done: (sh) => ran(sh, /^file\b.*\bhello\b/) },
+      { text: "Cross-compile hello.c for the board as hello_arm, then check it with file.", hint: "aarch64-linux-gnu-gcc hello.c -o hello_arm   then   file hello_arm", done: (sh) => ran(sh, /^aarch64-linux-gnu-gcc\b.*hello\.c/) && ran(sh, /^file\b.*hello_arm/) },
+      { text: "Try to run hello_arm on the PC and read the error.", hint: "./hello_arm", done: (sh) => runs(sh, /^\.\/hello_arm$/).some((e) => e.status === 126) },
+      { text: "Run it on the PC anyway, through QEMU with the ARM sysroot.", hint: "qemu-aarch64 -L /usr/aarch64-linux-gnu ./hello_arm", done: (sh) => did(sh, "qemu-ran") },
+      { text: "Cross-compile led.c. It fails at the link step until you add the library, so add -lgpiod.", hint: "aarch64-linux-gnu-gcc led.c -o led -lgpiod", done: (sh) => ran(sh, /^aarch64-linux-gnu-gcc\b.*led\.c.*-lgpiod/) },
+      { text: "Copy led to the board's home folder.", hint: "scp led learner@embedded-lab:", done: (sh) => !!sh.board.sys.find("/home/learner/led")?.content.startsWith("\u007fELF") },
+      { text: "Run led on the board over ssh and watch the LED blink.", hint: "ssh learner@embedded-lab ./led", done: (sh) => sh.board.sys.cLedToggles >= 2 },
+      { text: "Rebuild everything for the board with make and CROSS_COMPILE.", hint: "make clean   then   make CROSS_COMPILE=aarch64-linux-gnu-", done: (sh) => runs(sh, /^make\b.*CROSS_COMPILE=aarch64-linux-gnu-/).some((e) => e.status === 0 && /aarch64-linux-gnu-gcc/.test(e.out)) },
+    ],
+    mistakes: [
+      "Copying a program built with plain gcc to the board: it is x86 code, so the board says Exec format error. Check with file before copying.",
+      "Putting -lgpiod before the source file (gcc -lgpiod led.c): the linker reads left to right and may drop the library before it knows it's needed. Put libraries last.",
+      "Mixing up the PC and the board in the terminal: always read the prompt (dev-pc or embedded-lab).",
+      "Switching between PC and board builds without make clean: make sees the old programs are newer than the sources and builds nothing.",
+      "Cross toolchain and board C library versions too far apart: a program built against a newer glibc fails on the board with \"version `GLIBC_2.38' not found\". Use the toolchain that matches the board image (the SDK from Buildroot or Yocto).",
+    ],
+    interview: [
+      { q: "What is cross-compilation, and why is it used in embedded Linux?", a: "Building on a host machine (usually x86-64) for a different target architecture (ARM, RISC-V). Targets are slow, have little RAM and storage, and often no compiler, so building there is slow or impossible. A cross toolchain on the host is much faster and integrates with build systems like Buildroot and Yocto that build the whole image." },
+      { q: "What does a toolchain contain?", a: "A compiler (gcc or clang), binutils (assembler as, linker ld, objdump, strip, objcopy), the C library for the target (glibc, musl or uClibc-ng) with its headers, and the kernel headers. Cross tools are prefixed with the target triple, for example aarch64-linux-gnu-gcc." },
+      { q: "What is a sysroot?", a: "A directory on the host that mirrors the target's root file system for building: target headers in usr/include and libraries in usr/lib. The cross compiler is pointed at it (--sysroot, or built in) so it compiles and links against the target's libraries rather than the host's." },
+      { q: "You copy a program to the board and get \"Exec format error\". What happened?", a: "The ELF file's architecture doesn't match the CPU (for example x86-64 code on ARM, or 64-bit code on a 32-bit-only kernel), so execve() refuses it. Check with file or readelf -h, rebuild with the right cross toolchain. A similar-looking problem, \"No such file or directory\" on a file that exists, usually means the dynamic loader named in the ELF header is missing on the target." },
+      { q: "Explain the difference between a compile error and a linker error.", a: "A compile error is in the source: syntax, types or an undeclared name, reported with file:line. A linker error happens after every file compiled: a symbol is referenced but no object file or library defines it (\"undefined reference\"), or it is defined twice. The fix is usually adding the right -l library, the missing .c file, or matching declarations." },
+      { q: "Static vs dynamic linking: trade-offs on an embedded device?", a: "Static linking copies library code into the program: one self-contained file, no version mismatches, but bigger programs and every program carries its own copy, and a library security fix means rebuilding everything. Dynamic linking shares one copy of each library in RAM and on flash and lets you update libraries separately, but the target must have compatible versions. Most embedded Linux systems link dynamically; small rescue tools and initramfs utilities are often static." },
+    ],
+  },
+  {
+    slug: "gpio-in-c",
+    track: "Programming the board",
+    machine: "pc",
+    hardware: true,
+    title: "18. GPIO from C with libgpiod",
+    goal: "Control the board's LED and read its button the modern way, through /dev/gpiochip0 and libgpiod, first from the command line and then from your own C program.",
+    why: "Lesson 6 used /sys/class/gpio because it's easy to try. It is deprecated: new kernels and products use the GPIO character device (/dev/gpiochipN), usually through libgpiod. This is what you'll meet in real code reviews and interviews.",
+    terms: [
+      { term: "GPIO chip", meaning: "A controller that owns a group of GPIO pins. The kernel shows each one as /dev/gpiochipN." },
+      { term: "Line", meaning: "One GPIO pin of a chip, numbered from 0 on that chip (offset). Lines can have names like \"LED\"." },
+      { term: "Character device", meaning: "A /dev file you open, read, write and send ioctl() commands to. The GPIO chardev replaced writing text into /sys files." },
+      { term: "libgpiod", meaning: "The standard C library (and tools: gpiodetect, gpioinfo, gpioget, gpioset) for the GPIO character device." },
+      { term: "Request", meaning: "Asking the kernel for exclusive use of a line, as input or output, with a consumer name. While you hold it, no other program can take that line." },
+      { term: "Consumer", meaning: "The label of who is using a line (shown by gpioinfo), like \"blink\". Helps debugging when a pin is \"busy\"." },
+      { term: "Active-low", meaning: "The electrical level is the opposite of the meaning: the button reads 0 when pressed because it pulls the pin to ground." },
+    ],
+    concepts: [
+      {
+        title: "Why sysfs GPIO was replaced",
+        body: [
+          "The /sys/class/gpio interface has real problems: a program that crashes leaves the pin exported for ever, any program can change any exported pin, global pin numbers change between kernels and boards, and setting several pins at once isn't possible.",
+          "The character device fixes all of this. A program opens /dev/gpiochip0 and requests lines; the kernel gives it exclusive ownership and frees them automatically when the program exits or crashes. Lines are numbered per chip, can be found by name, and many can be read or set in one call. Edge events (\"tell me when the button is pressed\") come with timestamps, so you no longer poll in a loop.",
+        ],
+        table: [
+          ["", "sysfs: /sys/class/gpio", "Character device: /dev/gpiochipN"],
+          ["Status", "Deprecated since kernel 4.8", "The current interface"],
+          ["Ownership", "None: any program, left behind after a crash", "Exclusive per request, freed automatically"],
+          ["Numbering", "Global numbers that move between boards", "Chip + line offset, or a line name"],
+          ["Many pins at once", "No", "Yes, in one call"],
+          ["Button events", "Poll the value file", "Wait for edge events with timestamps"],
+          ["From C", "open, write text, close", "libgpiod functions"],
+        ],
+      },
+      {
+        title: "The command-line tools first",
+        body: [
+          "libgpiod comes with four tools that are perfect for checking wiring before writing code. gpiodetect lists the chips, gpioinfo lists each chip's lines with names, direction and who is using them, gpioget reads lines and gpioset writes them.",
+          "These run on the board, so either log in with ssh learner@embedded-lab first or put the command after ssh learner@embedded-lab.",
+        ],
+        example: { cmd: "gpiodetect\ngpioinfo\ngpioset gpiochip0 17=1\ngpioget gpiochip0 27", out: "gpiochip0 [pinctrl-embedded] (54 lines)\ngpiochip0 - 54 lines:\n\tline  17:  \"LED\"   unused  input  active-high\n\tline  27:  \"BUTTON\" unused input active-high\n...\n(the LED switches on)\n1", note: "gpioget prints 1 while the button is up and 0 while it's held down, because it pulls the pin to ground." },
+      },
+      {
+        title: "Reading led.c, step by step",
+        body: [
+          "1) gpiod_chip_open(\"/dev/gpiochip0\") opens the chip; it returns NULL on failure, and perror() prints why (on the PC: No such file or directory). 2) gpiod_chip_get_line(chip, 17) gets a handle for line 17. 3) gpiod_line_request_output(led, \"blink\", 0) asks the kernel for the line as an output named \"blink\", starting at 0. 4) gpiod_line_set_value(led, 1) and (led, 0) switch the LED; sleep(1) waits. 5) gpiod_line_release() and gpiod_chip_close() hand the line back.",
+          "It's the same three steps as lesson 6 (choose the pin, set the direction, write the value) and the same as STM32 (enable the clock, set MODER, write ODR). Only the layer you talk to changes. This lesson uses the libgpiod v1 functions, which most board images still ship. libgpiod v2 renamed them (gpiod_line_request, gpiod_line_request_set_value) but the ideas are identical.",
+        ],
+        table: [
+          ["Step", "STM32 (bare metal)", "Linux sysfs (lesson 6)", "Linux libgpiod (this lesson)"],
+          ["Get the pin", "RCC->AHB1ENR |= GPIOBEN", "echo 17 > export", "gpiod_chip_open + get_line"],
+          ["Make it an output", "MODER bits = 01", "echo out > direction", "gpiod_line_request_output"],
+          ["Switch it", "ODR |= (1 << 0)", "echo 1 > value", "gpiod_line_set_value(led, 1)"],
+          ["Who touches the register", "Your code", "The kernel driver", "The kernel driver"],
+        ],
+      },
+      {
+        title: "The edit, build, copy, run loop",
+        body: [
+          "Change BLINKS in led.c, rebuild for the board, copy and run. That short loop is most of an embedded Linux developer's day, so get used to it: nano led.c, make CROSS_COMPILE=aarch64-linux-gnu- led, scp led learner@embedded-lab:, ssh learner@embedded-lab ./led.",
+          "If the program is stopped with Ctrl+C in the middle, the kernel still releases the line, because the request belongs to the process and the process has ended. With sysfs, the pin stayed exported and switched on.",
+        ],
+      },
+    ],
+    tasks: [
+      { text: "List the board's GPIO chips with gpiodetect (on the board).", hint: "ssh learner@embedded-lab gpiodetect", done: (sh) => sh.log.some((e) => /\bgpiodetect\b/.test(e.line) && e.status === 0) },
+      { text: "Show the lines with their names using gpioinfo.", hint: "ssh learner@embedded-lab gpioinfo", done: (sh) => sh.log.some((e) => /\bgpioinfo\b/.test(e.line) && e.status === 0) },
+      { text: "Switch the LED on from the command line with gpioset.", hint: "ssh learner@embedded-lab gpioset gpiochip0 17=1", done: (sh) => sh.log.some((e) => /\bgpioset\b.*\b17=1\b/.test(e.line) && e.status === 0) },
+      { text: "Hold the board's button and read line 27 with gpioget (you should see 0).", hint: "hold the button, then ssh learner@embedded-lab gpioget gpiochip0 27", done: (sh) => sh.board.sys.sawButtonPressed },
+      {
+        text: "Open led.c and change BLINKS from 3 to 5, then save.",
+        hint: "nano led.c",
+        code: "// Blink the LED on GPIO 17 from C, using libgpiod (the v1 API).\n#include <stdio.h>\n#include <unistd.h>\n#include <gpiod.h>\n\n#define LED_LINE 17\n#define BLINKS   5\n\nint main(void)\n{\n    struct gpiod_chip *chip = gpiod_chip_open(\"/dev/gpiochip0\");\n    if (!chip) {\n        perror(\"gpiod_chip_open\");\n        return 1;\n    }\n\n    struct gpiod_line *led = gpiod_chip_get_line(chip, LED_LINE);\n    gpiod_line_request_output(led, \"blink\", 0);\n\n    for (int i = 0; i < BLINKS; i++) {\n        gpiod_line_set_value(led, 1);\n        printf(\"LED on\\n\");\n        sleep(1);\n        gpiod_line_set_value(led, 0);\n        printf(\"LED off\\n\");\n        sleep(1);\n    }\n\n    gpiod_line_release(led);\n    gpiod_chip_close(chip);\n    return 0;\n}\n",
+        done: (sh) => /#define\s+BLINKS\s+5\b/.test(read(sh, "/home/learner/project/led.c")),
+      },
+      { text: "Rebuild led for the board, copy it and run it: the LED should blink 5 times.", hint: "make CROSS_COMPILE=aarch64-linux-gnu- led   then   scp led learner@embedded-lab:   then   ssh learner@embedded-lab ./led", done: (sh) => { const n = sh.board.sys.find("/home/learner/led"); return !!n && /"blinks":5\b/.test(n.content) && sh.board.sys.cLedToggles >= 10; } },
+      { text: "Run the ARM build of led on the PC with QEMU and read why it fails there.", hint: "qemu-aarch64 -L /usr/aarch64-linux-gnu ./led", done: (sh) => runs(sh, /^qemu-aarch64\b.*\bled\b/).some((e) => e.status === 1) },
+    ],
+    mistakes: [
+      "Using global sysfs numbers with libgpiod: libgpiod wants the chip and the line offset on that chip (gpiochip0 line 17), and the two can differ on boards with several chips.",
+      "\"Device or resource busy\": another program (or the kernel, for a pin used by I2C or UART) has requested the line. gpioinfo shows the consumer.",
+      "Forgetting to check gpiod_chip_open() for NULL: the program then crashes with a segfault instead of a clear error.",
+      "Polling a button in a tight loop: it burns CPU. Request the line for edge events and wait for them (gpiomon from the shell, gpiod_line_event_wait() in C).",
+      "Expecting GPIO to work under QEMU or on the PC: there is no GPIO chip there. Test logic in QEMU, hardware on the board.",
+    ],
+    interview: [
+      { q: "Why is the sysfs GPIO interface deprecated, and what replaces it?", a: "sysfs GPIO has no ownership (any process can change an exported pin and it stays exported after a crash), uses fragile global numbers, can't change several lines atomically and only supports polling for events. Since Linux 4.8 the GPIO character device /dev/gpiochipN replaces it, used through libgpiod: lines are requested exclusively by a process and released automatically, addressed by chip and offset or name, set in bulk, and edge events arrive with timestamps." },
+      { q: "How would you read a button efficiently in Linux user space?", a: "Request the line with edge detection (both or falling, with a bias pull-up if the hardware needs it) and block in gpiod_line_event_wait() or poll() on the request's fd, then read the events. That uses no CPU while waiting and gives kernel timestamps. Add debouncing, either in software by ignoring events within a few ms or with the debounce setting in libgpiod v2 where the driver supports it." },
+      { q: "A GPIO request fails with EBUSY. How do you debug it?", a: "Run gpioinfo to see the line's consumer: another process, a leftover sysfs export, or a kernel driver that claimed the pin through the device tree (for example as an LED, I2C or a regulator enable). Check /sys/kernel/debug/gpio and /sys/kernel/debug/pinctrl for pin muxing. The fix is to stop the other user, remove the export, or change the device tree so the pin is free." },
+      { q: "When would you write a kernel driver instead of using libgpiod from user space?", a: "When timing is tight (microsecond reactions), when the pin belongs to a bigger device that other kernel subsystems should see (an LED trigger, a button as an input device, a regulator), when an interrupt must be handled with low latency, or when several programs need a safe shared interface. For simple application control of a few pins, libgpiod from user space is preferred: easier to write, debug and update." },
     ],
   },
 ];

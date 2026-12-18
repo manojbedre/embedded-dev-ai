@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Shell } from "./shell";
+import { LinuxSystem } from "./system";
 import { LINUX_LESSONS } from "./lessons";
 
 const io = { out: () => {}, err: () => {}, cancelled: () => false };
@@ -19,7 +20,7 @@ async function runThenStop(sh: Shell, cmd: string, during?: () => void) {
 describe("linux lessons", () => {
   for (const lesson of LINUX_LESSONS) {
     it(`${lesson.slug}: every task can be completed`, async () => {
-      const sh = new Shell();
+      const sh = new Shell(lesson.machine === "pc" ? new LinuxSystem("pc") : undefined);
       let code = "";
       sh.editor = async () => code;
       expect(lesson.tasks.every((t) => !t.done(sh))).toBe(true);
@@ -39,6 +40,10 @@ describe("linux lessons", () => {
         } else if (t.hint.startsWith("press the button, then")) {
           sh.sys.setButton(true); sh.sys.setButton(false); sh.sys.setButton(true); sh.sys.setButton(false);
           await sh.run("cat /proc/interrupts", io);
+        } else if (t.hint.startsWith("hold the button, then ")) {
+          sh.board.sys.setButton(true);
+          await sh.run(t.hint.slice("hold the button, then ".length), io);
+          sh.board.sys.setButton(false);
         } else if (t.hint.startsWith("kill <PID")) {
           const pid = sh.sys.procs.find((p) => p.cmd.includes("sensor_logger"))!.pid;
           await sh.run(`kill ${pid}`, io);

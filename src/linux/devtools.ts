@@ -1,0 +1,396 @@
+// Developer tools for the cross-compiling lessons: gcc and aarch64-linux-gnu-gcc, the programs
+// they make (ELF files that remember which CPU they were built for), qemu-aarch64, scp, ssh
+// and make. The "compiler" understands just enough C to build the lesson programs: it runs the
+// preprocessor (#define, #include, #if defined), checks braces and missing semicolons, links
+// against libraries, and records what the program prints and which GPIO it blinks.
+
+import type { FileNode, LinuxSystem } from "./system";
+import type { IO, Shell } from "./shell";
+import { parse } from "./script";
+
+type Cmd = (args: string[], stdin: string, io: IO, sh: Shell) => Promise<number> | number;
+
+export interface Elf {
+  arch: "aarch64" | "x86_64";
+  static: boolean;
+  libs: string[];
+  /** Text printed by printf, in order. */
+  out: string[];
+  /** For programs that blink an LED through libgpiod. */
+  gpio?: { line: number; blinks: number };
+}
+
+const MARK = "\u0000EDA-ELF:";
+const ELF_HEAD = "\u007fELF\u0002\u0001\u0001\u0000";
+
+export function encodeElf(e: Elf): string {
+  // Pad so ls -l shows a size close to a real small program (about 16 KB).
+  return ELF_HEAD + MARK + JSON.stringify(e) + "\u0000".repeat(16 * 1024);
+}
+
+export function decodeElf(content: string): Elf | null {
+  if (!content.startsWith("\u007fELF")) return null;
+  const i = content.indexOf(MARK);
+  if (i < 0) return null;
+  const end = content.indexOf("\u0000", i + MARK.length);
+  try { return JSON.parse(content.slice(i + MARK.length, end < 0 ? undefined : end)); } catch { return null; }
+}
+
+export const isElf = (n: FileNode | null) => !!n && n.kind === "file" && n.content.startsWith("\u007fELF");
+
+/** What `file` says about a program. */
+export function describeElf(content: string): string {
+  const e = decodeElf(content) ?? { arch: "aarch64" as const, static: false, libs: [], out: [] };
+  const arm = e.arch === "aarch64";
+  const link = e.static ? "statically linked" : `dynamically linked, interpreter ${arm ? "/lib/ld-linux-aarch64.so.1" : "/lib64/ld-linux-x86-64.so.2"}`;
+  return `ELF 64-bit LSB ${e.static ? "executable" : "pie executable"}, ${arm ? "ARM aarch64" : "x86-64"}, version 1 (SYSV), ${link}, for GNU/Linux ${arm ? "3.7.0" : "3.2.0"}, not stripped`;
+}
+
+const STD_HEADERS = new Set(["stdio.h", "stdlib.h", "string.h", "unistd.h", "stdint.h", "stdbool.h", "errno.h", "fcntl.h", "signal.h", "time.h", "math.h", "sys/ioctl.h", "sys/types.h", "sys/stat.h", "linux/gpio.h"]);
+
+function unescapeC(s: string) {
+  return s.replace(/\\(n|t|\\|"|0)/g, (_m, c) => (c === "n" ? "\n" : c === "t" ? "\t" : c === "0" ? "" : c)).replace(/%%/g, "%");
+}
+
+interface CompileResult { ok: boolean; msg: string; elf?: Elf }
+
+/** Compile one C file for `arch`. `hasGpiodHeader` is false for the PC's own compiler (libgpiod is a board library). */
+export function compileC(name: string, src: string, arch: Elf["arch"], opts: { libs: string[]; static: boolean; hasGpiodHeader: boolean; linker: string }): CompileResult {
+  const defs = new Map<string, string>([[arch === "aarch64" ? "__aarch64__" : "__x86_64__", "1"], ["__linux__", "1"], ["__GNUC__", "13"]]);
+  const lines = src.split("\n");
+  const stack: { on: boolean; taken: boolean }[] = [];
+  const active = () => stack.every((s) => s.on);
+  const cond = (expr: string) => {
+    const e = expr.replace(/defined\s*\(\s*(\w+)\s*\)|defined\s+(\w+)/g, (_m, a, b) => (defs.has(a ?? b) ? "1" : "0")).replace(/\b[A-Za-z_]\w*\b/g, (w) => defs.get(w) ?? "0");
+    if (!/^[\d\s|&!()<>=+-]*$/.test(e)) return false;
+    try { return !!Function(`return (${e});`)(); } catch { return false; }
+  };
+  const code: { n: number; text: string }[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    const t = raw.trim();
+    const m = /^#\s*(\w+)\s*(.*)$/.exec(t);
+    if (m) {
+      const [, d, rest] = m;
+      if (d === "ifdef" || d === "ifndef") { const has = defs.has(rest.trim()); const on = d === "ifdef" ? has : !has; stack.push({ on, taken: on }); continue; }
+      if (d === "if") { const on = cond(rest); stack.push({ on, taken: on }); continue; }
+      if (d === "elif") { const top = stack[stack.length - 1]; if (!top) return { ok: false, msg: `${name}:${i + 1}:2: error: #elif without #if\n` }; const on = !top.taken && cond(rest); top.on = on; top.taken ||= on; continue; }
+      if (d === "else") { const top = stack[stack.length - 1]; if (!top) return { ok: false, msg: `${name}:${i + 1}:2: error: #else without #if\n` }; top.on = !top.taken; top.taken = true; continue; }
+      if (d === "endif") { if (!stack.pop()) return { ok: false, msg: `${name}:${i + 1}:2: error: #endif without #if\n` }; continue; }
+      if (!active()) continue;
+      if (d === "define") { const dm = /^(\w+)\s*(.*)$/.exec(rest); if (dm) defs.set(dm[1], dm[2].trim() || "1"); continue; }
+      if (d === "include") {
+        const hm = /^[<"]([^>"]+)[>"]/.exec(rest);
+        const h = hm?.[1] ?? rest;
+        const ok = STD_HEADERS.has(h) || (h === "gpiod.h" && opts.hasGpiodHeader);
+        if (!ok) {
+          const col = raw.indexOf(rest) + 1;
+          return { ok: false, msg: `${name}:${i + 1}:${col}: fatal error: ${h}: No such file or directory\n${String(i + 1).padStart(5)} | ${raw}\n      | ${" ".repeat(col - 1)}^~~~~~~~~\ncompilation terminated.\n${h === "gpiod.h" ? "(Hint: libgpiod belongs to the board. The PC's own gcc can't see it; the cross compiler finds it in its ARM sysroot, /usr/aarch64-linux-gnu.)\n" : ""}` };
+        }
+        continue;
+      }
+      continue;
+    }
+    if (active()) code.push({ n: i + 1, text: raw });
+  }
+  if (stack.length) return { ok: false, msg: `${name}: error: unterminated #if (add the missing #endif)\n` };
+
+  // Strip comments and string contents for the structure checks.
+  const bare = code.map((c) => ({ n: c.n, raw: c.text, t: c.text.replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/\/\/.*$/, "").replace(/\/\*.*?\*\//g, "").trim() }));
+  const real = bare.filter((b) => b.t);
+  for (let k = 0; k < real.length; k++) {
+    const { n, raw, t } = real[k];
+    const call = /^(?!if\b|for\b|while\b|switch\b|else\b|return\b)[A-Za-z_]\w*\s*\(.*\)$/.test(t);
+    const ret = /^return\b[^;{}]*$/.test(t);
+    const assign = /^[A-Za-z_][\w\s*]*=\s*[^;{]+$/.test(t) && !t.endsWith(",");
+    if (call || ret || assign) {
+      const next = real[k + 1]?.t ?? "}";
+      const tok = next.startsWith("}") ? "'}' token" : `'${/^[A-Za-z_]\w*|./.exec(next)![0]}'`;
+      const col = raw.trimEnd().length + 1;
+      return { ok: false, msg: `${name}: In function 'main':\n${name}:${n}:${col}: error: expected ';' before ${tok}\n${String(n).padStart(5)} | ${raw.trimEnd()}\n      | ${" ".repeat(col - 1)}^\n      | ${" ".repeat(col - 1)};\n` };
+    }
+  }
+  const all = real.map((r) => r.t).join("\n");
+  const opens = (all.match(/\{/g) ?? []).length, closes = (all.match(/\}/g) ?? []).length;
+  if (opens > closes) return { ok: false, msg: `${name}:${real[real.length - 1]?.n ?? 1}:1: error: expected declaration or statement at end of input (a '}' is missing)\n` };
+  if (closes > opens) return { ok: false, msg: `${name}: error: expected identifier or '(' before '}' token (one '}' too many)\n` };
+  if (!/\bmain\s*\(/.test(all)) return { ok: false, msg: `${opts.linker}: /usr/lib/${arch === "aarch64" ? "aarch64" : "x86_64"}-linux-gnu/crt1.o: in function \`_start':\n(.text+0x1c): undefined reference to \`main'\ncollect2: error: ld returned 1 exit status\n` };
+
+  // Linking: every gpiod_ function lives in libgpiod.
+  const gpiodFn = /\b(gpiod_\w+)\s*\(/.exec(all)?.[1];
+  if (gpiodFn && !opts.libs.includes("gpiod")) {
+    return { ok: false, msg: `${opts.linker}: /tmp/cc8Hq2Xa.o: in function \`main':\n${name.replace(/\.c$/, "")}.c:(.text.startup+0x18): undefined reference to \`${gpiodFn}'\n${opts.linker}: ${name.replace(/\.c$/, "")}.c:(.text.startup+0x2c): undefined reference to \`gpiod_chip_get_line'\ncollect2: error: ld returned 1 exit status\n(Hint: the compiler found gpiod.h, but the code of those functions is in the library. Add -lgpiod at the end.)\n` };
+  }
+  const out = [...code.map((c) => c.text).join("\n").matchAll(/\bprintf\s*\(\s*"((?:[^"\\]|\\.)*)"/g)].map((m) => unescapeC(m[1]));
+  const elf: Elf = { arch, static: opts.static, libs: opts.libs, out };
+  if (/\bgpiod_line_set_value\s*\(/.test(all)) {
+    const num = (k: string, dflt: number) => { const v = Number(defs.get(k)); return Number.isFinite(v) && v > 0 ? v : dflt; };
+    const loop = /for\s*\([^;]*;\s*\w+\s*<\s*(\w+)/.exec(all)?.[1];
+    const blinks = loop ? (/^\d+$/.test(loop) ? Number(loop) : num(loop, 3)) : 1;
+    const lineArg = /gpiod_chip_get_line\s*\(\s*\w+\s*,\s*(\w+)\s*\)/.exec(all)?.[1] ?? "17";
+    elf.gpio = { line: /^\d+$/.test(lineArg) ? Number(lineArg) : num(lineArg, 17), blinks: Math.min(blinks, 20) };
+  }
+  return { ok: true, msg: "", elf };
+}
+
+const wait = async (ms: number, io: IO) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (io.cancelled()) return false; await new Promise((r) => setTimeout(r, Math.min(50, end - Date.now()))); }
+  return true;
+};
+
+/** Run a compiled program on `sys` (the CPU check was done by the caller). */
+export async function runProgram(e: Elf, sys: LinuxSystem, io: IO): Promise<number> {
+  if (!e.gpio) { io.out(e.out.join("")); return 0; }
+  if (!sys.find("/dev/gpiochip0")) { io.err("gpiod_chip_open: No such file or directory\n(This computer has no GPIO chip. The program has to run on the board.)\n"); return 1; }
+  const set = (v: 0 | 1) => {
+    sys.gpio.set(e.gpio!.line, { direction: "out", value: v });
+    if (e.gpio!.line === 17) sys.cLedToggles++;
+    sys.onChange?.();
+  };
+  const [onText, offText] = [e.out[0] ?? "", e.out[1] ?? ""];
+  for (let i = 0; i < e.gpio.blinks; i++) {
+    set(1); io.out(onText);
+    if (!(await wait(350, io))) { set(0); return 130; }
+    set(0); io.out(offText);
+    if (!(await wait(350, io))) return 130;
+  }
+  return 0;
+}
+
+const BOARD_HOSTS = new Set(["embedded-lab", "192.168.1.50"]);
+const notHere = (name: string, io: IO) => { io.err(`${name}: command not found (it is installed on the PC, not on the board)\n`); return 127; };
+
+function gccCmd(cross: boolean): Cmd {
+  return (args, _stdin, io, sh) => {
+    const s = sh.sys;
+    const me = cross ? "aarch64-linux-gnu-gcc" : "gcc";
+    if (cross && s.machine !== "pc") return notHere(me, io);
+    const arch: Elf["arch"] = cross ? "aarch64" : s.arch;
+    if (args.includes("--version")) { io.out(`${me} (Ubuntu 13.3.0-6ubuntu2) 13.3.0\nCopyright (C) 2023 Free Software Foundation, Inc.\n`); return 0; }
+    if (args.includes("-dumpmachine")) { io.out(`${arch === "aarch64" ? "aarch64" : "x86_64"}-linux-gnu\n`); return 0; }
+    let out = "a.out"; const libs: string[] = []; const files: string[] = []; let stat = false;
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === "-o") out = args[++i] ?? out;
+      else if (a === "-l") libs.push(args[++i] ?? "");
+      else if (a.startsWith("-l")) libs.push(a.slice(2));
+      else if (a === "-static") stat = true;
+      else if (a === "-c") { io.err(`${me}: this practice compiler builds whole programs; leave out -c\n`); return 1; }
+      else if (a === "-I" || a === "-L") i++;
+      else if (a.startsWith("-")) continue;
+      else files.push(a);
+    }
+    if (!files.length) { io.err(`${me}: fatal error: no input files\ncompilation terminated.\n`); return 1; }
+    let elf: Elf | undefined;
+    for (const f of files) {
+      const n = s.find(s.resolve(f));
+      if (!n || n.kind !== "file") { io.err(`${me}: error: ${f}: No such file or directory\n${me}: fatal error: no input files\ncompilation terminated.\n`); return 1; }
+      if (!f.endsWith(".c")) { io.err(`${me}: error: ${f}: file format not recognized (give it a .c source file)\n`); return 1; }
+      const r = compileC(f.split("/").pop()!, n.content, arch, { libs, static: stat, hasGpiodHeader: cross || s.machine === "board", linker: cross ? "aarch64-linux-gnu-ld" : "/usr/bin/ld" });
+      if (!r.ok) { io.err(r.msg); return 1; }
+      elf = r.elf;
+    }
+    if (libs.includes("gpiod") && !cross && s.machine === "pc") { io.err(`/usr/bin/ld: cannot find -lgpiod: No such file or directory\ncollect2: error: ld returned 1 exit status\n`); return 1; }
+    const abs = s.resolve(out);
+    const { parent } = s.parentOf(abs);
+    if (!parent || !s.can(parent, "w")) { io.err(`/usr/bin/ld: cannot open output file ${out}: Permission denied\n`); return 1; }
+    s.writeNew(abs, encodeElf(elf!), 0o755, s.user);
+    return 0;
+  };
+}
+
+function remoteSpec(x: string): { user: string; host: string; path: string } | null {
+  const m = /^(?:([\w.-]+)@)?([\w.-]+):(.*)$/.exec(x);
+  return m ? { user: m[1] ?? "learner", host: m[2], path: m[3] } : null;
+}
+
+function checkHost(host: string, user: string, io: IO, prog: string) {
+  if (!BOARD_HOSTS.has(host)) { io.err(`ssh: Could not resolve hostname ${host}: Name or service not known\n${prog === "scp" ? "scp: Connection closed\n" : ""}`); return 255; }
+  if (user !== "learner") { io.err(`${user}@${host}: Permission denied (publickey,password).\n`); return 255; }
+  return 0;
+}
+
+const remotePath = (p: string) => (!p || p === "~" ? "/home/learner" : p.startsWith("~/") ? "/home/learner/" + p.slice(2) : p.startsWith("/") ? p : "/home/learner/" + p);
+
+const scp: Cmd = (args, _i, io, sh) => {
+  if (sh.sys.machine !== "pc") return notHere("scp", io);
+  const list = args.filter((a) => !a.startsWith("-"));
+  if (list.length < 2) { io.err("usage: scp source ... [user@]host:[path]\n"); return 1; }
+  const dest = list[list.length - 1], srcs = list.slice(0, -1);
+  const d = remoteSpec(dest);
+  const copy = (from: LinuxSystem, fromPath: string, to: LinuxSystem, toPath: string, owner: string) => {
+    const n = from.find(fromPath);
+    if (!n) { io.err(`scp: ${fromPath}: No such file or directory\n`); return 1; }
+    if (n.kind === "dir") { io.err(`scp: ${fromPath}: not a regular file (use scp -r for folders)\n`); return 1; }
+    const name = fromPath.split("/").pop()!;
+    const target = to.find(toPath)?.kind === "dir" ? `${toPath.replace(/\/$/, "")}/${name}` : toPath;
+    to.writeNew(target, n.content, n.mode, owner);
+    const kb = Math.max(1, Math.round(n.content.length / 1024));
+    io.out(`${name.padEnd(32)} 100%   ${String(kb).padStart(3)}KB   ${(kb / 12).toFixed(1)}MB/s   00:00\n`);
+    return 0;
+  };
+  if (d) {
+    const bad = checkHost(d.host, d.user, io, "scp"); if (bad) return bad;
+    const board = sh.board.sys;
+    for (const x of srcs) { const st = copy(sh.sys, sh.sys.resolve(x), board, remotePath(d.path), "learner"); if (st) return st; }
+    return 0;
+  }
+  const s0 = remoteSpec(srcs[0]);
+  if (s0 && srcs.length === 1) {
+    const bad = checkHost(s0.host, s0.user, io, "scp"); if (bad) return bad;
+    return copy(sh.board.sys, remotePath(s0.path), sh.sys, sh.sys.resolve(dest), sh.sys.user);
+  }
+  io.err("scp: one side must be the board, like learner@embedded-lab:\n"); return 1;
+};
+
+const ssh: Cmd = async (args, _i, io, sh) => {
+  if (sh.sys.machine !== "pc") return notHere("ssh", io);
+  const rest = args.filter((a) => !/^-[a-zA-Z]$/.test(a));
+  if (!rest.length) { io.err("usage: ssh [user@]host [command]\n"); return 255; }
+  const m = /^(?:([\w.-]+)@)?([\w.-]+)$/.exec(rest[0]);
+  if (!m) { io.err(`ssh: Could not resolve hostname ${rest[0]}\n`); return 255; }
+  const bad = checkHost(m[2], m[1] ?? "learner", io, "ssh"); if (bad) return bad;
+  const board = sh.board;
+  if (rest.length > 1) return board.run(rest.slice(1).join(" "), io);
+  board.editor = sh.editor;
+  sh.session = board;
+  io.out("Welcome to Embedded Lab Linux 1.0 (simulated board, aarch64)\nYou are now typing on the board. Type exit to come back to the PC.\n");
+  return 0;
+};
+
+const qemu: Cmd = async (args, _i, io, sh) => {
+  if (sh.sys.machine !== "pc") return notHere("qemu-aarch64", io);
+  let sysroot = ""; const rest: string[] = [];
+  for (let i = 0; i < args.length; i++) { if (args[i] === "-L") sysroot = args[++i] ?? ""; else rest.push(args[i]); }
+  if (!rest.length) { io.err("usage: qemu-aarch64 [-L sysroot] program [args]\n"); return 1; }
+  const n = sh.sys.find(sh.sys.resolve(rest[0]));
+  if (!n) { io.err(`qemu-aarch64: Could not open '${rest[0]}': No such file or directory\n`); return 1; }
+  const e = decodeElf(n.content);
+  if (!e) { io.err(`qemu-aarch64: ${rest[0]}: Invalid ELF image for this architecture\n`); return 1; }
+  if (e.arch !== "aarch64") { io.err(`qemu-aarch64: ${rest[0]}: Invalid ELF image for this architecture\n(This program was built for x86-64. qemu-aarch64 only runs ARM programs.)\n`); return 1; }
+  if (!e.static && !sh.sys.find(sysroot.replace(/\/$/, "") + "/lib/ld-linux-aarch64.so.1")) {
+    io.err("qemu-aarch64: Could not open '/lib/ld-linux-aarch64.so.1': No such file or directory\n(Hint: the program needs the ARM C library. Point qemu at it with -L /usr/aarch64-linux-gnu, or build with -static.)\n");
+    return 255;
+  }
+  sh.events.add("qemu-ran");
+  return runProgram(e, sh.sys, io);
+};
+
+interface Rule { target: string; deps: string[]; recipe: { text: string; line: number }[] }
+
+const make: Cmd = async (args, _i, io, sh) => {
+  const s = sh.sys;
+  const vars = new Map<string, string>();
+  const cli = new Map<string, string>();
+  const goals: string[] = [];
+  let file = "Makefile";
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "-f") file = args[++i] ?? file;
+    else if (/^\w+=/.test(a)) { const k = a.indexOf("="); cli.set(a.slice(0, k), a.slice(k + 1)); }
+    else if (!a.startsWith("-")) goals.push(a);
+  }
+  const mf = s.find(s.resolve(file));
+  if (!mf) { io.err(`make: *** No targets specified and no makefile found.  Stop.\n`); return 2; }
+  const rules = new Map<string, Rule>();
+  let first = "", cur: Rule | null = null;
+  mf.content.split("\n").forEach((raw, idx) => {
+    if (raw.startsWith("\t")) { if (cur) cur.recipe.push({ text: raw.slice(1), line: idx + 1 }); return; }
+    const t = raw.replace(/#.*$/, "").trimEnd();
+    if (!t.trim()) return;
+    const v = /^(\w+)\s*(\?=|:=|=)\s*(.*)$/.exec(t);
+    if (v) { if (v[2] !== "?=" || !vars.has(v[1])) vars.set(v[1], v[3]); cur = null; return; }
+    const r = /^([^:=]+):(?!=)\s*(.*)$/.exec(t);
+    if (r) { for (const tg of r[1].trim().split(/\s+/)) { cur = { target: tg, deps: r[2].trim().split(/\s+/).filter(Boolean), recipe: [] }; rules.set(tg, cur); if (!first && !tg.startsWith(".")) first = tg; } }
+  });
+  for (const [k, v] of cli) vars.set(k, v);
+  const expand = (x: string, depth = 0): string => depth > 10 ? x : x.replace(/\$\((\w+)\)/g, (_m, k) => expand(vars.get(k) ?? s.env[k] ?? "", depth + 1));
+  const mtime = (p: string) => s.find(s.resolve(p))?.mtime.getTime();
+  let did = false;
+  const build = async (tg: string, parent?: string): Promise<number> => {
+    const rule = rules.get(tg);
+    if (!rule) {
+      if (s.find(s.resolve(tg))) return 0;
+      io.err(`make: *** No rule to make target '${tg}'${parent ? `, needed by '${parent}'` : ""}.  Stop.\n`); return 2;
+    }
+    for (const d of rule.deps) { const st = await build(d, tg); if (st) return st; }
+    const mine = mtime(tg);
+    const stale = mine === undefined || rule.deps.some((d) => (mtime(d) ?? 0) > mine);
+    if (!stale || !rule.recipe.length) return 0;
+    for (const r of rule.recipe) {
+      let line = expand(r.text).replace(/\$@/g, tg).replace(/\$</g, rule.deps[0] ?? "").replace(/\$\^/g, rule.deps.join(" "));
+      const quiet = line.startsWith("@");
+      if (quiet) line = line.slice(1);
+      line = line.replace(/\s+/g, " ").trim();
+      if (!quiet) io.out(line + "\n");
+      did = true;
+      const st = await sh.execNodes(parse(line), io);
+      if (st) { io.err(`make: *** [${file}:${r.line}: ${tg}] Error ${st}\n`); return 2; }
+    }
+    return 0;
+  };
+  const list = goals.length ? goals : [first];
+  for (const g of list) {
+    did = false;
+    const st = await build(g);
+    if (st) return st;
+    if (!did) io.out(rules.get(g)?.recipe.length && mtime(g) !== undefined ? `make: '${g}' is up to date.\n` : `make: Nothing to be done for '${g}'.\n`);
+  }
+  return 0;
+};
+
+// The libgpiod command-line tools (v1 syntax), which exist on the board.
+const noChip = (name: string, sh: Shell, io: IO) => {
+  if (sh.sys.find("/dev/gpiochip0")) return 0;
+  io.err(`${name}: unable to access GPIO chips: No such file or directory\n(This is the PC. GPIO lives on the board: ssh learner@embedded-lab first.)\n`);
+  return 1;
+};
+const LINE_NAMES: Record<number, string> = { 2: "I2C1_SDA", 3: "I2C1_SCL", 14: "UART_TX", 15: "UART_RX", 17: "LED", 27: "BUTTON" };
+const gpiodetect: Cmd = (_a, _i, io, sh) => noChip("gpiodetect", sh, io) || (io.out("gpiochip0 [pinctrl-embedded] (54 lines)\n"), 0);
+const gpioinfo: Cmd = (_a, _i, io, sh) => {
+  if (noChip("gpioinfo", sh, io)) return 1;
+  io.out("gpiochip0 - 54 lines:\n");
+  for (const [n, name] of Object.entries(LINE_NAMES)) {
+    const k = Number(n);
+    const g = sh.sys.gpio.get(k);
+    const used = k === 2 || k === 3 ? '"i2c-1"' : k === 14 || k === 15 ? '"serial0"' : g ? '"sysfs"' : "unused";
+    const dir = g?.direction === "out" || (k === 17 && g) ? "output" : "input";
+    io.out(`\tline ${String(k).padStart(3)}:  ${('"' + name + '"').padEnd(12)} ${used.padEnd(10)} ${dir.padEnd(6)} active-high\n`);
+  }
+  io.out("\t(the other 48 lines are unnamed and unused)\n");
+  return 0;
+};
+const gpioget: Cmd = (args, _i, io, sh) => {
+  if (noChip("gpioget", sh, io)) return 1;
+  const lines = args.filter((a) => /^\d+$/.test(a)).map(Number);
+  if (args[0] !== "gpiochip0" || !lines.length) { io.err("usage: gpioget gpiochip0 LINE...   for example: gpioget gpiochip0 27\n"); return 1; }
+  io.out(lines.map((l) => {
+    if (l === 27) { if (sh.sys.buttonPressed) sh.sys.sawButtonPressed = true; return sh.sys.buttonPressed ? 0 : 1; }
+    return sh.sys.gpio.get(l)?.value ?? 0;
+  }).join(" ") + "\n");
+  return 0;
+};
+const gpioset: Cmd = (args, _i, io, sh) => {
+  if (noChip("gpioset", sh, io)) return 1;
+  const pairs = args.slice(1).map((a) => /^(\d+)=([01])$/.exec(a));
+  if (args[0] !== "gpiochip0" || !pairs.length || pairs.some((m) => !m)) { io.err("usage: gpioset gpiochip0 LINE=VALUE...   for example: gpioset gpiochip0 17=1\n"); return 1; }
+  for (const m of pairs) {
+    const line = Number(m![1]), v = Number(m![2]) as 0 | 1;
+    if (line === 27) { io.err("gpioset: error setting the GPIO line values: Device or resource busy (27 is the button, an input)\n"); return 1; }
+    sh.sys.gpio.set(line, { direction: "out", value: v });
+  }
+  sh.sys.onChange?.();
+  return 0;
+};
+
+export const DEV_COMMANDS: Record<string, Cmd> = {
+  gpiodetect, gpioinfo, gpioget, gpioset,
+  gcc: gccCmd(false),
+  cc: gccCmd(false),
+  "aarch64-linux-gnu-gcc": gccCmd(true),
+  "qemu-aarch64": qemu,
+  scp,
+  ssh,
+  make,
+};

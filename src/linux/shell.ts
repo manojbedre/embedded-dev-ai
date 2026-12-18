@@ -2,6 +2,7 @@
 // ; && ||, simple for loops, scripts with #!, sudo, and the commands the basic lessons use.
 
 import { LinuxSystem, modeString, type FileNode, type Proc } from "./system";
+import { decodeElf, describeElf, DEV_COMMANDS, runProgram } from "./devtools";
 import { arith, Flow, Incomplete, parse, ScriptSyntaxError, testCmd, type Node } from "./script";
 
 export interface IO {
@@ -91,10 +92,25 @@ export class Shell {
 
   constructor(sys = new LinuxSystem()) {
     this.sys = sys;
-    this.commands = COMMANDS;
+    this.commands = { ...COMMANDS, ...DEV_COMMANDS };
   }
 
-  prompt() {
+  private boardShell: Shell | null = null;
+  /** The board this PC can reach over the network (scp, ssh). Made the first time it is needed. */
+  get board(): Shell {
+    if (!this.boardShell) {
+      this.boardShell = new Shell(new LinuxSystem("board"));
+      this.boardShell.sys.onChange = this.onBoardChange;
+    }
+    return this.boardShell;
+  }
+  /** Redraws the board's LED when a program on the board changes it. */
+  onBoardChange: (() => void) | null = null;
+  /** While logged in with ssh, every line goes to this shell instead. */
+  session: Shell | null = null;
+
+  prompt(): string {
+    if (this.session) return this.session.prompt();
     const s = this.sys;
     const home = s.env.HOME;
     const where = s.cwd === home ? "~" : s.cwd.startsWith(home + "/") ? "~" + s.cwd.slice(home.length) : s.cwd;
@@ -103,6 +119,16 @@ export class Shell {
 
   /** Run one line the learner typed. */
   async run(line: string, io: IO): Promise<number> {
+    if (this.session) {
+      const t = line.trim();
+      let st: number;
+      let seen = "";
+      const tee: IO = { ...io, out: (x) => { if (seen.length < 4000) seen += x; io.out(x); } };
+      if (t === "exit" || t === "logout") { io.out(`logout\nConnection to ${this.session.sys.hostname} closed.\n`); this.session = null; st = 0; }
+      else st = await this.session.run(line, tee);
+      if (t) this.log.push({ line: `[board] ${t}`, status: st, out: seen });
+      return st;
+    }
     const flat = line.trim().split("\n").map((l) => l.trim()).filter(Boolean).join(" ; ").replace(/\s;\s(then|do|else|fi|done|\})\b/g, "; $1").replace(/\b(then|do|else|\{) ;/g, "$1");
     if (line.trim()) this.sys.history.push(line.includes("\n") ? flat : line);
     let status: number;
@@ -395,6 +421,14 @@ export class Shell {
     if (!n) { io.err(`bash: ${path}: No such file or directory\n`); return 127; }
     if (n.kind === "dir") { io.err(`bash: ${path}: Is a directory\n`); return 126; }
     if (!s.can(n, "x")) { io.err(`bash: ${path}: Permission denied\n(Hint: a script needs the execute permission. Try: chmod +x ${path})\n`); return 126; }
+    const elf = decodeElf(n.content);
+    if (elf) {
+      if (elf.arch !== s.arch) {
+        io.err(`bash: ${path}: cannot execute binary file: Exec format error\n(This program was built for ${elf.arch === "aarch64" ? "ARM (aarch64)" : "x86-64"}, but this computer is ${s.arch === "aarch64" ? "ARM (aarch64)" : "x86-64"}.)\n`);
+        return 126;
+      }
+      return runProgram(elf, s, io);
+    }
     if (n.content.startsWith("\u007fELF")) {
       // A compiled program. The only one here is the segfault demo.
       const pid = s.nextPid++;
@@ -903,9 +937,10 @@ const COMMANDS: Record<string, Cmd> = {
     for (const x of sigs) { const n = x === "0" || x.toUpperCase() === "EXIT" ? "EXIT" : sigName(x); if (cmd === "-" || cmd === "") sh.traps.delete(n); else sh.traps.set(n, cmd); }
     return 0;
   },
-  uname: (args, _i, io) => {
+  uname: (args, _i, io, sh) => {
     const a = args.includes("-a"); const r = args.includes("-r"); const m = args.includes("-m");
-    io.out(a ? "Linux embedded-lab 6.12.0-embedded #1 SMP PREEMPT aarch64 GNU/Linux\n" : r ? "6.12.0-embedded\n" : m ? "aarch64\n" : "Linux\n"); return 0;
+    const rel = sh.sys.machine === "pc" ? "6.12.0-generic" : "6.12.0-embedded";
+    io.out(a ? `Linux ${sh.sys.hostname} ${rel} #1 SMP PREEMPT ${sh.sys.arch} GNU/Linux\n` : r ? rel + "\n" : m ? sh.sys.arch + "\n" : "Linux\n"); return 0;
   },
   hostname: (_a, _i, io, sh) => { io.out(sh.sys.hostname + "\n"); return 0; },
   uptime: (_a, _i, io, sh) => { const u = sh.sys.uptime(); io.out(` up ${Math.floor(u / 60)} min,  1 user,  load average: 0.08, 0.05, 0.01\n`); return 0; },
@@ -939,7 +974,7 @@ const COMMANDS: Record<string, Cmd> = {
     for (const p of args) {
       const n = sh.sys.find(sh.sys.resolve(p));
       if (!n) { io.err(`${p}: cannot open (No such file or directory)\n`); return 1; }
-      const kind = n.kind === "dir" ? "directory" : n.kind === "dev" ? "character special (device)" : n.content.startsWith("#!") ? "POSIX shell script, ASCII text executable" : n.content ? "ASCII text" : n.read ? "a kernel file (made up when you read it)" : "empty";
+      const kind = n.kind === "file" && n.content.startsWith("\u007fELF") ? describeElf(n.content) : n.kind === "dir" ? "directory" : n.kind === "dev" ? "character special (device)" : n.content.startsWith("#!") ? "POSIX shell script, ASCII text executable" : n.content ? "ASCII text" : n.read ? "a kernel file (made up when you read it)" : "empty";
       io.out(`${p}: ${kind}\n`);
     }
     return 0;
