@@ -34,7 +34,7 @@ export function SettingsForm() {
         {saved && <span className="badge ok">Saved</span>}
       </div>
       <h2>Your progress</h2>
-      <p className="muted">Lesson progress and code are saved in this browser only. Accounts and sync come later.</p>
+      <p className="muted">Lesson progress and code are saved in this browser. Use the backup above to move them to another device.</p>
       <button type="button" onClick={() => { if (confirm("Delete all lesson progress and saved code?")) { localStorage.removeItem("eda.progress.v1"); localStorage.removeItem("eda.playground.v1"); } }}>
         Reset progress
       </button>

@@ -443,3 +443,4 @@ button.link:hover { text-decoration: underline; }
 .notes-list li button:hover { border-color: #a16207; }
 .notes-empty { padding: 10px 2px; }
 button.danger { background: var(--err); color: #fff; border-color: var(--err); }
+.ok-text { color: var(--ok); } .err-text { color: var(--err); } .backup { margin-bottom: 2em; } .backup .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
