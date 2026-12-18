@@ -24,12 +24,14 @@ export interface LinuxConcept {
   table?: string[][];
   /** Which layer of the diagram this section is about. */
   layer?: "hardware" | "kernel" | "syscall" | "user" | "boot";
+  /** An interactive simulator shown in this section. */
+  sim?: "scheduler" | "race";
 }
 
 export interface LinuxLesson {
   slug: string;
   /** Which part of the Linux track this lesson belongs to. */
-  track?: "Basic Linux" | "Shell scripting";
+  track?: "Basic Linux" | "Shell scripting" | "How Linux works";
   title: string;
   goal: string;
   /** Why an embedded developer needs this. */
@@ -42,6 +44,8 @@ export interface LinuxLesson {
   hardware?: boolean;
   /** Show the Linux layer diagram at the top of the theory. */
   diagram?: "layers";
+  /** Interview questions with model answers. */
+  interview?: { q: string; a: string }[];
 }
 
 /** Did the learner run a command whose words match? (successful runs only unless any is true) */
@@ -51,6 +55,7 @@ const read = (sh: Shell, path: string) => sh.sys.find(path)?.content ?? "";
 const file = (sh: Shell, name: string) => read(sh, `/home/learner/${name}`);
 /** Runs of a command (any status) with what they printed. */
 const runs = (sh: Shell, re: RegExp) => sh.log.filter((e) => re.test(e.line.trim()));
+const did = (sh: Shell, ev: string) => sh.events.has(ev);
 
 
 export const LINUX_LESSONS: LinuxLesson[] = [
@@ -679,6 +684,380 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       "Writing if [ $v = 0 ] while the pin isn't exported yet: $v is empty, and [ = 0 ] is an error. Export first, and quote \"$v\".",
       "Using == inside [ ]: it works in bash but not in plain sh. = is the safe choice.",
       "Forgetting sleep: the loop spins as fast as it can and the board feels slow.",
+    ],
+    hardware: true,
+  },
+  {
+    slug: "processes",
+    track: "How Linux works",
+    title: "11. Processes and threads",
+    goal: "Know what a process and a thread really are, how they are created, the states they move through, and what a context switch costs.",
+    why: "Every interview for embedded Linux starts here, and it decides how you design an application: one process or several, threads or not, and how they talk to each other.",
+    terms: [
+      { term: "Program vs process", meaning: "A program is a file on disk. A process is that program running: its own memory, open files, PID and at least one thread." },
+      { term: "Thread", meaning: "A path of execution inside a process. Threads of one process share its memory and files, but each has its own stack and registers." },
+      { term: "PID / PPID", meaning: "Process ID, and the parent's process ID. Every process except PID 1 was created by a parent." },
+      { term: "fork()", meaning: "Creates a copy of the calling process. The parent gets the child's PID back; the child gets 0." },
+      { term: "exec()", meaning: "Replaces the current program in a process with a new one. fork + exec is how the shell starts every command." },
+      { term: "wait()", meaning: "A parent waits for a child to finish and collects its exit code." },
+      { term: "Context switch", meaning: "The kernel stops one task, saves its registers, and loads another's. Switching between processes also switches the memory map." },
+      { term: "Zombie", meaning: "A child that has finished but whose parent hasn't called wait() yet. It holds only a PID and an exit code." },
+    ],
+    concepts: [
+      {
+        title: "Process: a program with its own world",
+        body: [
+          "When you run a program, the kernel creates a process: a private virtual memory space (code, data, heap, stack), a table of open files, a PID, a user ID for permissions, and one thread to run it.",
+          "Because each process has private memory, a bug in one can't corrupt another. That isolation is why your camera_app crashing doesn't take down sshd.",
+        ],
+        example: { cmd: "ps -o pid,ppid,stat,comm", out: "PID PPID STAT COMMAND\n785    1 S    bash\n882  785 R    python3\n1031 785 R    camera_app\n...", note: "PPID 785 means bash started them: bash is their parent." },
+      },
+      {
+        title: "How a new process starts: fork, exec, wait",
+        body: [
+          "1) The shell calls fork(): the kernel makes a child that is a copy of the shell (thanks to copy-on-write, nothing is really copied until someone writes).  2) The child calls exec(\"/bin/ls\"), which throws away the shell's code and loads ls.  3) The parent shell calls wait() and sleeps until ls exits, then reads its exit code into $?.",
+          "If a parent never calls wait(), its finished children stay as zombies (state Z). If a parent dies first, its children become orphans and are adopted by PID 1 (init/systemd), which reaps them.",
+        ],
+        example: { cmd: "pstree -p", out: "init(1)\n├─systemd-journald(494)\n├─sshd(591)\n├─cron(688)\n└─bash(785)\n  ├─python3(882)\n  ├─camera_app(1031)───3*[{threads}]\n  ...", note: "Every process is in one family tree that starts at PID 1." },
+      },
+      {
+        title: "Threads: several workers sharing one process",
+        body: [
+          "A thread is cheaper than a process: it shares the process's memory, so creating it and switching between threads of the same process doesn't change the memory map (no page-table switch, fewer TLB flushes).",
+          "The price is safety: threads can overwrite each other's data, which is why they need locks (lesson 14). In Linux, the kernel schedules threads, not processes: each thread is a task with its own ID.",
+        ],
+        table: [
+          ["", "Process", "Thread"],
+          ["Memory", "Private", "Shared with the other threads of its process"],
+          ["Create with", "fork() + exec()", "pthread_create()"],
+          ["Cost to create and switch", "Higher", "Lower"],
+          ["If it crashes", "Only that process dies", "The whole process dies"],
+          ["Talk to each other with", "Pipes, sockets, shared memory, signals", "Shared variables (with locks)"],
+        ],
+        example: { cmd: "ps -T -p 1031", out: "  PID  SPID CMD\n 1031  1031 camera_app\n 1031  1032 capture\n 1031  1033 encode\n 1031  1034 network", note: "One process (PID 1031), four threads, each with its own ID (SPID)." },
+      },
+      {
+        title: "Process states",
+        body: [
+          "R = running or ready to run, waiting for a CPU.  S = sleeping until something happens (a key press, data, a timer). Most processes are here most of the time.  D = uninterruptible sleep, usually waiting for disk or hardware. It can't be killed until the I/O finishes.  T = stopped (Ctrl+Z or a debugger).  Z = zombie: finished, waiting for its parent to read the exit code.",
+        ],
+        example: { cmd: "cat /proc/1031/status", out: "Name:\tcamera_app\nState:\tR (running)\nPid:\t1031\nPPid:\t785\nThreads:\t4\n...\nvoluntary_ctxt_switches:\t900\nnonvoluntary_ctxt_switches:\t4100", note: "Voluntary = it went to sleep by itself. Non-voluntary = the scheduler took the CPU away (preempted it)." },
+      },
+    ],
+    tasks: [
+      { text: "Find your shell's PID, then list processes with their parent PIDs.", hint: "echo $$   then   ps -o pid,ppid,stat,comm", done: (sh) => ran(sh, /^echo\s+\$\$/) && ran(sh, /^ps\b.*ppid/) },
+      { text: "See the whole process family tree.", hint: "pstree -p", done: (sh) => ran(sh, /^pstree/) },
+      { text: "List the threads of camera_app (PID 1031).", hint: "ps -T -p 1031", done: (sh) => ran(sh, /^ps\b.*-[TL]/) },
+      { text: "Read camera_app's state, thread count and context switches from /proc.", hint: "cat /proc/1031/status", done: (sh) => ran(sh, /\/proc\/\d+\/status/) },
+    ],
+    mistakes: [
+      "Saying a thread is \"a small process\": the key difference is that threads share one address space.",
+      "Thinking kill -9 removes a zombie: it is already dead. Its parent must wait() for it, or the parent must exit.",
+      "Forgetting that fork() returns twice: once in the parent (child's PID) and once in the child (0).",
+    ],
+    interview: [
+      { q: "What is the difference between a process and a thread?", a: "A process has its own virtual address space, file table and resources; a thread is an execution path inside a process. Threads of a process share memory and open files but have their own stack, registers and thread ID. Threads are cheaper to create and switch, but a bug in one thread can corrupt or crash the whole process, and shared data needs synchronization." },
+      { q: "What happens when you type ls in the shell?", a: "The shell parses the line, calls fork() to create a child, and the child calls exec() to replace itself with /bin/ls. The parent calls wait() (waitpid) and sleeps. ls runs, makes system calls (open, getdents, write) and exits; the kernel wakes the shell, which stores the exit status in $? and prints the next prompt." },
+      { q: "What is a zombie process, and how do you get rid of it?", a: "A child that has exited but whose parent hasn't collected its exit status with wait(). It uses no CPU or memory except a process-table entry. You fix the parent so it calls wait() (or handles SIGCHLD), or kill the parent; the zombie is then adopted by init, which reaps it." },
+      { q: "What is a context switch and why is it expensive?", a: "The kernel saves the current task's registers and state and restores another task's. Between processes it also switches the page tables, which can flush the TLB and pollute caches. It happens on a timer tick when the slice runs out, when a task blocks, or when a higher-priority task wakes up. Too many switches waste CPU time." },
+      { q: "What is copy-on-write in fork()?", a: "After fork(), parent and child share the same physical pages, marked read-only. Only when one of them writes to a page does the kernel make a private copy of that page. This makes fork() fast, especially when exec() follows immediately." },
+    ],
+  },
+  {
+    slug: "scheduling",
+    track: "How Linux works",
+    title: "12. Scheduling: who gets the CPU",
+    goal: "Understand how Linux decides which task runs next: time slices, preemption, nice values, the fair scheduler, and real-time policies.",
+    why: "\"Explain the Linux scheduler\" and \"what is the difference between SCHED_FIFO and SCHED_OTHER\" are classic embedded interview questions. In products it decides whether your motor-control loop is late while a backup runs.",
+    terms: [
+      { term: "Scheduler", meaning: "The part of the kernel that picks which ready task runs on each CPU, and for how long." },
+      { term: "Time slice (quantum)", meaning: "How long a task may run before the scheduler checks if someone else should get a turn." },
+      { term: "Preemption", meaning: "Taking the CPU away from a running task, for example when its slice ends or a more important task wakes up." },
+      { term: "Rescheduling", meaning: "The moment the kernel runs the scheduler again to choose the next task: after an interrupt, when a task sleeps, wakes or its slice ends." },
+      { term: "nice", meaning: "A hint from -20 (most CPU) to 19 (least CPU) for normal tasks. Each step is about 10% more or less CPU time." },
+      { term: "SCHED_OTHER", meaning: "The default policy for normal tasks, shared fairly by nice weight (CFS, and since kernel 6.6 its successor EEVDF)." },
+      { term: "SCHED_FIFO / SCHED_RR", meaning: "Real-time policies with priority 1-99. They always run before normal tasks. FIFO runs until it blocks; RR also takes turns with equal-priority tasks." },
+      { term: "Starvation", meaning: "A task that never gets the CPU because others always win." },
+    ],
+    concepts: [
+      {
+        title: "Why there is a scheduler at all",
+        body: [
+          "A CPU core runs one thing at a time. With 100 tasks and 4 cores, the kernel has to keep choosing. Switching every few milliseconds makes it look as if everything runs at once.",
+          "The scheduler balances three goals that fight each other: throughput (get the most work done), latency (respond quickly to input) and fairness (nobody waits forever).",
+        ],
+      },
+      {
+        title: "Classic algorithms (these come up in interviews)",
+        body: [
+          "Try each one in the simulator below. Change the tasks and watch the waiting times and the number of context switches.",
+          "Things to notice: with first come, first served, the \"one long task\" preset makes ssh wait for the backup (the convoy effect). Round robin fixes that, but a tiny quantum means many context switches. Priority scheduling serves important tasks fast but can starve unimportant ones.",
+        ],
+        sim: "scheduler",
+      },
+      {
+        title: "What Linux actually does for normal tasks: fair share by weight",
+        body: [
+          "Linux's normal scheduler doesn't hand out fixed slices. Each task has a virtual runtime that grows as it runs, scaled by its nice weight (nice 0 = 1024, and each nice step changes the weight by about 1.25 times). The scheduler always picks the task that is furthest behind. CFS did this for 15 years; since kernel 6.6, EEVDF uses the same weighting and adds deadlines so short, interactive tasks get served sooner.",
+          "The result: two busy tasks at nice 0 get 50/50. At nice 0 versus nice 10, the nice 0 task gets about 90% of the CPU. Pick the \"nice 0 vs nice 10\" preset with the Linux fair scheduler to see it.",
+        ],
+        example: { cmd: "ps -eo pid,ni,pri,cls,comm", out: "PID  NI PRI CLS COMMAND\n 882   0  20 TS  python3\n1044   0  20 TS  backup.sh\n 152   - -51 FF  [irq/45-gpio-button]", note: "CLS TS = normal (SCHED_OTHER), FF = SCHED_FIFO. The IRQ thread is real-time." },
+      },
+      {
+        title: "Real-time policies: when late means broken",
+        body: [
+          "SCHED_FIFO and SCHED_RR tasks have a priority from 1 to 99 and always run before every normal task. A FIFO task keeps the CPU until it blocks or a higher real-time priority wakes up; there is no time slice. SCHED_RR is the same but rotates between tasks of equal priority.",
+          "Use them for control loops, audio and motor control. Be careful: a buggy FIFO task in an endless loop can freeze everything below it. Linux keeps 5% of each second for normal tasks by default (RT throttling) so you can still log in and kill it. With the PREEMPT_RT patches, now part of the mainline kernel since 6.12, even most kernel code can be preempted, giving latencies in the tens of microseconds.",
+        ],
+        table: [
+          ["Policy", "Who uses it", "Priority", "Time slice"],
+          ["SCHED_OTHER (TS)", "Almost everything", "nice -20..19", "Fair share by weight"],
+          ["SCHED_FIFO (FF)", "Control loops, IRQ threads", "1..99, higher first", "None: runs until it blocks"],
+          ["SCHED_RR (RR)", "Several equal real-time tasks", "1..99", "Rotates at equal priority"],
+          ["SCHED_IDLE", "Work that runs only when idle", "Lowest", "Only when nothing else wants the CPU"],
+        ],
+      },
+      {
+        title: "When does rescheduling happen?",
+        body: [
+          "1) The timer interrupt fires and the current task has used its fair share.  2) The running task blocks: it reads from a socket with no data, sleeps, or waits for a lock.  3) A task wakes up (data arrived, timer expired) and is more deserving than the current one.  4) A task changes priority or yields (sched_yield).",
+          "In each case the kernel sets a \"need reschedule\" flag, and on the way back from the interrupt or system call it calls the scheduler, which picks the next task and does the context switch.",
+        ],
+      },
+    ],
+    tasks: [
+      { text: "In the simulator, load \"One long task\" and compare First come, first served with Round robin.", hint: "use the buttons above the task table", done: (sh) => did(sh, "sched-preset-convoy") && did(sh, "sched-algo-fcfs") && did(sh, "sched-algo-rr") },
+      { text: "With the Linux fair scheduler, load \"nice 0 vs nice 10\" and see who gets the CPU.", hint: "click Linux fair scheduler, then the nice preset", done: (sh) => did(sh, "sched-preset-nice") && did(sh, "sched-algo-cfs") },
+      { text: "Load \"Real-time motor task\" and see the motor task jump ahead of everything.", hint: "click the Real-time motor task preset", done: (sh) => did(sh, "sched-preset-rt") },
+      { text: "In the terminal, list processes with their nice value, priority and policy.", hint: "ps -eo pid,ni,pri,cls,comm", done: (sh) => ran(sh, /^ps\b.*\b(ni|cls)\b/) },
+      { text: "backup.sh (PID 1044) is hogging the CPU. Make it nicer (nice 10).", hint: "renice -n 10 -p 1044", done: (sh) => (sh.sys.findProc(1044)?.nice ?? 0) >= 5 },
+      { text: "Check the policy of the button's IRQ thread (PID 152), then make motor_ctrl (PID 1059) SCHED_FIFO priority 60.", hint: "chrt -p 152   then   sudo chrt -f -p 60 1059", done: (sh) => sh.sys.findProc(1059)?.policy === "FF" },
+    ],
+    mistakes: [
+      "Saying a higher nice value means higher priority: it is the opposite. nice 19 is the most polite (least CPU).",
+      "Making everything real-time to \"make it fast\": real-time doesn't make code faster, it only makes it go first. Too many RT tasks starve the system.",
+      "Thinking Linux uses fixed time slices for normal tasks: the fair scheduler shares the CPU by weight instead.",
+    ],
+    interview: [
+      { q: "How does the Linux scheduler work?", a: "Linux has scheduling classes checked in order: stop, deadline (SCHED_DEADLINE), real-time (SCHED_FIFO/RR, priorities 1-99), fair (SCHED_OTHER/BATCH/IDLE) and idle. Normal tasks use the fair class: CFS until 6.6, EEVDF since. It tracks each task's virtual runtime weighted by its nice value and runs the task that is most behind, with EEVDF adding virtual deadlines so latency-sensitive tasks get served earlier. Real-time tasks always preempt normal ones." },
+      { q: "What is the difference between SCHED_FIFO and SCHED_RR?", a: "Both are real-time with static priorities 1-99 and preempt all normal tasks. SCHED_FIFO runs a task until it blocks, yields or is preempted by a higher priority, with no time slice. SCHED_RR is the same except tasks of equal priority share the CPU in round-robin time slices." },
+      { q: "What is preemption? What is a preemptive kernel?", a: "Preemption is taking the CPU away from a running task without it giving it up. User-space code is always preemptible. A preemptive kernel (CONFIG_PREEMPT) can also preempt a task while it is running kernel code, except in critical sections, which lowers latency. PREEMPT_RT goes further, making most spinlocks sleepable and interrupt handlers threaded, for hard real-time behaviour." },
+      { q: "What do nice values do?", a: "nice ranges from -20 to 19 for normal tasks (default 0). It sets the task's weight in the fair scheduler; each step changes CPU share by roughly 10%. Higher nice = less CPU. Users can only raise their own tasks' nice; lowering it needs root (CAP_SYS_NICE). nice has no effect on real-time tasks." },
+      { q: "Compare FCFS, round robin and priority scheduling.", a: "FCFS is simple with no context-switch overhead, but short tasks wait behind long ones (convoy effect) and response time is poor. Round robin gives each task a quantum in turn: fair and responsive, but a small quantum adds switching overhead and a big one degrades to FCFS. Priority scheduling serves important tasks first but can starve low-priority tasks, which is fixed with aging (raising priority over time)." },
+      { q: "When does the kernel reschedule?", a: "When the running task blocks or sleeps, when its time share is used up (checked on the timer tick), when a higher-priority or more deserving task wakes up, on explicit sched_yield, or after a priority change. The kernel sets TIF_NEED_RESCHED and calls schedule() on return from the interrupt or system call, or at a preemption point." },
+    ],
+  },
+  {
+    slug: "memory",
+    track: "How Linux works",
+    title: "13. Memory: virtual memory, paging and segfaults",
+    goal: "Understand virtual addresses, pages and the MMU, how a process's memory is laid out, and what really happens in a segmentation fault.",
+    why: "On a microcontroller an address is a real place in RAM. On Linux it isn't, and that difference explains crashes, memory leaks, why a device driver needs ioremap, and most memory questions in interviews.",
+    terms: [
+      { term: "Virtual address", meaning: "The address a program uses. Every process has its own, so two programs can both use address 0x400000 for different data." },
+      { term: "Physical address", meaning: "The real location in RAM chips." },
+      { term: "MMU", meaning: "Memory Management Unit: hardware that translates virtual to physical addresses on every access, using page tables the kernel sets up." },
+      { term: "Page", meaning: "The unit of memory the MMU maps, usually 4 KB." },
+      { term: "Page table / TLB", meaning: "The page table maps each virtual page to a physical page. The TLB is a small cache of recent translations, inside the CPU." },
+      { term: "Page fault", meaning: "The MMU finds no valid mapping. The kernel either fixes it (loads the page) or, for a bad address, kills the program." },
+      { term: "Segmentation fault", meaning: "The kernel's answer to an access to an address the process doesn't own: it sends SIGSEGV and the process dies." },
+      { term: "Heap / stack", meaning: "The heap is for malloc() and grows up; each thread's stack holds local variables and return addresses and grows down." },
+    ],
+    concepts: [
+      {
+        title: "From the STM32 to virtual memory",
+        body: [
+          "On the STM32, 0x20000000 is always the same SRAM cell, and any code can write anywhere, including over other code. On Linux every process sees its own private address space, from 0 up to a very large number, and the MMU translates every single access into a physical address.",
+          "That gives three big wins: isolation (a process can't even name another process's memory), flexibility (memory doesn't need to be contiguous in RAM), and efficiency (pages are only loaded when first touched, and identical pages such as library code are shared).",
+        ],
+        table: [
+          ["", "STM32 (no MMU)", "Linux (MMU)"],
+          ["Address 0x20000000 means", "The same SRAM cell for all code", "Something different in each process"],
+          ["Bad pointer write", "Silently corrupts memory, or a HardFault", "Segmentation fault: only that process dies"],
+          ["Memory protection", "Optional MPU regions", "Every page has read/write/execute bits"],
+          ["Running out", "malloc returns NULL", "Swap, or the OOM killer stops a process"],
+        ],
+      },
+      {
+        title: "The layout of a process",
+        body: [
+          "From low to high addresses: the program's code (text, read-only and executable), its global variables (data and bss), the heap that grows upward when you malloc, shared libraries like libc, and at the top the stack that grows downward. Each thread gets its own stack.",
+        ],
+        example: { cmd: "cat /proc/1031/maps", out: "00400000-00452000 r-xp ... /usr/bin/camera_app   <- code\n00462000-00464000 rw-p ... /usr/bin/camera_app   <- globals\n01a3c000-01e5d000 rw-p ... [heap]\n7f8a100000-...    r-xp ... libc.so.6\n7f8a400000-...    rw-p ... [stack:capture]\n7ffd5e000000-...  rw-p ... [stack]", note: "r-x-p: readable, not writable, executable, private. Writing to the code would be a segfault." },
+      },
+      {
+        title: "What happens on a segmentation fault",
+        body: [
+          "1) The program writes through a pointer to address 0.  2) The MMU looks it up: no page is mapped there, so it raises a page-fault exception.  3) The kernel's page-fault handler checks: is this address in one of the process's valid areas? No.  4) The kernel sends signal SIGSEGV to the process. Its default action is to terminate (and dump core).  5) The shell sees the process died from signal 11 and prints \"Segmentation fault\"; the exit status is 128 + 11 = 139.",
+          "Valid page faults happen constantly and are normal: the first touch of new heap memory, a page of a program not yet loaded from disk (major fault), or a copy-on-write page after fork().",
+        ],
+        example: { cmd: "cat /opt/demos/bad_pointer.c\n/opt/demos/bad_pointer\necho $?", out: "...\n    int *p = NULL;\n    *p = 5;\n...\nwriting through p...\nSegmentation fault (core dumped)\n139", note: "dmesg also records the fault, with the address (0) and the instruction pointer." },
+      },
+      {
+        title: "Kernel memory and drivers",
+        body: [
+          "The kernel has its own part of the address space that user programs can't touch. A driver can't simply use the physical address of a peripheral register (like GPIO at 0xFE200000): it must ask for a virtual mapping with ioremap(), then use readl() and writel(). From user space, mmap() on /dev/mem or a UIO device can map registers too, but only with root rights.",
+          "When memory runs out, Linux first reclaims caches, then swaps if there is a swap area (usually not on embedded boards), and finally the OOM killer picks a process to kill.",
+        ],
+      },
+    ],
+    tasks: [
+      { text: "Check how much memory the board has and how much is free.", hint: "free -h", done: (sh) => ran(sh, /^(free|cat\s+\/proc\/meminfo)/) },
+      { text: "Look at camera_app's memory layout.", hint: "cat /proc/1031/maps", done: (sh) => ran(sh, /\/proc\/\d+\/maps/) },
+      { text: "Read the crashing program's source, then run it.", hint: "cat /opt/demos/bad_pointer.c   then   /opt/demos/bad_pointer", done: (sh) => runs(sh, /bad_pointer$/).some((e) => e.status === 139) },
+      { text: "Find the kernel's record of the segfault.", hint: "dmesg | tail -n 3", done: (sh) => runs(sh, /^dmesg/).some((e) => /segfault/.test(e.out)) },
+    ],
+    mistakes: [
+      "Thinking a pointer value is a RAM address on Linux: it is a virtual address, only meaningful inside that process.",
+      "Assuming free memory should be high: Linux uses spare RAM as cache. Look at \"available\", not \"free\".",
+      "Returning a pointer to a local variable: the stack frame is gone after return, so the data is garbage even if it doesn't crash.",
+    ],
+    interview: [
+      { q: "What is virtual memory and why do we need it?", a: "Each process gets its own virtual address space; the MMU translates virtual addresses to physical ones using page tables maintained by the kernel. This gives isolation and protection between processes, lets non-contiguous physical memory look contiguous, enables demand paging, shared libraries, copy-on-write and swapping, and lets the kernel overcommit memory." },
+      { q: "What happens on a page fault?", a: "The MMU can't translate the address (not present, or a permission violation) and traps into the kernel. The handler checks the process's memory areas: if the access is valid, it allocates or loads the page (minor fault if it's already in RAM, major if it must be read from disk), updates the page table and retries the instruction. If the access is invalid, it sends SIGSEGV." },
+      { q: "What is the difference between stack and heap?", a: "The stack holds function frames: local variables, arguments and return addresses. Allocation is automatic and very fast, the size is limited (often 8 MB for the main thread, less for others), each thread has its own, and it grows down. The heap is for dynamic memory from malloc/new, lives until freed, is shared by all threads (so it needs locking inside malloc), and is slower; it grows up via brk or mmap." },
+      { q: "What is the TLB?", a: "The Translation Lookaside Buffer is a small cache in the MMU of recent virtual-to-physical translations. A TLB hit avoids walking the page tables. Context switches between processes may flush it (ASIDs reduce this), which is part of why process switches cost more than thread switches." },
+      { q: "How does a Linux driver access a peripheral register?", a: "It gets the physical address from the device tree resource and maps it with ioremap() (or devm_ioremap_resource), then uses readl()/writel() on the returned virtual address. These accessors handle the memory ordering and barriers that I/O needs. User space can't do this directly without /dev/mem or a UIO/VFIO driver." },
+    ],
+  },
+  {
+    slug: "synchronization",
+    track: "How Linux works",
+    title: "14. Synchronization: races, mutexes and deadlocks",
+    goal: "See a race condition happen, fix it with a mutex, and know when to use a mutex, a semaphore or a spinlock, and how deadlock and priority inversion arise.",
+    why: "Concurrency bugs are the hardest bugs in embedded software: they appear once a week in the field and never on your desk. Interviewers always ask about them because they show real understanding.",
+    terms: [
+      { term: "Race condition", meaning: "The result depends on the exact timing of two threads touching the same data. Sometimes it is right, sometimes wrong." },
+      { term: "Critical section", meaning: "The code that touches shared data and must be run by one thread at a time." },
+      { term: "Atomic", meaning: "Happens as one step that can't be interrupted halfway. counter++ is not atomic: it is load, add, store." },
+      { term: "Mutex", meaning: "A lock with an owner. One thread takes it; others that try go to sleep until it's released. Only the owner may unlock it." },
+      { term: "Semaphore", meaning: "A counter: up to N threads may pass. With N = 1 it acts like a lock but has no owner; often used for signalling (\"data is ready\")." },
+      { term: "Spinlock", meaning: "A lock that waits by spinning in a loop instead of sleeping. For very short sections, and in interrupt handlers, where sleeping isn't allowed." },
+      { term: "Deadlock", meaning: "Two or more threads each wait for a lock the other holds, so none can ever continue." },
+      { term: "Priority inversion", meaning: "A high-priority task waits for a lock held by a low-priority task, which is itself kept off the CPU by a medium-priority task." },
+    ],
+    concepts: [
+      {
+        title: "See a race condition",
+        body: [
+          "Two threads each add 1 to a shared counter that starts at 0. You'd expect 2. counter++ is really three machine steps: load into a register, add, store back. If the scheduler switches threads between them, one update is lost.",
+          "Step the threads yourself in the order given under the simulator and watch the counter end at 1. Then press \"Run 1000 times at random\" to see how often it goes wrong by chance. Then tick \"Protect it with a mutex\" and try to break it again.",
+        ],
+        sim: "race",
+      },
+      {
+        title: "Mutex, semaphore or spinlock?",
+        body: ["All three protect critical sections, but they wait differently, and that decides where you may use them."],
+        table: [
+          ["", "Mutex", "Semaphore", "Spinlock"],
+          ["While waiting", "Sleeps", "Sleeps", "Spins (busy loop)"],
+          ["Owner", "Yes: only the locker unlocks", "No: anyone can signal", "Yes"],
+          ["How many inside", "1", "Up to N", "1"],
+          ["In an interrupt handler", "No (can't sleep)", "No (except up/give)", "Yes"],
+          ["Best for", "Normal shared data in threads", "Counting resources, signalling events", "Very short sections, multi-core kernel code"],
+          ["User space API", "pthread_mutex_lock", "sem_wait / sem_post", "pthread_spin_lock (rarely right)"],
+        ],
+      },
+      {
+        title: "Deadlock",
+        body: [
+          "Thread 1 takes lock A, then waits for lock B. Thread 2 took lock B and waits for lock A. Both wait forever.",
+          "A deadlock needs four things at once (the Coffman conditions): mutual exclusion, hold and wait, no preemption of locks, and a circular wait. Break any one and it can't happen. The practical rule is to always take locks in the same global order (A before B, everywhere). Others: lock with a timeout (pthread_mutex_timedlock), or take everything you need at once.",
+        ],
+      },
+      {
+        title: "Priority inversion, and how Linux fixes it",
+        body: [
+          "A low-priority logger holds a mutex. The high-priority motor task needs the same mutex, so it waits: fine, the logger will be quick. But then a medium-priority task becomes ready and preempts the logger, so the logger can't finish, and the motor task waits behind a task less important than itself. This famously reset the Mars Pathfinder lander in 1997.",
+          "The fix is priority inheritance: while the logger holds a lock that the motor task wants, it temporarily runs at the motor task's priority, finishes quickly and releases the lock. In Linux user space you enable it with pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT); the kernel's rt_mutex does it internally, and PREEMPT_RT uses it for most kernel locks.",
+        ],
+      },
+    ],
+    tasks: [
+      { text: "Make the race happen: step the threads so the counter ends at 1.", hint: "T1 load, T2 load, T1 add, T1 store, T2 add, T2 store", done: (sh) => did(sh, "race-lost") },
+      { text: "Run it 1000 times at random without the mutex.", hint: "press Run 1000 times at random", done: (sh) => did(sh, "race-stress") },
+      { text: "Turn on the mutex and step the threads again. Try to make thread 2 lock while thread 1 holds it.", hint: "tick Protect it with a mutex, then step T1 once and T2 once", done: (sh) => did(sh, "race-mutex-wait") || did(sh, "race-mutex-ok") },
+      { text: "Run it 1000 times with the mutex: no lost updates.", hint: "press Run 1000 times at random with the mutex on", done: (sh) => did(sh, "race-stress-mutex") },
+    ],
+    mistakes: [
+      "Thinking volatile makes code thread-safe: it stops the compiler caching a value, but doesn't make counter++ atomic or order memory between cores.",
+      "Holding a lock while doing slow work (printing, file I/O): every other thread waits. Keep critical sections short.",
+      "Sleeping (or calling something that may sleep, like kmalloc with GFP_KERNEL or mutex_lock) while holding a spinlock or inside an interrupt handler.",
+    ],
+    interview: [
+      { q: "What is the difference between a mutex and a semaphore?", a: "A mutex is a lock with ownership: only the thread that locked it can unlock it, it allows one holder, and it can support priority inheritance. A semaphore is a counter with no owner: wait (P) decrements and blocks at 0, post (V) increments and can be called by any thread or even from an ISR (give). Use a mutex for mutual exclusion, a semaphore for counting resources or signalling between tasks." },
+      { q: "When would you use a spinlock instead of a mutex?", a: "When the critical section is very short and/or you can't sleep, typically in kernel code running in interrupt context or with preemption disabled, on multi-core systems. A spinlock busy-waits, so it wastes CPU if held long, and on a single core it only makes sense with interrupts or preemption disabled (spin_lock_irqsave). In user space, a mutex is almost always the right choice." },
+      { q: "What is a deadlock and how do you prevent it?", a: "Two or more threads wait forever for resources held by each other. It needs mutual exclusion, hold-and-wait, no preemption and circular wait. Prevent it by imposing a global lock order, acquiring all locks at once, using trylock/timeouts and backing off, keeping lock scope small, and using tools such as lockdep in the kernel to detect ordering violations." },
+      { q: "Explain priority inversion and its solutions.", a: "A high-priority task blocks on a resource held by a low-priority task, and a medium-priority task preempts the low one, indefinitely delaying the high one. Solutions are priority inheritance (the holder temporarily inherits the waiter's priority, as with PTHREAD_PRIO_INHERIT and the kernel's rt_mutex) and the priority ceiling protocol (the holder runs at the highest priority of any possible user of that lock)." },
+      { q: "Is i++ atomic? How do you make it atomic?", a: "No: it compiles to load, add and store, and another thread or core can interleave between them. Use a lock, or an atomic operation: C11 atomic_fetch_add, GCC __atomic builtins, or atomic_t / atomic_inc in the kernel. These use special CPU instructions (LDREX/STREX or LDADD on ARM) to make the read-modify-write indivisible." },
+    ],
+  },
+  {
+    slug: "interrupts",
+    track: "How Linux works",
+    title: "15. Interrupts in Linux: top and bottom halves",
+    goal: "Follow an interrupt from the pin to your program on Linux, and understand why Linux splits handling into a fast top half and a deferred bottom half.",
+    why: "You wrote EXTI interrupts on the STM32. On Linux the idea is the same but the rules are stricter, and \"what is a bottom half / tasklet / workqueue\" is a standard driver interview question.",
+    terms: [
+      { term: "IRQ", meaning: "Interrupt request: a numbered signal from hardware asking the CPU for attention." },
+      { term: "Top half (hard IRQ)", meaning: "The handler that runs immediately, with that interrupt line blocked. It must be very short and can't sleep." },
+      { term: "Bottom half", meaning: "The slower part of the work, deferred to run a little later with interrupts enabled." },
+      { term: "softirq / tasklet", meaning: "Bottom halves that run in interrupt context soon after the top half. They still can't sleep. Tasklets are being phased out." },
+      { term: "Workqueue", meaning: "A bottom half that runs in a kernel thread, so it may sleep (allocate memory, take mutexes, talk over I2C)." },
+      { term: "Threaded IRQ", meaning: "request_threaded_irq(): the kernel runs your handler's main part in its own real-time kernel thread, like irq/45-gpio-button here." },
+      { term: "Interrupt context", meaning: "Code running because of an interrupt, not on behalf of any process. It must never sleep." },
+    ],
+    concepts: [
+      {
+        title: "The same idea as the STM32, with more layers",
+        body: [
+          "On the STM32: the pin changes, EXTI raises the interrupt, the NVIC jumps to EXTI15_10_IRQHandler, you clear the pending bit and toggle the LED. On Linux: the pin changes, the interrupt controller (GIC) signals the CPU, the kernel's generic IRQ code finds the handler registered for that IRQ, the driver's handler runs, and later your program is woken up.",
+        ],
+        table: [
+          ["Step", "STM32", "Linux"],
+          ["Interrupt controller", "NVIC + EXTI", "GIC + GPIO controller (pinctrl)"],
+          ["Who registers the handler", "You name the function in the vector table", "The driver calls request_irq() / request_threaded_irq()"],
+          ["Handler runs", "Directly", "In the kernel, in interrupt context"],
+          ["How your program learns about it", "It's your program", "A read() or poll() on a device file returns"],
+        ],
+      },
+      {
+        title: "Why split into top and bottom halves",
+        body: [
+          "While a top half runs, its interrupt line is blocked and the current task has been interrupted. If it takes long, other interrupts are delayed, data can be lost and latency suffers. So the top half does only the urgent minimum: acknowledge the hardware, grab the data (or a timestamp), and schedule the rest.",
+          "The bottom half then does the heavy work with interrupts enabled. If that work needs to sleep (for example reading a sensor over I2C), it must go in a workqueue or a threaded IRQ, never in a softirq or tasklet.",
+        ],
+        table: [
+          ["Mechanism", "Runs in", "May sleep?", "Typical use"],
+          ["Top half (hard IRQ)", "Interrupt context", "No", "Acknowledge, read a register, timestamp"],
+          ["softirq", "Interrupt context", "No", "Networking, block I/O, timers (kernel core only)"],
+          ["tasklet", "Interrupt context", "No", "Older drivers (being replaced)"],
+          ["workqueue", "Kernel thread", "Yes", "Anything slow: I2C/SPI transfers, memory allocation"],
+          ["Threaded IRQ", "Dedicated RT kernel thread", "Yes", "Most new drivers, especially I2C/SPI devices"],
+        ],
+      },
+      {
+        title: "Watch the interrupt count",
+        body: ["/proc/interrupts shows every IRQ and how many times it fired on each CPU. Read it, press the button in the Board panel a few times, and read it again: line 45 (gpio-button) goes up."],
+        example: { cmd: "cat /proc/interrupts", out: "           CPU0       CPU1\n 11:     754210     739125  GICv2  30 Level  arch_timer\n...\n 45:          3          0  pinctrl 27 Edge  gpio-button", note: "Edge = triggered on a change, like EXTI rising/falling. arch_timer is the scheduler tick, firing all the time." },
+      },
+    ],
+    tasks: [
+      { text: "Read the interrupt counters.", hint: "cat /proc/interrupts", done: (sh) => sh.sys.irqReads.length > 0 },
+      { text: "Press the button in the Board panel a few times, then read them again: IRQ 45 should have grown.", hint: "press the button, then   cat /proc/interrupts", done: (sh) => { const r = sh.sys.irqReads; return r.length > 1 && r[r.length - 1] > r[0]; } },
+      { text: "Find the threaded IRQ handler and the softirq thread among the processes, with their policy.", hint: "ps -eo pid,cls,rtprio,comm", done: (sh) => runs(sh, /^ps\b.*\bcls\b/).some((e) => /irq\//.test(e.out)) },
+    ],
+    mistakes: [
+      "Calling something that may sleep in a top half (mutex_lock, msleep, I2C transfers): the kernel warns \"scheduling while atomic\" or locks up.",
+      "Doing all the work in the top half: it raises latency for every other interrupt in the system.",
+      "Forgetting to tell the hardware the interrupt was handled (clearing the pending flag, as on the STM32): it fires again forever (an interrupt storm).",
+    ],
+    interview: [
+      { q: "What are top half and bottom half in Linux interrupt handling?", a: "The top half is the hard IRQ handler registered with request_irq: it runs immediately in interrupt context, must be fast and can't sleep; it acknowledges the device, grabs urgent data and schedules deferred work. The bottom half does the rest later with interrupts enabled, using softirqs, tasklets, workqueues or a threaded IRQ handler." },
+      { q: "Tasklet vs workqueue vs threaded IRQ?", a: "Tasklets (built on softirqs) run in interrupt context soon after the IRQ, can't sleep, and the same tasklet never runs on two CPUs at once; they're deprecated for new code. Workqueues run in kernel worker threads (process context) and can sleep, so they suit I2C/SPI access or allocation. Threaded IRQs (request_threaded_irq) give the handler its own SCHED_FIFO kernel thread, which can sleep and has a controllable priority; this is the preferred modern approach." },
+      { q: "Why can't you sleep in interrupt context?", a: "Interrupt context isn't tied to a schedulable task, so there's nothing for the scheduler to put to sleep and wake up later; calling schedule() there would corrupt state or deadlock (the code might hold a spinlock the next task needs). The kernel detects it and reports a BUG: scheduling while atomic." },
+      { q: "How does a user-space program wait for a hardware interrupt on Linux?", a: "Through a driver that exposes it as a file: a read() or poll()/select()/epoll() blocks until the driver's handler wakes the wait queue. For GPIOs the modern way is the character device /dev/gpiochipN through libgpiod, requesting edge events and reading them; the older way was poll() on /sys/class/gpio/gpioN/value with edge set." },
+      { q: "Compare interrupt handling on a bare-metal MCU and Linux.", a: "On an MCU the vector table points straight to your ISR, which runs at a hardware priority (NVIC) with almost no overhead, and you may do whatever is safe. On Linux the kernel owns the vectors; drivers register handlers, handling is split into top and bottom halves, user space can never run an ISR directly, and latency is higher and less deterministic unless you use PREEMPT_RT and real-time priorities." },
     ],
     hardware: true,
   },

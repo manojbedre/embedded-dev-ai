@@ -1,7 +1,7 @@
 // A bash-like shell for the simulated system: quoting, $VARS, globs, pipes, > and >>,
 // ; && ||, simple for loops, scripts with #!, sudo, and the commands the basic lessons use.
 
-import { LinuxSystem, modeString, type FileNode } from "./system";
+import { LinuxSystem, modeString, type FileNode, type Proc } from "./system";
 import { arith, Flow, Incomplete, parse, ScriptSyntaxError, testCmd, type Node } from "./script";
 
 export interface IO {
@@ -22,6 +22,7 @@ export function tokenize(line: string, env: Record<string, string>, status: numb
   let cur = "", has = false, i = 0;
   const expand = (s: string, j: number): [string, number] => {
     if (s[j + 1] === "?") return [String(status), j + 2];
+    if (s[j + 1] === "$") return [env["$"] ?? "785", j + 2];
     if (/[0-9#@*]/.test(s[j + 1] ?? "")) return [env[s[j + 1] === "*" ? "@" : s[j + 1]] ?? "", j + 2];
     if (s[j + 1] === "{") {
       const e = s.indexOf("}", j); const inner = s.slice(j + 2, e);
@@ -77,6 +78,8 @@ export class Shell {
   /** Every command line the learner ran, with its exit status (lessons check these). */
   log: { line: string; status: number; out: string }[] = [];
 
+  /** Things the learner did outside the terminal (in the simulators), for lesson checks. */
+  events = new Set<string>();
   /** Shell functions the learner defined: name() { ... } */
   functions = new Map<string, Node[]>();
   /** How deep we are inside scripts and functions (0 = typing at the prompt). */
@@ -390,6 +393,14 @@ export class Shell {
     if (!n) { io.err(`bash: ${path}: No such file or directory\n`); return 127; }
     if (n.kind === "dir") { io.err(`bash: ${path}: Is a directory\n`); return 126; }
     if (!s.can(n, "x")) { io.err(`bash: ${path}: Permission denied\n(Hint: a script needs the execute permission. Try: chmod +x ${path})\n`); return 126; }
+    if (n.content.startsWith("\u007fELF")) {
+      // A compiled program. The only one here is the segfault demo.
+      const pid = s.nextPid++;
+      io.out("writing through p...\n");
+      io.err("Segmentation fault (core dumped)\n");
+      s.dmesg.push(`[${s.uptime().toFixed(6).padStart(12)}] ${n.name}[${pid}]: segfault at 0 ip 0000aaaab2c10754 sp 0000ffffe3a1c9e0 error 6 in ${n.name}[aaaab2c10000+1000]`);
+      return 139;
+    }
     return this.runText(n.content, args, io, path);
   }
 
@@ -451,6 +462,7 @@ const MAN: Record<string, string> = {
   rm: "remove files (-r folders)", cp: "copy", mv: "move or rename", head: "first lines (-n N)", tail: "last lines (-n N)", wc: "count lines, words, bytes",
   grep: "find lines that match (-i ignore case, -n line numbers, -c count)", chmod: "change permissions (chmod +x file, chmod 644 file)",
   whoami: "your user name", sudo: "run one command as root", ps: "list processes (ps aux)", kill: "stop a process by PID", uname: "kernel and machine (-a)",
+  top: "busiest processes (one snapshot)", nice: "start a command with lower priority", renice: "change a running process's nice value", chrt: "show or set real-time scheduling",
   free: "memory use (-h)", df: "disk space (-h)", dmesg: "kernel messages", history: "commands you ran", clear: "clear the screen", man: "a short manual",
   find: "search for files (find . -name '*.txt')", sort: "sort lines", uniq: "drop repeated lines", which: "where a command lives", env: "environment variables",
   export: "set an environment variable", sleep: "wait N seconds", date: "the date and time", uptime: "how long the system has run", hostname: "the machine name",
@@ -717,10 +729,116 @@ const COMMANDS: Record<string, Cmd> = {
   },
   su: (_a, _i, io) => { io.err("su: here, use sudo before one command instead (for example: sudo cat /etc/shadow)\n"); return 1; },
   ps: (args, _i, io, sh) => {
-    const all = args.some((a) => /a|e/.test(a));
-    const list = sh.sys.procs.filter((p) => all || p.user === sh.sys.user);
-    if (all) { io.out("USER       PID %CPU %MEM COMMAND\n"); for (const p of list) io.out(`${p.user.padEnd(8)} ${String(p.pid).padStart(5)} ${p.cpu.toFixed(1).padStart(4)} ${p.mem.toFixed(1).padStart(4)} ${p.cmd}\n`); }
-    else { io.out("  PID TTY          TIME CMD\n"); for (const p of list) io.out(`${String(p.pid).padStart(5)} pts/0    00:00:0${p.cpu > 1 ? 9 : 0} ${p.cmd.split(" ")[0].replace(/^-/, "")}\n`); }
+    const s = sh.sys;
+    const joined = args.join(" ");
+    const all = /(^|\s)(-?\w*[ae]\w*|-A)(\s|$)/.test(joined) || args.includes("aux");
+    const pidArg = args.indexOf("-p") >= 0 ? Number(args[args.indexOf("-p") + 1]) : null;
+    let list = s.procs.filter((p) => all || p.user === s.user || p.pid === pidArg);
+    if (pidArg !== null) list = list.filter((p) => p.pid === pidArg);
+    const pri = (p: Proc) => (p.policy && p.policy !== "TS" ? -1 - (p.rtprio ?? 1) : 20 + (p.nice ?? 0));
+    const comm = (p: Proc) => (p.cmd.startsWith("[") ? p.cmd : p.cmd.split(" ")[0].split("/").pop()!.replace(/^-/, ""));
+    // -T: one line per thread
+    if (args.includes("-T") || args.includes("-L")) {
+      io.out("  PID  SPID CMD\n");
+      for (const p of list) (p.threads ?? [comm(p)]).forEach((t, k) => io.out(`${String(p.pid).padStart(5)} ${String(p.pid + k).padStart(5)} ${t}\n`));
+      return 0;
+    }
+    const oi = args.indexOf("-o");
+    if (oi >= 0 || args.some((a) => a.startsWith("-eo") || a.startsWith("-o"))) {
+      const spec = (oi >= 0 ? args[oi + 1] : args.find((a) => /^-e?o/.test(a))!.replace(/^-e?o/, "") || args[args.findIndex((a) => /^-e?o/.test(a)) + 1]) ?? "pid,comm";
+      const cols = spec.split(",");
+      const val: Record<string, [string, (p: Proc) => string]> = {
+        pid: ["PID", (p) => String(p.pid)], ppid: ["PPID", (p) => String(p.ppid ?? 1)], user: ["USER", (p) => p.user],
+        ni: ["NI", (p) => (p.policy && p.policy !== "TS" ? "-" : String(p.nice ?? 0))], nice: ["NI", (p) => String(p.nice ?? 0)],
+        pri: ["PRI", (p) => String(pri(p))], rtprio: ["RTPRIO", (p) => (p.rtprio ? String(p.rtprio) : "-")],
+        cls: ["CLS", (p) => p.policy ?? "TS"], policy: ["POL", (p) => p.policy ?? "TS"], stat: ["STAT", (p) => p.state ?? "S"], s: ["S", (p) => p.state ?? "S"],
+        comm: ["COMMAND", comm], cmd: ["CMD", (p) => p.cmd], args: ["COMMAND", (p) => p.cmd], nlwp: ["NLWP", (p) => String(p.threads?.length ?? 1)],
+        "%cpu": ["%CPU", (p) => p.cpu.toFixed(1)], pcpu: ["%CPU", (p) => p.cpu.toFixed(1)], "%mem": ["%MEM", (p) => p.mem.toFixed(1)],
+      };
+      const bad = cols.find((c) => !val[c.toLowerCase()]);
+      if (bad) { io.err(`ps: unknown column ${bad}. Try: pid,ppid,user,ni,pri,rtprio,cls,stat,nlwp,%cpu,comm\n`); return 1; }
+      const rows = [cols.map((c) => val[c.toLowerCase()][0]), ...(all || pidArg !== null ? list : list).map((p) => cols.map((c) => val[c.toLowerCase()][1](p)))];
+      const w = cols.map((_, k) => Math.max(...rows.map((r) => r[k].length)));
+      for (const r of rows) io.out(r.map((v, k) => (k === r.length - 1 ? v : v.padStart(w[k]))).join(" ") + "\n");
+      return 0;
+    }
+    if (args.some((a) => /^-\w*l/.test(a))) {
+      io.out("S   UID   PID  PPID PRI  NI CMD\n");
+      for (const p of list) io.out(`${p.state ?? "S"} ${String(p.user === "root" ? 0 : 1000).padStart(5)} ${String(p.pid).padStart(5)} ${String(p.ppid ?? 1).padStart(5)} ${String(pri(p) + 60).padStart(3)} ${(p.policy && p.policy !== "TS" ? "-" : String(p.nice ?? 0)).padStart(3)} ${comm(p)}\n`);
+      return 0;
+    }
+    if (all) { io.out("USER       PID %CPU %MEM STAT COMMAND\n"); for (const p of list) io.out(`${p.user.padEnd(8)} ${String(p.pid).padStart(5)} ${p.cpu.toFixed(1).padStart(4)} ${p.mem.toFixed(1).padStart(4)} ${(p.state ?? "S").padEnd(4)} ${p.cmd}\n`); }
+    else { io.out("  PID TTY          TIME CMD\n"); for (const p of list) io.out(`${String(p.pid).padStart(5)} pts/0    00:00:0${p.cpu > 1 ? 9 : 0} ${comm(p)}\n`); }
+    return 0;
+  },
+  pstree: (args, _i, io, sh) => {
+    const s = sh.sys;
+    const kids = (pid: number) => s.procs.filter((p) => (p.ppid ?? 1) === pid && p.pid !== pid);
+    const name = (p: Proc) => p.cmd.split(" ")[0].split("/").pop()!.replace(/^-/, "") + (args.includes("-p") ? `(${p.pid})` : "") + (p.threads && p.threads.length > 1 ? `───${p.threads.length - 1}*[{threads}]` : "");
+    const walk = (p: Proc, pre: string, last: boolean, top: boolean) => {
+      io.out(top ? name(p) + "\n" : `${pre}${last ? "└─" : "├─"}${name(p)}\n`);
+      const k = kids(p.pid);
+      k.forEach((c, i) => walk(c, top ? "" : pre + (last ? "  " : "│ "), i === k.length - 1, false));
+    };
+    const root = s.findProc(1);
+    if (root) walk(root, "", true, true);
+    return 0;
+  },
+  top: (_a, _i, io, sh) => {
+    const s = sh.sys;
+    const load = s.procs.reduce((t, p) => t + p.cpu, 0) / 100;
+    io.out(`top - ${fmtDate(s.now())}  up ${Math.floor(s.uptime() / 60)} min,  load average: ${load.toFixed(2)}, ${(load * 0.9).toFixed(2)}, ${(load * 0.8).toFixed(2)}\n`);
+    io.out(`Tasks: ${s.procs.length} total, ${s.procs.filter((p) => p.state === "R").length} running, ${s.procs.filter((p) => p.state !== "R").length} sleeping\n\n`);
+    io.out("  PID USER      PR  NI S  %CPU %MEM COMMAND\n");
+    for (const p of [...s.procs].sort((a, b) => b.cpu - a.cpu)) {
+      const pr = p.policy && p.policy !== "TS" ? (p.rtprio === 99 ? "rt" : String(-1 - (p.rtprio ?? 1))) : String(20 + (p.nice ?? 0));
+      io.out(`${String(p.pid).padStart(5)} ${p.user.padEnd(8)} ${pr.padStart(4)} ${(p.policy && p.policy !== "TS" ? "-" : String(p.nice ?? 0)).padStart(3)} ${p.state ?? "S"} ${p.cpu.toFixed(1).padStart(5)} ${p.mem.toFixed(1).padStart(4)} ${p.cmd.split(" ")[0]}\n`);
+    }
+    io.out("\n(This web terminal shows one snapshot. On a board, top keeps refreshing until you press q.)\n");
+    return 0;
+  },
+  nice: async (args, stdin, io, sh) => {
+    let n = 10, rest = args;
+    if (args[0] === "-n") { n = Number(args[1]); rest = args.slice(2); } else if (/^-\d+$/.test(args[0] ?? "")) { n = -Number(args[0]); rest = args.slice(1); } else if (/^--?n?\d/.test(args[0] ?? "")) { n = Number(args[0].replace(/^-+n?/, "")); rest = args.slice(1); }
+    if (!rest.length) { io.out("0\n"); return 0; }
+    if (!Number.isFinite(n)) { io.err("nice: give a number, like nice -n 10 COMMAND\n"); return 125; }
+    if (n < 0 && !sh.sys.isRoot()) { io.err("nice: cannot set niceness: Permission denied (only root can make a task more important: use sudo)\n"); return 125; }
+    io.err(`(running "${rest.join(" ")}" with nice ${Math.max(-20, Math.min(19, n))})\n`);
+    return sh.exec(rest, stdin, io);
+  },
+  renice: (args, _i, io, sh) => {
+    const s = sh.sys;
+    const nums = args.filter((a) => /^[+-]?\d+$/.test(a));
+    const ni = args.indexOf("-n") >= 0 ? Number(args[args.indexOf("-n") + 1]) : Number(nums[0]);
+    const pid = args.indexOf("-p") >= 0 ? Number(args[args.indexOf("-p") + 1]) : Number(nums[nums.length - 1]);
+    const p = s.findProc(pid);
+    if (!Number.isFinite(ni) || !p) { io.err("renice: usage: renice -n NICE -p PID   (for example renice -n 10 -p 1044)\n"); return 1; }
+    if (p.user !== s.user && !s.isRoot()) { io.err(`renice: failed to set priority for ${pid} (process ID): Operation not permitted\n`); return 1; }
+    const v = Math.max(-20, Math.min(19, ni));
+    if (v < (p.nice ?? 0) && !s.isRoot()) { io.err(`renice: failed to set priority for ${pid} (process ID): Permission denied\n(Normal users may only make their tasks *less* important. Lowering nice needs sudo.)\n`); return 1; }
+    io.out(`${pid} (process ID) old priority ${p.nice ?? 0}, new priority ${v}\n`);
+    p.nice = v;
+    if (p.cpu > 5) p.cpu = +(p.cpu * 1.25 ** -(v - 0) ).toFixed(1);
+    return 0;
+  },
+  chrt: (args, _i, io, sh) => {
+    const s = sh.sys;
+    const nums = args.filter((a) => /^\d+$/.test(a)).map(Number);
+    if (!args.includes("-p")) { io.err("chrt: in this terminal use it on a running process: chrt -p PID   or   sudo chrt -f -p PRIORITY PID\n"); return 1; }
+    const pid = nums[nums.length - 1];
+    const p = s.findProc(pid);
+    if (!p) { io.err(`chrt: failed to get pid ${pid}'s policy: No such process\n`); return 1; }
+    const name = { TS: "SCHED_OTHER", FF: "SCHED_FIFO", RR: "SCHED_RR" };
+    const pol = args.includes("-f") ? "FF" : args.includes("-r") ? "RR" : args.includes("-o") ? "TS" : null;
+    if (!pol) {
+      io.out(`pid ${pid}'s current scheduling policy: ${name[p.policy ?? "TS"]}\npid ${pid}'s current scheduling priority: ${p.policy && p.policy !== "TS" ? p.rtprio : 0}\n`);
+      return 0;
+    }
+    if (!s.isRoot()) { io.err(`chrt: failed to set pid ${pid}'s policy: Operation not permitted (real-time scheduling needs sudo)\n`); return 1; }
+    const prio = nums.length >= 2 ? nums[0] : pol === "TS" ? 0 : 50;
+    if (pol !== "TS" && (prio < 1 || prio > 99)) { io.err("chrt: real-time priority must be 1..99\n"); return 1; }
+    p.policy = pol; p.rtprio = pol === "TS" ? undefined : prio;
+    if (pol !== "TS") p.nice = 0;
     return 0;
   },
   kill: (args, _i, io, sh) => {
@@ -733,7 +851,7 @@ const COMMANDS: Record<string, Cmd> = {
       if (s.procs[i].user !== s.user && !s.isRoot()) { io.err(`bash: kill: (${pid}) - Operation not permitted\n`); return 1; }
       if (pid === 1) { io.err("bash: kill: (1) - Operation not permitted (that is init: the system needs it)\n"); return 1; }
       s.dmesg.push(`[${s.uptime().toFixed(6).padStart(12)}] process ${pid} (${s.procs[i].cmd.split(" ")[0]}) killed`);
-      s.procs.splice(i, 1);
+      s.removeProc(pid);
     }
     return 0;
   },

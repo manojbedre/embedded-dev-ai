@@ -10,7 +10,7 @@ export function LinuxLessonList() {
     <>
       <div className="progress-bar"><div style={{ width: `${(done / LINUX_LESSONS.length) * 100}%` }} /></div>
       <p className="small muted">{done} of {LINUX_LESSONS.length} lessons complete. Progress is saved in this browser.</p>
-      {(["Basic Linux", "Shell scripting"] as const).map((track) => (
+      {(["Basic Linux", "Shell scripting", "How Linux works"] as const).map((track) => (
       <section key={track}>
       <h2 className="track-title">{track}</h2>
       <ol className="lesson-list">
@@ -23,6 +23,7 @@ export function LinuxLessonList() {
                   <span className="badge">{track}</span>
                   <span className="small muted">{l.tasks.length} tasks</span>
                   {l.hardware && <span className="badge">LED + button</span>}
+                  {l.interview && <span className="badge">{l.interview.length} interview Qs</span>}
                   {p?.done && <span className="badge ok">Complete</span>}
                 </div>
                 <h3>{l.title}</h3>

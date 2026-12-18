@@ -6,6 +6,8 @@ import { LINUX_LESSONS, linuxLessonBySlug } from "@/linux/lessons";
 import { loadProgress, saveLesson } from "@/lib/progress";
 import { LinuxTerminal } from "./LinuxTerminal";
 import { LinuxLayers } from "./LinuxLayers";
+import { SchedulerSim } from "./SchedulerSim";
+import { RaceSim } from "./RaceSim";
 
 /** The LED on GPIO 17 and the button on GPIO 27, as the simulated board sees them. */
 function GpioPanel({ shell, tick }: { shell: Shell; tick: number }) {
@@ -84,6 +86,8 @@ export function LinuxLessonView({ slug }: { slug: string }) {
     return () => { shell.sys.onChange = null; };
   }, [shell]);
 
+  const mark = (e: string) => { shell.events.add(e); setTick((t) => t + 1); };
+  const simTasks = lesson.concepts.some((c) => c.sim);
   const status = lesson.tasks.map((t) => t.done(shell));
   const count = status.filter(Boolean).length;
   const allDone = count === lesson.tasks.length;
@@ -128,6 +132,8 @@ export function LinuxLessonView({ slug }: { slug: string }) {
                   <tbody>{c.table.slice(1).map((r, j) => <tr key={j}>{r.map((v, k) => k === 0 ? <th key={k}>{v}</th> : <td key={k}>{v}</td>)}</tr>)}</tbody>
                 </table>
               )}
+              {c.sim === "scheduler" && <SchedulerSim onEvent={mark} />}
+              {c.sim === "race" && <RaceSim onEvent={mark} />}
               {c.example && (
                 <div className="lx-example">
                   <div className="small muted">You type</div>
@@ -139,8 +145,30 @@ export function LinuxLessonView({ slug }: { slug: string }) {
               )}
             </section>
           ))}
+          {simTasks && (
+            <div className="checks lx-sim-tasks">
+              <h3>Tasks <span className="small muted">({count} of {lesson.tasks.length} done; the rest are in the terminal tab)</span></h3>
+              {lesson.tasks.map((t, i) => (
+                <div key={i} className={status[i] ? "check ok" : "check"}><span>{status[i] ? "✓" : "○"}</span> <div>{t.text}</div></div>
+              ))}
+            </div>
+          )}
           <h2>Common mistakes</h2>
           <ul className="lx-mistakes">{lesson.mistakes.map((m, i) => <li key={i}>{m}</li>)}</ul>
+          {lesson.interview && (
+            <>
+              <h2>Interview questions</h2>
+              <p className="small muted">Try to answer out loud first, then open the model answer.</p>
+              <div className="lx-interview">
+                {lesson.interview.map((x, i) => (
+                  <details key={i}>
+                    <summary>{x.q}</summary>
+                    <p>{x.a}</p>
+                  </details>
+                ))}
+              </div>
+            </>
+          )}
           <div className="lesson-nav"><button className="primary" onClick={() => setView("practice")}>Next: try it in the terminal →</button></div>
         </div>
         </div>

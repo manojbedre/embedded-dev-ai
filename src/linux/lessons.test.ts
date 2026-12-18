@@ -25,7 +25,21 @@ describe("linux lessons", () => {
       expect(lesson.tasks.every((t) => !t.done(sh))).toBe(true);
       for (const t of lesson.tasks) {
         if (t.code) code = t.code;
-        if (t.hint.startsWith("kill")) {
+        const simEvents: Record<string, string[]> = {
+          "use the buttons above the task table": ["sched-preset-convoy", "sched-algo-fcfs", "sched-algo-rr"],
+          "click Linux fair scheduler, then the nice preset": ["sched-algo-cfs", "sched-preset-nice"],
+          "click the Real-time motor task preset": ["sched-preset-rt"],
+          "T1 load, T2 load, T1 add, T1 store, T2 add, T2 store": ["race-lost"],
+          "press Run 1000 times at random": ["race-stress"],
+          "tick Protect it with a mutex, then step T1 once and T2 once": ["race-mutex-wait"],
+          "press Run 1000 times at random with the mutex on": ["race-stress-mutex"],
+        };
+        if (simEvents[t.hint]) {
+          for (const e of simEvents[t.hint]) sh.events.add(e);
+        } else if (t.hint.startsWith("press the button, then")) {
+          sh.sys.setButton(true); sh.sys.setButton(false); sh.sys.setButton(true); sh.sys.setButton(false);
+          await sh.run("cat /proc/interrupts", io);
+        } else if (t.hint.startsWith("kill")) {
           const pid = sh.sys.procs.find((p) => p.cmd.includes("sensor_logger"))!.pid;
           await sh.run(`kill ${pid}`, io);
         } else if (lesson.slug === "gpio" && t.hint.includes("hold the button")) {

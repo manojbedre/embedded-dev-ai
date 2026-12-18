@@ -17,7 +17,20 @@ export interface FileNode {
   write?: (text: string) => string | null; // returns an error message, or null
 }
 
-export interface Proc { pid: number; user: string; cmd: string; cpu: number; mem: number }
+export interface Proc {
+  pid: number; user: string; cmd: string; cpu: number; mem: number;
+  ppid?: number;
+  /** Nice value -20..19 for normal tasks. */
+  nice?: number;
+  /** TS = normal (SCHED_OTHER), FF = SCHED_FIFO, RR = SCHED_RR. */
+  policy?: "TS" | "FF" | "RR";
+  /** Real-time priority 1..99 for FF and RR. */
+  rtprio?: number;
+  /** R running, S sleeping, D waiting for I/O, Z zombie. */
+  state?: "R" | "S" | "D" | "Z";
+  threads?: string[];
+  vctx?: number; nvctx?: number;
+}
 
 const BOOT = new Date(2026, 11, 17, 9, 0, 0);
 
@@ -78,10 +91,18 @@ export class LinuxSystem {
     f("/lib/modules/6.12.0/spidev.ko", "(a kernel module)\n", 0o644, "root");
     f("/boot/config.txt", "# Board firmware settings\nenable_uart=1\ndtparam=i2c_arm=on\n");
     f("/var/log/syslog", "");
+    d("/opt/demos");
+    f("/opt/demos/bad_pointer", "\u007fELF (a compiled program: int *p = NULL; *p = 5;)\n", 0o755, "learner");
+    f("/opt/demos/bad_pointer.c", "#include <stdio.h>\n\nint main(void) {\n    int *p = NULL;      // a pointer to address 0\n    printf(\"writing through p...\\n\");\n    *p = 5;             // address 0 is not mapped in this process\n    printf(\"never printed\\n\");\n    return 0;\n}\n", 0o644, "learner");
     d("/proc"); d("/sys/class/gpio"); d("/dev");
     this.dyn("/proc/cpuinfo", () => "processor\t: 0\nmodel name\t: ARMv8 Processor rev 4 (v8l)\nBogoMIPS\t: 108.00\nFeatures\t: fp asimd evtstrm crc32 cpuid\nCPU architecture: 8\n\nprocessor\t: 1\nmodel name\t: ARMv8 Processor rev 4 (v8l)\n\nHardware\t: Embedded Lab board (simulated)\n");
     this.dyn("/proc/meminfo", () => "MemTotal:         948056 kB\nMemFree:          611204 kB\nMemAvailable:     782340 kB\nBuffers:           21532 kB\nCached:           168220 kB\n");
     this.dyn("/proc/uptime", () => `${this.uptime().toFixed(2)} ${(this.uptime() * 1.8).toFixed(2)}\n`);
+    this.dyn("/proc/interrupts", () => {
+      this.irqReads.push(this.irqCount);
+      const t = Math.floor(this.uptime() * 1000);
+      return `           CPU0       CPU1\n 11:  ${String(t).padStart(9)}  ${String(Math.floor(t * 0.98)).padStart(9)}     GICv2  30 Level     arch_timer\n 23:      ${String(48211).padStart(5)}          0     GICv2  66 Level     mmc0\n 31:      ${String(2290).padStart(5)}          0     GICv2 153 Level     dwc2_usb\n 45:  ${String(this.irqCount).padStart(9)}          0  pinctrl  27 Edge      gpio-button\n 52:        ${String(611).padStart(3)}          0     GICv2 121 Level     ttyS0 (uart)\nIPI0:     ${String(9112).padStart(5)}      ${String(8807).padStart(5)}       Rescheduling interrupts\n`;
+    });
     this.dyn("/proc/version", () => "Linux version 6.12.0-embedded (gcc 14.2) #1 SMP PREEMPT\n");
     for (const name of ["null", "zero", "random", "ttyS0", "i2c-1", "spidev0.0", "gpiochip0", "mmcblk0", "mmcblk0p1", "mmcblk0p2"]) {
       const n = this.writeNew(`/dev/${name}`, "", name.startsWith("tty") ? 0o660 : 0o666, "root");
@@ -107,7 +128,43 @@ export class LinuxSystem {
       "[    3.874422] random: crng init done",
     ];
     const ps: [string, string][] = [["root", "/sbin/init"], ["root", "[kthreadd]"], ["root", "/lib/systemd/systemd-journald"], ["root", "/usr/sbin/sshd -D"], ["root", "/usr/sbin/cron -f"], ["learner", "-bash"], ["learner", "python3 sensor_logger.py"]];
-    ps.forEach(([user, cmd], i) => this.procs.push({ pid: i === 0 ? 1 : i === 1 ? 2 : 300 + i * 97, user, cmd, cpu: cmd.startsWith("python") ? 12.5 : 0.1 * i, mem: cmd.startsWith("python") ? 3.2 : 0.4 }));
+    ps.forEach(([user, cmd], i) => this.procs.push({ pid: i === 0 ? 1 : i === 1 ? 2 : 300 + i * 97, user, cmd, cpu: cmd.startsWith("python") ? 12.5 : 0.1 * i, mem: cmd.startsWith("python") ? 3.2 : 0.4, ppid: i <= 1 ? 0 : i === 6 ? 785 : 1, state: cmd.startsWith("python") ? "R" : "S", vctx: 40 + i * 13, nvctx: i * 3 }));
+    // Processes for the operating-system lessons.
+    const more: Proc[] = [
+      { pid: 14, user: "root", cmd: "[ksoftirqd/0]", cpu: 0.2, mem: 0, ppid: 2, state: "S", vctx: 5120, nvctx: 2 },
+      { pid: 152, user: "root", cmd: "[irq/45-gpio-button]", cpu: 0.0, mem: 0, ppid: 2, policy: "FF", rtprio: 50, state: "S", vctx: 88, nvctx: 0 },
+      { pid: 1031, user: "learner", cmd: "camera_app", cpu: 31.0, mem: 8.4, ppid: 785, state: "R", threads: ["camera_app", "capture", "encode", "network"], vctx: 900, nvctx: 4100 },
+      { pid: 1044, user: "learner", cmd: "backup.sh", cpu: 45.2, mem: 1.1, ppid: 785, state: "R", vctx: 12, nvctx: 6800 },
+      { pid: 1059, user: "learner", cmd: "motor_ctrl", cpu: 4.0, mem: 0.6, ppid: 785, state: "S", vctx: 15000, nvctx: 310 },
+    ];
+    this.procs.push(...more);
+    for (const p of this.procs) this.procFiles(p);
+  }
+
+  /** Live /proc/PID files for a process. */
+  procFiles(p: Proc) {
+    const policyName = { TS: "SCHED_OTHER (normal)", FF: "SCHED_FIFO (real-time)", RR: "SCHED_RR (real-time)" };
+    const stateName = { R: "R (running)", S: "S (sleeping)", D: "D (disk sleep)", Z: "Z (zombie)" };
+    this.dyn(`/proc/${p.pid}/status`, () => `Name:\t${p.cmd.replace(/^\[|\]$/g, "").split(" ")[0].split("/").pop()}\nState:\t${stateName[p.state ?? "S"]}\nPid:\t${p.pid}\nPPid:\t${p.ppid ?? 1}\nUid:\t${p.user === "root" ? 0 : 1000}\nThreads:\t${p.threads?.length ?? 1}\nVmRSS:\t${Math.round(p.mem * 9480)} kB\nvoluntary_ctxt_switches:\t${p.vctx ?? 0}\nnonvoluntary_ctxt_switches:\t${p.nvctx ?? 0}\n`);
+    this.dyn(`/proc/${p.pid}/sched`, () => `${p.cmd.split(" ")[0]} (${p.pid})\npolicy: ${policyName[p.policy ?? "TS"]}\nnice: ${p.nice ?? 0}\nprio: ${p.policy && p.policy !== "TS" ? 99 - (p.rtprio ?? 1) : 120 + (p.nice ?? 0)}\nse.load.weight: ${Math.round(1024 / 1.25 ** (p.nice ?? 0))}\nnr_switches: ${(p.vctx ?? 0) + (p.nvctx ?? 0)}\n`);
+    this.dyn(`/proc/${p.pid}/cmdline`, () => p.cmd + "\n");
+    if (p.pid === 1031) this.dyn(`/proc/${p.pid}/maps`, () => [
+      "00400000-00452000 r-xp 00000000 b3:02 4012  /usr/bin/camera_app      <- code (text): read + execute",
+      "00462000-00464000 rw-p 00052000 b3:02 4012  /usr/bin/camera_app      <- global variables (data, bss)",
+      "01a3c000-01e5d000 rw-p 00000000 00:00 0     [heap]                   <- malloc() memory, grows up",
+      "7f8a100000-7f8a2a0000 r-xp 00000000 b3:02 811  /usr/lib/libc.so.6     <- shared library code",
+      "7f8a400000-7f8a800000 rw-p 00000000 00:00 0     [stack:capture]          <- a thread's own stack",
+      "7ffd5e000000-7ffd5e021000 rw-p 00000000 00:00 0 [stack]               <- main thread stack, grows down",
+    ].join("\n") + "\n");
+  }
+
+  findProc(pid: number) { return this.procs.find((p) => p.pid === pid); }
+
+  /** Remove a process and its /proc folder. */
+  removeProc(pid: number) {
+    const i = this.procs.findIndex((p) => p.pid === pid);
+    if (i >= 0) this.procs.splice(i, 1);
+    this.find("/proc")?.children.delete(String(pid));
   }
 
   private dyn(path: string, read: () => string, write?: (t: string) => string | null, mode = 0o444) {
@@ -166,7 +223,14 @@ export class LinuxSystem {
   /** The LED on GPIO 17 is lit when the line is an output driven high. */
   ledOn() { const g = this.gpio.get(17); return !!g && g.direction === "out" && g.value === 1; }
 
-  setButton(pressed: boolean) { this.buttonPressed = pressed; this.onChange?.(); }
+  setButton(pressed: boolean) {
+    if (pressed && !this.buttonPressed) this.irqCount++;
+    this.buttonPressed = pressed; this.onChange?.();
+  }
+  /** Interrupts from the button (GPIO 27 is wired to IRQ 45). */
+  irqCount = 3;
+  /** The button counts seen each time /proc/interrupts was read. */
+  irqReads: number[] = [];
 
   // ---------------------------------------------------------------- paths
 

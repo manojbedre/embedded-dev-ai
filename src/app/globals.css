@@ -454,3 +454,37 @@ button.danger { background: var(--err); color: #fff; border-color: var(--err); }
 .lx-code { margin-top: 6px; border: 1px solid var(--line); border-radius: 6px; background: #05080f; }
 .lx-code-bar { display: flex; gap: 8px; justify-content: space-between; align-items: center; padding: 6px 8px; border-bottom: 1px solid var(--line); }
 .lx-code pre { margin: 0; padding: 8px 10px; font-size: 12.5px; line-height: 1.45; color: #a5f3fc; overflow-x: auto; max-height: 260px; }
+/* OS lessons */
+.lx-interview details { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; margin-bottom: 8px; }
+.lx-interview summary { cursor: pointer; font-weight: 600; }
+.lx-interview details[open] summary { margin-bottom: 8px; color: var(--accent); }
+.lx-sim-tasks { margin: 1.2em 0; }
+.sched, .race { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin: 10px 0 14px; }
+.sched-algos { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+.sched-presets { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
+.sched-presets input { width: 48px; }
+.sched-tasks { border-collapse: collapse; width: 100%; font-size: 0.9rem; margin-bottom: 4px; }
+.sched-tasks th, .sched-tasks td { border-bottom: 1px solid var(--line); padding: 4px 6px; text-align: left; }
+.sched-tasks input[type=number] { width: 60px; }
+.sched-tasks input:not([type]) { width: 90px; }
+.sched input { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; }
+.sched-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; }
+.sched-gantt { width: 100%; height: auto; margin: 10px 0; }
+.sg-label { fill: var(--text); font: 12px ui-monospace, monospace; }
+.sg-lane { fill: #0b1020; stroke: var(--line); }
+.sg-arrive { stroke: #fbbf24; stroke-width: 1.5; }
+.sg-tick { fill: var(--muted); font: 10px system-ui, sans-serif; }
+.sched-stats { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 16px; font-size: 0.9rem; }
+.sched-stats table { border-collapse: collapse; width: 100%; }
+.sched-stats th, .sched-stats td { border-bottom: 1px solid var(--line); padding: 3px 6px; text-align: left; }
+@media (max-width: 700px) { .sched-stats { grid-template-columns: 1fr; } }
+.race-top { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+.race-cols { display: grid; grid-template-columns: 1fr 1fr 200px; gap: 12px; }
+@media (max-width: 800px) { .race-cols { grid-template-columns: 1fr; } }
+.race-th { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+.race-th.owner { border-color: var(--ok); }
+.race-th h4, .race-mem h4 { margin: 0 0 6px; }
+.race-th pre { background: #05080f; padding: 6px 8px; border-radius: 6px; font-size: 12px; margin: 0 0 6px; white-space: pre; overflow-x: auto; }
+.race-mem { border: 1px dashed var(--line); border-radius: 8px; padding: 8px 10px; }
+.race-counter { font: 600 22px var(--mono); margin: 6px 0; }
+.race-log { max-height: 160px; overflow-y: auto; }
