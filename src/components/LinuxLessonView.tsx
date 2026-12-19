@@ -60,6 +60,29 @@ function CodeSample({ code }: { code: string }) {
   );
 }
 
+/** A hint like "a   then   b   then press Ctrl+C" shown as numbered steps, each command on its own line. */
+function HintSteps({ hint, type }: { hint: string; type: (cmd: string) => void }) {
+  const steps = hint.split(/\s{3}(?:then|and)\s{3}/);
+  return (
+    <ol className="lx-steps">
+      {steps.map((st, i) => {
+        const pre = /^((?:press|hold) the button, then )(.*)$/.exec(st);
+        const post = /^(.*?)(\s+then press .*)$/.exec(pre ? pre[2] : st);
+        const cmd = post ? post[1] : pre ? pre[2] : st;
+        const typeable = !cmd.includes("<") && !/^press\b|^use |^click |^tick |^T1 /.test(cmd);
+        return (
+          <li key={i}>
+            {pre && <span>{pre[1].replace(/, then $/, ", then type:")} </span>}
+            <code>{cmd}</code>
+            {post && <span> {post[2].trim()}</span>}
+            {typeable && <> <button className="link" onClick={() => type(cmd)}>Type it for me</button></>}
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
 export function LinuxLessonView({ slug }: { slug: string }) {
   const lesson = linuxLessonBySlug(slug)!;
   const idx = LINUX_LESSONS.indexOf(lesson);
@@ -243,7 +266,7 @@ export function LinuxLessonView({ slug }: { slug: string }) {
                     {!status[i] && (
                       shown.has(i)
                         ? <div className="lx-hint">
-                            <code>{t.hint}</code> {!t.hint.includes("<") && !t.hint.includes("then") && !t.hint.startsWith("press") && <button className="link" onClick={() => typeRef.current?.(t.hint)}>Type it for me</button>}
+                            <HintSteps hint={t.hint} type={(c) => typeRef.current?.(c)} />
                             {t.code && <CodeSample code={t.code} />}
                           </div>
                         : <div><button className="link" onClick={() => setShown(new Set(shown).add(i))}>Show me</button></div>

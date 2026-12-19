@@ -17,6 +17,20 @@ type Cmd = (args: string[], stdin: string, io: IO, sh: Shell) => Promise<Result>
 
 const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Spot the usual beginner slips in if/while lines and say exactly what to change. */
+export function lintLine(line: string): string | null {
+  const t = line.replace(/'[^']*'|"[^"]*"/g, '""');
+  if (/(^|[\s;])(if|elif|while|until)\[/.test(t)) return "put a space between the keyword and [, like: if [ $t -gt 70 ]";
+  if (/(^|[\s;])\[\[?[^\s\[]/.test(t)) return "put a space after [, like: [ $t -gt 70 ]";
+  if (/\[\s[^\]]*[^\s\]]\](?!\])/.test(t)) return "put a space before ], like: [ $t -gt 70 ]";
+  if (/\]\s+then\b/.test(t)) return "on one line, then needs a ; before it: if [ ... ]; then ...; fi";
+  if (/\)\s+do\b|\]\s+do\b/.test(t)) return "on one line, do needs a ; before it: while [ ... ]; do ...; done";
+  if (/\bif\b/.test(t) && !/\bfi\b/.test(t) && !/\n/.test(t) && /\bthen\b/.test(t)) return "every if ends with fi";
+  if (/(^|\s)then\s+[A-Z]+\s*(;|$)/.test(t)) return "after then, write a command, for example: then echo HOT";
+  if (/\sthen\s/.test(t) && !/\b(if|elif)\b/.test(t)) return "\"then\" in a lesson hint means \"next\". Run each command on its own line: type the first, press Enter, then type the next";
+  return null;
+}
+
 /** Split a command line at ; && || that are outside quotes, $( ), backticks and [[ ]]. */
 function splitTop(line: string): { text: string; how: ";" | "&&" | "||" }[] {
   const out: { text: string; how: ";" | "&&" | "||" }[] = [];
@@ -168,6 +182,7 @@ export class Shell {
       else if (e instanceof ScriptSyntaxError) { io.err(`bash: ${e.message}\n`); status = 2; }
       else throw e;
     }
+    if (status !== 0 && status !== 130) { const h = lintLine(line); if (h) io.err(`(Hint: ${h})\n`); }
     this.sys.lastStatus = status;
     if (line.trim()) this.log.push({ line: flat, status, out: seen });
     return status;
