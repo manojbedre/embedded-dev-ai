@@ -2,7 +2,7 @@
 // object so it can be backed up to a file now and synced to an account later.
 
 /** Keys that are not learner data, or hold secrets that must never leave this browser. */
-const SKIP = new Set(["eda.chunkReload", "eda.tutor.v1"]);
+const SKIP = new Set(["eda.chunkReload", "eda.tutor.v1", "eda.sync.base", "eda.sync.on", "eda.notes.win.v1"]);
 
 export interface UserData { app: "embedded-dev-ai"; version: 1; saved: number; items: Record<string, unknown> }
 
@@ -12,7 +12,8 @@ export function collectUserData(): UserData {
     const k = localStorage.key(i)!;
     if (!k.startsWith("eda.") || SKIP.has(k)) continue;
     const raw = localStorage.getItem(k);
-    try { items[k] = JSON.parse(raw ?? "null"); } catch { items[k] = raw; }
+    // Strings stay exactly as stored, so they are written back unchanged.
+    try { const v = JSON.parse(raw ?? "null"); items[k] = typeof v === "string" ? raw : v; } catch { items[k] = raw; }
   }
   return { app: "embedded-dev-ai", version: 1, saved: Date.now(), items };
 }
@@ -25,9 +26,13 @@ export function mergeItems(here: Record<string, unknown>, incoming: Record<strin
   const out: Record<string, unknown> = { ...here };
   for (const [k, v] of Object.entries(incoming)) {
     if (SKIP.has(k) || !k.startsWith("eda.")) continue;
-    if (k === "eda.notes.v1" && Array.isArray(v) && Array.isArray(here[k])) {
+    if (k === "eda.notes.deleted.v1" && Array.isArray(v)) {
+      out[k] = [...new Set([...((here[k] as string[]) ?? []), ...(v as string[])])];
+    } else if (k === "eda.notes.v1" && Array.isArray(v) && Array.isArray(here[k])) {
+      const gone = new Set([...((here["eda.notes.deleted.v1"] as string[]) ?? []), ...((incoming["eda.notes.deleted.v1"] as string[]) ?? [])]);
       const byId = new Map<string, Note>();
       for (const n of [...(here[k] as Note[]), ...(v as Note[])]) {
+        if (gone.has(n.id)) continue;
         const cur = byId.get(n.id);
         if (!cur || n.updated > cur.updated) byId.set(n.id, n);
       }
@@ -53,3 +58,26 @@ export function applyUserData(data: UserData, mode: "merge" | "replace") {
   }
   window.dispatchEvent(new Event("eda-progress"));
 }
+
+/**
+ * Three-way merge for syncing: `base` is what both sides agreed on at the last sync.
+ * Notes and progress are combined; for anything else, a key changed here since the last sync
+ * keeps this browser's copy, otherwise the account's copy wins (including deletions).
+ */
+export function syncMerge(local: Record<string, unknown>, remote: Record<string, unknown>, base: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const special = new Set(["eda.notes.v1", "eda.progress.v1", "eda.notes.deleted.v1"]);
+  const combined = mergeItems(local, remote);
+  for (const k of new Set([...Object.keys(local), ...Object.keys(remote)])) {
+    if (SKIP.has(k) || !k.startsWith("eda.")) continue;
+    if (special.has(k)) { if (k in combined) out[k] = combined[k]; continue; }
+    const changedHere = !same(local[k], base[k]);
+    if (changedHere && k in local) out[k] = local[k];
+    else if (k in remote) out[k] = remote[k];
+    else if (!(k in base) && k in local) out[k] = local[k];
+  }
+  return out;
+}
+
+export const isSkipped = (k: string) => SKIP.has(k) || !k.startsWith("eda.");

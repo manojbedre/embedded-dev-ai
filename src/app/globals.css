@@ -491,3 +491,9 @@ button.danger { background: var(--err); color: #fff; border-color: var(--err); }
 
 .lx-realboard { background: var(--panel); border: 1px solid var(--accent, #3b82f6); border-radius: 8px; padding: 10px 14px; margin: 14px 0; }
 .lx-realboard summary { cursor: pointer; font-weight: 600; }
+.acct { position: relative; margin-left: 16px; display: inline-flex; align-items: center; gap: 8px; }
+.acct-btn { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px; }
+.acct-btn img { border-radius: 50%; }
+.acct-synced .small { color: var(--ok, #22c55e); }
+.acct-error .small, .acct-err { color: var(--err, #ef4444); }
+.acct-menu { position: absolute; right: 0; top: 110%; z-index: 60; width: 280px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; box-shadow: 0 8px 24px rgba(0,0,0,.35); }

@@ -71,8 +71,10 @@ export function NotesPad() {
   useEffect(() => { setNotes(load()); }, []);
   useEffect(() => {
     const sync = (e: StorageEvent) => { if (e.key === KEY) setNotes(load()); };
+    const reload = () => setNotes(load());
     window.addEventListener("storage", sync);
-    return () => window.removeEventListener("storage", sync);
+    window.addEventListener("eda-progress", reload);
+    return () => { window.removeEventListener("storage", sync); window.removeEventListener("eda-progress", reload); };
   }, []);
 
   const save = (list: Note[]) => { setNotes(list); localStorage.setItem(KEY, JSON.stringify(list)); };
@@ -159,7 +161,7 @@ export function NotesPad() {
             <button onMouseDown={remember} onClick={addSelection} title="Select text on the page first">+ Add selected text</button>
             <span className="small muted">saved {nice(current.updated)}</span>
             {confirmDel
-              ? <button className="danger" onClick={() => { save(notes.filter((n) => n.id !== current.id)); setSel(null); setConfirmDel(false); }}>Really delete?</button>
+              ? <button className="danger" onClick={() => { const gone: string[] = JSON.parse(localStorage.getItem("eda.notes.deleted.v1") ?? "[]"); localStorage.setItem("eda.notes.deleted.v1", JSON.stringify([...gone, current.id])); save(notes.filter((n) => n.id !== current.id)); setSel(null); setConfirmDel(false); }}>Really delete?</button>
               : <button onClick={() => setConfirmDel(true)}>Delete</button>}
           </div>
         </div>

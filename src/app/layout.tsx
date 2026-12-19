@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import "./globals.css";
 import { NotesPad } from "@/components/NotesPad";
+import { AccountButton } from "@/components/AccountButton";
 
 export const metadata: Metadata = {
   title: "Embedded Dev AI",
@@ -23,6 +24,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <Link href="/board/">Real board</Link>
             <Link href="/settings/">Settings</Link>
           </nav>
+          <AccountButton />
         </header>
         <main>{children}</main>
         <NotesPad />
