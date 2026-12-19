@@ -2,6 +2,7 @@
 // are checked against what the learner actually did in the terminal.
 
 import type { Shell } from "./shell";
+import { committed, repoAt } from "./git";
 
 export interface LinuxTask {
   /** What to do, in plain words. */
@@ -50,7 +51,7 @@ export interface LinuxConcept {
 export interface LinuxLesson {
   slug: string;
   /** Which part of the Linux track this lesson belongs to. */
-  track?: "Basic Linux" | "Shell scripting" | "How Linux works" | "Programming the board" | "Networking";
+  track?: "Basic Linux" | "Shell scripting" | "How Linux works" | "Programming the board" | "Networking" | "Professional workflow";
   /** "pc": the terminal is the developer PC, which reaches the board over the network. */
   machine?: "pc";
   /** Show a second terminal, logged in to the board, under the PC's (networking lessons). */
@@ -2241,6 +2242,167 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { q: "What are MQTT QoS 0, 1 and 2?", a: "0: at most once, fire and forget. 1: at least once, the broker acknowledges and the sender retries, so duplicates are possible. 2: exactly once, with a four-step handshake: the slowest, used rarely." },
       { q: "HTTP or MQTT for a device that sends a reading every second and must take commands?", a: "MQTT: one open connection carries frequent small messages with little overhead, and commands are pushed to the device immediately. With HTTP the device would have to keep polling the server for commands." },
       { q: "What happens in an HTTP GET, end to end?", a: "The name is resolved to an IP address, a TCP connection is made to port 80 (or 443 with TLS on top), the client sends \"GET /path HTTP/1.1\" with headers, the server replies with a status line, headers and a body, and the connection is closed or kept for more requests." },
+    ],
+  },
+  {
+    slug: "git-ci",
+    track: "Professional workflow",
+    machine: "pc",
+    title: "23. Git and CI/CD for embedded",
+    goal: "Keep your firmware in git (commit, see what changed, branch, merge, push), then add a CI workflow that builds and tests it on every push, and see it catch a broken build.",
+    why: "Every company keeps code in git and almost every team builds it automatically on each push. You'll be asked how you version and test your code, and on day one at a job you'll clone, branch, commit and open a pull request. For embedded, CI also cross-compiles the firmware for the board and can flash a real test board (hardware-in-the-loop).",
+    terms: [
+      { term: "Repository (repo)", meaning: "A project folder whose whole history git keeps, in a hidden .git folder." },
+      { term: "Commit", meaning: "A saved snapshot of the project with a message, an author and an ID (hash) like 3a9f2c1." },
+      { term: "Staging (git add)", meaning: "Choosing which changes go into the next commit." },
+      { term: "Branch", meaning: "A separate line of work. You try a change on a branch, and merge it into main when it works." },
+      { term: "Remote / push", meaning: "A copy of the repo on a server such as GitHub. git push sends your commits there." },
+      { term: "CI (Continuous Integration)", meaning: "A server builds and tests the code automatically on every push, so a broken change is caught in minutes." },
+      { term: "CD (Continuous Delivery)", meaning: "When CI passes, the result (the firmware) is packaged and published automatically, ready to install." },
+      { term: "Workflow", meaning: "GitHub Actions' recipe for CI: a YAML file in .github/workflows/ listing the steps to run." },
+      { term: "HIL (hardware-in-the-loop)", meaning: "CI that flashes the firmware onto a real board on a test bench and checks how it behaves." },
+    ],
+    concepts: [
+      {
+        title: "Your first repository",
+        body: [
+          "git keeps snapshots of a folder. You work as usual, then tell git which changes to save (git add) and save them with a message (git commit). The three places to keep in mind: your files (the working tree), the staging area (what the next commit will contain), and the history (commits).",
+          "git needs to know who you are before the first commit. You set that once per computer.",
+        ],
+        table: [
+          ["Where", "What it holds", "Moves there with"],
+          ["Working tree", "the files as you edit them", "(you edit)"],
+          ["Staging area", "the changes chosen for the next commit", "git add file"],
+          ["History", "saved commits", "git commit -m \"message\""],
+        ],
+        examples: [
+          { title: "Make the project a repository", cmd: "git init\ngit status", out: "Initialized empty Git repository in /home/learner/project/.git/\nOn branch main\n\nNo commits yet\n\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n\tMakefile\n\tREADME.txt\n\thello.c\n\tled.c\n\tnet/\n\nnothing added to commit but untracked files present (use \"git add\" to track)", note: "git init creates the hidden .git folder. git status is the command you'll type most: it tells you what changed and what to do next." },
+          { title: "Commit without a name", cmd: "git init\ngit add .\ngit commit -m 'First version'", out: "Initialized empty Git repository in /home/learner/project/.git/\nAuthor identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  git config --global user.email \"you@example.com\"\n  git config --global user.name \"Your Name\"\n\nto set your account's default identity.\nfatal: unable to auto-detect email address (got 'learner@dev-pc.(none)')", note: "git refuses to commit until it knows the author. Every commit records who made it." },
+          { title: "Tell git who you are, then commit", cmd: "git init\ngit config --global user.name 'Learner'\ngit config --global user.email learner@example.com\ngit add .\ngit commit -m 'First version'\ngit log --oneline", out: "Initialized empty Git repository in /home/learner/project/.git/\n[main (root-commit) 8cdf5ea] First version\n 6 files changed, 143 insertions(+)\n create mode 100644 Makefile\n create mode 100644 README.txt\n create mode 100644 hello.c\n create mode 100644 led.c\n create mode 100644 net/tcp_client.c\n create mode 100644 net/udp_client.c\n8cdf5ea (HEAD -> main) First version", note: "git add . stages everything. The commit gets a short ID (the hash). git log --oneline lists commits, newest first; HEAD -> main means you are on branch main." },
+        ],
+      },
+      {
+        title: "See what changed, and undo it",
+        body: [
+          "Before every commit, look at what you're about to save. git status lists the files; git diff shows the lines: - for removed, + for added.",
+          "If you don't like a change, git restore puts the file back the way it was in the last commit.",
+        ],
+        examples: [
+          { title: "Change a line and look at it", cmd: "git init\ngit config --global user.name 'Learner'\ngit config --global user.email learner@example.com\ngit add . && git commit -qm 'First version'\nsed -i 's/#define BLINKS   3/#define BLINKS   5/' led.c\ngit status -s\ngit diff", out: "Initialized empty Git repository in /home/learner/project/.git/\n M led.c\ndiff --git a/led.c b/led.c\n--- a/led.c\n+++ b/led.c\n@@ -4,7 +4,7 @@\n #include <gpiod.h>\n \n #define LED_LINE 17\n-#define BLINKS   3\n+#define BLINKS   5\n \n int main(void)\n {", note: "M means modified. The @@ line says where in the file the change is: from line 4, 7 lines shown. One line was removed (-) and one added (+)." },
+          { title: "Commit it with a clear message", cmd: "git init\ngit config --global user.name 'Learner'\ngit config --global user.email learner@example.com\ngit add . && git commit -qm 'First version'\nsed -i 's/#define BLINKS   3/#define BLINKS   5/' led.c\ngit commit -am 'Blink 5 times instead of 3'\ngit log --oneline", out: "Initialized empty Git repository in /home/learner/project/.git/\n[main 895d023] Blink 5 times instead of 3\n 1 file changed, 1 insertion(+), 1 deletion(-)\n895d023 (HEAD -> main) Blink 5 times instead of 3\n8cdf5ea First version", note: "-a stages every file git already tracks, so you can skip git add for changes to existing files. Write messages that say what and why: \"Blink 5 times instead of 3\", not \"update\"." },
+          { title: "Throw a change away", cmd: "git init\ngit config --global user.name 'Learner'\ngit config --global user.email learner@example.com\ngit add . && git commit -qm 'First version'\necho 'oops' >> led.c\ngit status -s\ngit restore led.c\ngit status -s\necho \"clean again\"", out: "Initialized empty Git repository in /home/learner/project/.git/\n M led.c\nclean again", note: "git restore copies the last committed version back. The extra line is gone. (Careful: changes you never committed can't be recovered.)" },
+        ],
+      },
+      {
+        title: "Don't commit build outputs: .gitignore",
+        body: [
+          "Commit the source, not what the compiler makes from it. Binaries change every build, are large, and can always be rebuilt. List them in a .gitignore file, and git stops offering them.",
+        ],
+        examples: [
+          { title: "Built programs show up as untracked", cmd: "git init\ngit config --global user.name 'Learner'\ngit config --global user.email learner@example.com\ngit add . && git commit -qm 'First version'\nmake CROSS_COMPILE=aarch64-linux-gnu-\ngit status -s", out: "Initialized empty Git repository in /home/learner/project/.git/\naarch64-linux-gnu-gcc -Wall -O2 -o hello hello.c\naarch64-linux-gnu-gcc -Wall -O2 -o led led.c -lgpiod\n?? hello\n?? led", note: "?? means untracked: git sees new files it doesn't keep yet. You don't want hello and led in the history." },
+          { title: "Ignore them", cmd: "git init\ngit config --global user.name 'Learner'\ngit config --global user.email learner@example.com\ngit add . && git commit -qm 'First version'\nmake CROSS_COMPILE=aarch64-linux-gnu-\nprintf 'hello\\nled\\n*.o\\n' > .gitignore\ngit status -s", out: "Initialized empty Git repository in /home/learner/project/.git/\naarch64-linux-gnu-gcc -Wall -O2 -o hello hello.c\naarch64-linux-gnu-gcc -Wall -O2 -o led led.c -lgpiod\n?? .gitignore", note: "Now only .gitignore itself is new; commit it. *.o ignores every object file, a pattern you'll see in every C project." },
+        ],
+      },
+      {
+        title: "Branches: try a change safely",
+        body: [
+          "main should always build and work. For a new feature or a risky fix, make a branch, commit there, and merge it into main when it's ready. In a team, the merge usually happens through a pull request that a colleague reviews and CI checks first.",
+        ],
+        examples: [
+          { title: "Branch, change, merge", cmd: "git init\ngit config --global user.name 'Learner'\ngit config --global user.email learner@example.com\ngit add . && git commit -qm 'First version'\ngit switch -c faster-blink\nsed -i 's/sleep(1)/usleep(200000)/g' led.c\ngit commit -qam 'Blink five times faster'\ngit switch main\ngrep -c 'usleep' led.c\ngit merge faster-blink\ngrep -c 'usleep' led.c", out: "Initialized empty Git repository in /home/learner/project/.git/\nSwitched to a new branch 'faster-blink'\nSwitched to branch 'main'\n0\nUpdating 8cdf5ea..6acddc5\nFast-forward\n led.c | 4 ++--\n 1 file changed, 2 insertions(+), 2 deletions(-)\n2", note: "On main the change isn't there yet (0 lines contain usleep). After the merge it is (2). \"Fast-forward\" means main had no new commits of its own, so git just moved main forward." },
+          { title: "Which branch am I on?", cmd: "git init\ngit config --global user.name 'Learner'\ngit config --global user.email learner@example.com\ngit add . && git commit -qm 'First version'\ngit branch fix-uart\ngit branch", out: "Initialized empty Git repository in /home/learner/project/.git/\n  fix-uart\n* main", note: "* marks the current branch. git branch NAME creates a branch without switching to it; git switch -c NAME creates and switches." },
+        ],
+      },
+      {
+        title: "Push to GitHub",
+        body: [
+          "A remote is the copy of your repository on a server. On GitHub you create an empty repository, then connect it once with git remote add origin URL. After that, git push sends your commits.",
+        ],
+        examples: [
+          { title: "Push without a remote", cmd: "git init\ngit config --global user.name 'Learner'\ngit config --global user.email learner@example.com\ngit add . && git commit -qm 'First version'\ngit push", out: "Initialized empty Git repository in /home/learner/project/.git/\nfatal: No configured push destination.\nEither specify the URL from the command-line or configure a remote repository using\n\n    git remote add <name> <url>\n\nand then push using the remote name\n\n    git push <name>", note: "git doesn't know where to send it yet." },
+          { title: "Connect and push", cmd: "git init\ngit config --global user.name 'Learner'\ngit config --global user.email learner@example.com\ngit add . && git commit -qm 'First version'\ngit remote add origin git@github.com:learner/blink.git\ngit push -u origin main", out: "Initialized empty Git repository in /home/learner/project/.git/\nEnumerating objects: 3, done.\nCounting objects: 100% (3/3), done.\nWriting objects: 100% (3/3), 1.2 KiB | 1.2 MiB/s, done.\nTotal 3 (delta 0), reused 0 (delta 0)\nTo github.com:learner/blink.git\n * [new branch]      main -> main\nbranch 'main' set up to track 'origin/main'.", note: "-u remembers origin/main as the place this branch goes, so next time plain git push is enough." },
+        ],
+      },
+      {
+        title: "CI: build and test on every push",
+        body: [
+          "With GitHub Actions, a YAML file in .github/workflows/ describes what to do on every push. GitHub starts a fresh Linux machine (a runner), checks out your commit, and runs your steps one by one. If any step fails, the run fails and you get a red X on the commit. A failing build can't sneak into main unnoticed.",
+          "For embedded, the typical steps are: install the cross compiler, build the firmware for the board, run unit tests on the PC, check the size of the binary, and upload the firmware as a downloadable artifact (that last part is the CD: delivery). Bigger teams add a hardware-in-the-loop job that flashes a real board and runs tests on it.",
+          "YAML is strict about indentation: use spaces, never tabs. Each step starts with \"- \". A step either uses a ready-made action (uses:) or runs shell commands (run:).",
+        ],
+        table: [
+          ["Line in ci.yml", "Meaning"],
+          ["on: [push]", "start a run on every push"],
+          ["runs-on: ubuntu-24.04", "the runner machine"],
+          ["uses: actions/checkout@v4", "copy the pushed commit onto the runner"],
+          ["run: make CROSS_COMPILE=…", "a shell command; a non-zero exit status fails the step"],
+          ["uses: actions/upload-artifact@v4", "keep the built firmware for download (CD)"],
+        ],
+        examples: [
+          { title: "A test script CI can run", file: { name: "test.sh", text: "#!/bin/bash\n# Quick checks that run on every push.\ngcc -o hello_test hello.c\nout=$(./hello_test)\nif [[ \"$out\" == *\"Hello from C\"* ]]; then\n  echo \"PASS: hello prints its greeting\"\nelse\n  echo \"FAIL: hello printed: $out\"\n  exit 1\nfi\n" }, cmd: "./test.sh\necho \"exit status: $?\"", out: "PASS: hello prints its greeting\nexit status: 0", note: "CI only understands exit statuses: 0 passes, anything else fails. Test scripts print what they check and exit 1 on a failure." },
+          { title: "The CI result", check: false, cmd: "git push\ngh run watch", out: "✓ main Build firmware · 7000001\nTriggered via push · commit 4f1c2aa \"Add CI\"\n\n✓ Set up job\n✓ Run actions/checkout@v4\n✓ Install the ARM cross compiler\n✓ Build for the board\n✓ Check they are ARM programs\n✓ Run the tests\n✓ Run actions/upload-artifact@v4\n\n✓ Run completed successfully", note: "gh is GitHub's command-line tool. gh run watch follows the newest run until it finishes; gh run list shows earlier ones." },
+          { title: "CI catches a broken build", check: false, cmd: "sed -i 's/gpiod_line_release(led);/gpiod_line_release(led)/' led.c\ngit commit -qam 'Tidy up'\ngit push\ngh run watch", out: "X main Build firmware · 7000014\n…\n✓ Install the ARM cross compiler\nX Build for the board\n- Check they are ARM programs\n- Run the tests\n- Run actions/upload-artifact@v4\n\nBuild for the board\n  + make CROSS_COMPILE=aarch64-linux-gnu-\n  led.c:29:28: error: expected ';' before 'gpiod_chip_close'\n  make: *** [Makefile:13: led] Error 1\n  Error: Process completed with exit code 2.\n\nX Run failed", note: "A missing semicolon in led.c. The build step fails, the later steps are skipped (-), and the log shows the exact compiler error. Fix it, commit, push, and the next run goes green." },
+        ],
+      },
+    ],
+    quickRef: [
+      ["Command", "What it does"],
+      ["git init", "make this folder a repository"],
+      ["git config --global user.name/user.email", "who you are (once per computer)"],
+      ["git status / git status -s", "what changed (long / short)"],
+      ["git add FILE / git add .", "stage changes for the next commit"],
+      ["git commit -m \"msg\"", "save a snapshot (-am: also stage tracked files)"],
+      ["git log --oneline", "history, one line per commit"],
+      ["git diff / git diff --staged", "line changes not yet staged / staged"],
+      ["git restore FILE", "throw away changes to a file"],
+      ["git switch -c NAME", "make a branch and switch to it"],
+      ["git merge NAME", "bring a branch's commits into this one"],
+      ["git remote add origin URL", "connect to GitHub (once)"],
+      ["git push -u origin main", "send commits (later just git push)"],
+      [".github/workflows/ci.yml", "the CI recipe GitHub runs on every push"],
+      ["gh run watch / gh run list", "follow the CI run / list runs"],
+    ],
+    troubleshoot: [
+      { error: "fatal: not a git repository", why: "You're in a folder that isn't (inside) a repository.", fix: "cd into the project, or run git init there." },
+      { error: "Author identity unknown … Please tell me who you are", why: "git doesn't know your name and email yet.", fix: "git config --global user.name \"Your Name\" and git config --global user.email you@example.com." },
+      { error: "nothing added to commit but untracked files present", why: "New files aren't tracked until you add them; commit -a only covers tracked files.", fix: "git add the files (or add them to .gitignore if they're build outputs)." },
+      { error: "fatal: No configured push destination", why: "The repository has no remote yet.", fix: "git remote add origin URL, then git push -u origin main." },
+      { error: "The current branch … has no upstream branch", why: "First push of this branch: git doesn't know where it goes.", fix: "git push -u origin BRANCH (once)." },
+      { error: "Your local changes … would be overwritten by checkout", why: "You have uncommitted changes and the other branch changes the same files.", fix: "Commit them first (or git stash on a real git)." },
+      { error: "CI: Error: Process completed with exit code 2", why: "A command in that step failed. The lines above it say which and why.", fix: "Read the step's log (gh run view --log), fix it locally, run the same command on your PC, push again." },
+    ],
+    tasks: [
+      { text: "Make ~/project a repository and tell git your name and email.", hint: "git init   then   git config --global user.name 'Learner'   then   git config --global user.email learner@example.com", done: (sh) => !!repoAt(sh.sys, "/home/learner/project") && ran(sh, /^git\s+config\s+--global\s+user\.email\s+\S/) },
+      { text: "Build the programs, ignore them with a .gitignore, and commit everything else.", hint: "make CROSS_COMPILE=aarch64-linux-gnu-   then   printf 'hello\\nled\\nhello_test\\n' > .gitignore   then   git add .   then   git commit -m 'First version'", done: (sh) => committed(sh.sys, "/home/learner/project", "main", ".gitignore") !== null && committed(sh.sys, "/home/learner/project", "main", "led") === null },
+      { text: "On a new branch blink-5, set BLINKS to 5 in led.c and commit it. Then merge it into main.", hint: "git switch -c blink-5   then   sed -i 's/#define BLINKS   3/#define BLINKS   5/' led.c   then   git commit -am 'Blink 5 times'   then   git switch main   then   git merge blink-5", done: (sh) => /#define\s+BLINKS\s+5/.test(committed(sh.sys, "/home/learner/project", "main", "led.c") ?? "") },
+      {
+        text: "Write test.sh (the test CI will run), make it executable and run it: it should print PASS.",
+        hint: "nano test.sh   then   chmod +x test.sh   then   ./test.sh",
+        code: "#!/bin/bash\n# Quick checks that run on every push.\ngcc -o hello_test hello.c\nout=$(./hello_test)\nif [[ \"$out\" == *\"Hello from C\"* ]]; then\n  echo \"PASS: hello prints its greeting\"\nelse\n  echo \"FAIL: hello printed: $out\"\n  exit 1\nfi\n",
+        done: (sh) => runs(sh, /^\.\/test\.sh/).some((e) => e.status === 0 && /PASS/.test(e.out)),
+      },
+      {
+        text: "Write the CI workflow, commit both files, connect GitHub and push.",
+        hint: "mkdir -p .github/workflows   then   nano .github/workflows/ci.yml   then   git add .   then   git commit -m 'Add CI'   then   git remote add origin git@github.com:learner/blink.git   then   git push -u origin main",
+        code: "name: Build firmware\non: [push]\n\njobs:\n  build:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@v4\n\n      - name: Install the ARM cross compiler\n        run: sudo apt-get install -y gcc-aarch64-linux-gnu\n\n      - name: Build for the board\n        run: make CROSS_COMPILE=aarch64-linux-gnu-\n\n      - name: Check they are ARM programs\n        run: file hello led\n\n      - name: Run the tests\n        run: ./test.sh\n\n      - uses: actions/upload-artifact@v4\n        with:\n          name: firmware\n          path: |\n            hello\n            led\n",
+        done: (sh) => (repoAt(sh.sys, "/home/learner/project")?.runs.length ?? 0) > 0,
+      },
+      { text: "Watch the CI run until it passes.", hint: "gh run watch", done: (sh) => runs(sh, /^gh\s+run\s+(watch|view)/).some((e) => e.status === 0) },
+      { text: "Break the build on purpose (remove a ; in led.c), push, and see CI fail. Then fix it and push again.", hint: "sed -i 's/gpiod_line_release(led);/gpiod_line_release(led)/' led.c   then   git commit -am 'Break the build'   then   git push   then   gh run watch   then   sed -i 's/gpiod_line_release(led)$/gpiod_line_release(led);/' led.c   then   git commit -am 'Fix the build'   then   git push   then   gh run watch", done: (sh) => { const r = repoAt(sh.sys, "/home/learner/project")?.runs ?? []; const k = r.findIndex((x) => x.status === "failure"); return k >= 0 && r.slice(k + 1).some((x) => x.status === "success"); } },
+    ],
+    mistakes: [
+      "Committing build outputs (binaries, .o files, build/ folders). Add them to .gitignore before the first commit.",
+      "Vague commit messages like \"fix\" or \"update\". Say what changed and why; future you will search for it.",
+      "Huge commits mixing many changes. Small commits are easier to review and to undo.",
+      "Working directly on main in a team. Use a branch and a pull request so CI and a reviewer check it first.",
+      "Tabs in YAML. GitHub rejects the workflow; use spaces.",
+      "Fixing CI by retrying until it passes. A flaky test is a bug: find out why it fails sometimes.",
+    ],
+    interview: [
+      { q: "What does your CI do for an embedded project?", a: "On every push and pull request: install the cross toolchain (or use a Docker image with it), build the firmware for every target, run unit tests on the host, run static analysis (warnings as errors, cppcheck or clang-tidy), check the binary size, and upload the build as an artifact. On main or a tag it publishes a release. A hardware-in-the-loop stage flashes a test board and runs smoke tests over UART or the network." },
+      { q: "What is the difference between git merge and git rebase?", a: "Both bring changes from one branch into another. merge keeps history as it happened and adds a merge commit (or fast-forwards). rebase replays your commits on top of the other branch, giving a straight line but rewriting those commits, so don't rebase commits others already have." },
+      { q: "How do you test firmware without hardware?", a: "Separate hardware access behind a small interface (a HAL), so the logic can be compiled for the PC and unit-tested there with fake drivers. Use QEMU or a simulator for integration tests. Keep a smaller set of tests for real hardware (HIL)." },
+      { q: "What is a git commit, technically?", a: "A snapshot of the whole project tree, identified by a hash of its contents, plus the author, the date, the message and a pointer to its parent commit(s). A branch is just a movable name pointing at a commit." },
     ],
   },
 ];

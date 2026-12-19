@@ -4,6 +4,7 @@
 import { LinuxSystem, modeString, type FileNode, type Proc } from "./system";
 import { decodeElf, describeElf, DEV_COMMANDS, runProgram } from "./devtools";
 import { NET_COMMANDS, NET_HELP } from "./netcmds";
+import { GIT_COMMANDS } from "./git";
 import { arith, Flow, Incomplete, parse, ScriptSyntaxError, testCmd, type Node } from "./script";
 
 export interface IO {
@@ -269,11 +270,18 @@ export class Shell {
 
   constructor(sys = new LinuxSystem()) {
     this.sys = sys;
-    this.commands = { ...COMMANDS, ...DEV_COMMANDS, ...NET_COMMANDS };
+    this.commands = { ...COMMANDS, ...DEV_COMMANDS, ...NET_COMMANDS, ...GIT_COMMANDS };
   }
 
   private boardShell: Shell | null = null;
   /** The board this PC can reach over the network (scp, ssh). Made the first time it is needed. */
+  /** A fresh machine for a CI run (GitHub's runner): a clean x86 PC with the cross compiler. */
+  newRunner(): Shell {
+    const s = new Shell(new LinuxSystem("pc"));
+    s.sys.hostname = "fv-az512-77";
+    return s;
+  }
+
   get board(): Shell {
     if (!this.boardShell) {
       this.boardShell = new Shell(new LinuxSystem("board", this.sys.net));
@@ -394,7 +402,7 @@ export class Shell {
         arms: for (const arm of n.arms) {
           for (const p of arm.pats) {
             const pat = (tokenize(await this.substitute(p, io), this.sys.env, this.sys.lastStatus) ?? [""]).join(" ");
-            const re = new RegExp("^" + pat.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
+            const re = new RegExp("^" + pat.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, "[\\s\\S]*").replace(/\?/g, "[\\s\\S]") + "$");
             if (re.test(word)) { st = await this.execNodes(arm.body, io); break arms; }
           }
         }
@@ -495,7 +503,13 @@ export class Shell {
         const saved = this.sys.lastStatus;
         await this.execNodes(parse(inner), { out: (t) => { buf += t; }, err: io.err, cancelled: io.cancelled, piped: true });
         this.sys.lastStatus = saved;
-        out += buf.replace(/\n+$/, "");
+        // The output is data, not shell syntax: quotes, $ and ; in it must stay plain characters.
+        const text = buf.replace(/\n+$/, "");
+        const dq = text.replace(/(["\\$`])/g, "\\$1");
+        // In NAME=$(...) bash keeps the output as one value, spaces and newlines included.
+        if (q === '"') out += dq;
+        else if (/(^|[\s;&|])[A-Za-z_]\w*(\[[^\]]*\])?\+?=[^\s]*$/.test(out)) out += `"${dq}"`;
+        else out += text.replace(/(["'\\$`|&;<>(){}])/g, "\\$1");
         i = j; continue;
       }
       out += c;
@@ -788,6 +802,8 @@ const lines = (t: string) => (t.endsWith("\n") ? t.slice(0, -1) : t).split("\n")
 const fmtDate = (d: Date) => d.toLocaleString("en-GB", { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).replace(",", "");
 
 const MAN: Record<string, string> = {
+  git: "version control: git status, add, commit -m, log --oneline, diff, switch -c, merge, push",
+  gh: "GitHub CLI: gh run list, gh run watch (CI results)",
   sed: "edit text: sed 's/old/new/g' file (-i changes the file)",
   pwd: "print the folder you are in", ls: "list files (-l long, -a hidden)", cd: "change folder (cd .., cd ~, cd /path)",
   cat: "print a file", echo: "print text (echo hi > file writes it)", mkdir: "make a folder (-p makes parents)", touch: "make an empty file",
@@ -910,7 +926,23 @@ const COMMANDS: Record<string, Cmd> = {
     const re = (src: string, flags: string) => new RegExp(src.replace(/\\\(|\\\)|\\\{|\\\}|\(|\)|\{|\}|\\\||\|/g, (m) => (m.length === 2 ? m[1] : "\\" + m)).replace(/\\\+/g, "+").replace(/\\\?/g, "?"), flags);
     type Op = { addr?: { line?: number; last?: boolean; re?: RegExp }; cmd: string; s?: { re: RegExp; rep: string; print: boolean } };
     const ops: Op[] = [];
-    for (const sc of scripts.join(";").split(/;(?![^/]*\/[^/]*$)/)) {
+    const pieces: string[] = [];
+    for (const script of scripts) {
+      let cur = "";
+      for (let k = 0; k < script.length; k++) {
+        const ch = script[k];
+        // An s command: copy s, the delimiter and both parts whole, so ; inside them is kept.
+        if (ch === "s" && !cur.trim().replace(/^(\d+|\$|\/(?:[^/\\]|\\.)*\/)\s*/, "") && script[k + 1] && !/[\w\s;]/.test(script[k + 1])) {
+          const dl = script[k + 1]; let seen = 0; cur += ch + dl; k += 2;
+          for (; k < script.length && seen < 2; k++) { if (script[k] === "\\") { cur += script[k] + (script[k + 1] ?? ""); k++; continue; } if (script[k] === dl) seen++; cur += script[k]; }
+          k--; continue;
+        }
+        if (ch === ";") { pieces.push(cur); cur = ""; continue; }
+        cur += ch;
+      }
+      pieces.push(cur);
+    }
+    for (const sc of pieces) {
       let t = sc.trim(); if (!t) continue;
       const op: Op = { cmd: "" };
       let m: RegExpExecArray | null;
@@ -1389,7 +1421,7 @@ const COMMANDS: Record<string, Cmd> = {
   "[[": async (a, i, io, sh) => {
     if (a[a.length - 1] !== "]]") { io.err("[[: missing `]]'\n"); return 2; }
     const inner = a.slice(0, -1);
-    const pat = (x: string, y: string) => new RegExp("^" + y.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$").test(x);
+    const pat = (x: string, y: string) => new RegExp("^" + y.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, "[\\s\\S]*").replace(/\?/g, "[\\s\\S]") + "$").test(x);
     const one = async (w: string[]): Promise<number> => {
       if (w[0] === "!") return (await one(w.slice(1))) === 0 ? 1 : 0;
       if (w.length === 3 && (w[1] === "==" || w[1] === "=" || w[1] === "!=") && /[*?]/.test(w[2])) return pat(w[0], w[2]) === (w[1] !== "!=") ? 0 : 1;
