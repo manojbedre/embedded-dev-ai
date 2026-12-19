@@ -118,7 +118,7 @@ export function LinuxLessonView({ slug }: { slug: string }) {
   const tryExample = (ex: { file?: { name: string; text: string }; cmd: string }) => {
     if (ex.file) shell.sys.writeNew(`${shell.sys.cwd}/${ex.file.name}`, ex.file.text, 0o755, shell.sys.user);
     setView("practice");
-    setPending(ex.cmd.split("\n")[0]);
+    setPending(ex.cmd);
   };
   useEffect(() => {
     if (view !== "practice" || pending === null) return;

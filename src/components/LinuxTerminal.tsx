@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import type { Shell } from "@/linux/shell";
+import { commandGroups, type Shell } from "@/linux/shell";
 
 type Chunk = { text: string; kind: "out" | "err" | "cmd" };
 
@@ -40,8 +40,13 @@ export function LinuxTerminal({ shell, onRan, typeRef }: {
   const screen = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (typeRef) typeRef.current = (cmd) => { setLine(cmd); input.current?.focus(); };
-  }, [typeRef]);
+    if (typeRef) typeRef.current = (cmd) => {
+      const groups = commandGroups(shell, cmd);
+      queued.current = groups.slice(1);
+      setLine(groups[0] ?? "");
+      input.current?.focus();
+    };
+  }, [typeRef, shell]);
 
   useEffect(() => {
     const el = screen.current;
@@ -57,6 +62,8 @@ export function LinuxTerminal({ shell, onRan, typeRef }: {
     });
   };
 
+  /** The rest of an example the user asked us to type: each Enter fills in the next command. */
+  const queued = useRef<string[]>([]);
   const submit = async () => {
     if (busy) return;
     const typed = line;
@@ -82,6 +89,8 @@ export function LinuxTerminal({ shell, onRan, typeRef }: {
     setBusy(false);
     setPrompt(shell.prompt());
     onRan?.();
+    const next = queued.current.shift();
+    if (next !== undefined) setLine(next);
     setTimeout(() => input.current?.focus(), 0);
   };
 
@@ -91,7 +100,7 @@ export function LinuxTerminal({ shell, onRan, typeRef }: {
     else if (e.key === "c" && e.ctrlKey) {
       e.preventDefault();
       if (busy) { cancel.current = true; add("^C\n", "err"); }
-      else { add((more ? "> " : prompt) + line + "^C\n", "cmd"); setLine(""); pending.current = []; setMore(false); }
+      else { add((more ? "> " : prompt) + line + "^C\n", "cmd"); setLine(""); pending.current = []; queued.current = []; setMore(false); }
     } else if (e.key === "l" && e.ctrlKey) { e.preventDefault(); setChunks([]); }
     else if (e.key === "ArrowUp") {
       e.preventDefault();

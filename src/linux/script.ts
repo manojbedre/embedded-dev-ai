@@ -4,7 +4,8 @@
 export type Node =
   | { k: "cmd"; line: string }
   | { k: "if"; arms: { cond: Node[]; body: Node[] }[]; els: Node[] | null }
-  | { k: "loop"; until: boolean; cond: Node[]; body: Node[] }
+  | { k: "loop"; until: boolean; cond: Node[]; body: Node[]; input?: { file?: string; cmd?: string } }
+  | { k: "cfor"; init: string; cond: string; step: string; body: Node[] }
   | { k: "for"; v: string; items: string; body: Node[] }
   | { k: "func"; name: string; body: Node[] };
 
@@ -38,8 +39,7 @@ export function statements(text: string): string[] {
       if (q) { cur += c; if (c === "\\" && q === '"') { cur += raw[++i] ?? ""; continue; } if (c === q) q = null; continue; }
       if (c === "'" || c === '"' || c === "`") { q = c; cur += c; continue; }
       if (c === "#" && (i === 0 || /\s/.test(raw[i - 1])) && depth === 0) break;
-      if (c === "$" && raw[i + 1] === "(") { depth++; cur += "$("; i++; continue; }
-      if (c === "(" && depth > 0) { depth++; cur += c; continue; }
+      if (c === "(") { depth++; cur += c; continue; }
       if (c === ")" && depth > 0) { depth--; cur += c; continue; }
       if (c === ";" && depth === 0) {
         if (raw[i + 1] === ";") { cur += ";;"; i++; continue; }
@@ -82,16 +82,32 @@ export function parse(text: string): Node[] {
           if (kw === "else") { i++; const els = list(["fi"]); if (i >= st.length) throw new Incomplete(); i++; nodes.push({ k: "if", arms, els }); break; }
           i++; nodes.push({ k: "if", arms, els: null }); break;
         }
-      } else if (w === "while" || w === "until") {
-        const condText = s.slice(w.length).trim();
+      } else if (w === "while" || w === "until" || /\|\s*(while|until)\s/.test(s.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, '""'))) {
+        // cmd | while read line; do ... done  feeds cmd's output to the loop
+        const piped = w !== "while" && w !== "until" ? /^(.*)\|\s*(while|until)\s+(.*)$/.exec(s) : null;
+        const kw = piped ? piped[2] : w;
+        const condText = piped ? piped[3].trim() : s.slice(w.length).trim();
         const cond = condText ? parse(condText) : list(["do"]);
         if (i >= st.length) throw new Incomplete();
-        if (st[i] !== "do") throw new ScriptSyntaxError(`syntax error: expected \`do' after the ${w} condition`);
+        if (st[i] !== "do") throw new ScriptSyntaxError(`syntax error: expected \`do' after the ${kw} condition`);
+        i++;
+        const body = list(["done"]);
+        if (i >= st.length) throw new Incomplete();
+        const redir = /^done\s*<\s*(\S+)\s*$/.exec(st[i]);
+        i++;
+        const input = piped ? { cmd: piped[1].trim() } : redir ? { file: redir[1] } : undefined;
+        nodes.push({ k: "loop", until: kw === "until", cond, body, ...(input ? { input } : {}) });
+      } else if (/^for\s*\(\(/.test(s)) {
+        const m = /^for\s*\(\((.*)\)\)\s*$/.exec(s);
+        const parts = m ? m[1].split(";") : [];
+        if (!m || parts.length !== 3) throw new ScriptSyntaxError("syntax error: write it as  for ((i=0; i<5; i++))");
+        if (i >= st.length) throw new Incomplete();
+        if (st[i] !== "do") throw new ScriptSyntaxError("syntax error: expected `do' after the for line");
         i++;
         const body = list(["done"]);
         if (i >= st.length) throw new Incomplete();
         i++;
-        nodes.push({ k: "loop", until: w === "until", cond, body });
+        nodes.push({ k: "cfor", init: parts[0].trim(), cond: parts[1].trim(), step: parts[2].trim(), body });
       } else if (w === "for") {
         const m = /^for\s+([A-Za-z_]\w*)(?:\s+in\s+(.*))?$/.exec(s);
         if (!m) throw new ScriptSyntaxError("syntax error: write it as  for NAME in item1 item2 ...");

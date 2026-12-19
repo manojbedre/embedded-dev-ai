@@ -13,7 +13,8 @@ describe("worked examples", () => {
         let out = "";
         const io = { out: (t: string) => { out += t; }, err: (t: string) => { out += t; }, cancelled: () => false };
         if (ex.file) sh.sys.writeNew(`${sh.sys.cwd}/${ex.file.name}`, ex.file.text, 0o755, "learner");
-        for (const line of ex.cmd.split("\n")) await sh.run(line, io);
+        let buf: string[] = [];
+        for (const line of ex.cmd.split("\n")) { buf.push(line); const c = buf.join("\n"); if (sh.needsMore(c)) continue; buf = []; await sh.run(c, io); }
         expect(out.trimEnd()).toBe(ex.out.trimEnd());
       }, 20000);
     }));

@@ -10,12 +10,132 @@ export interface IO {
   err: (text: string) => void;
   /** True once the learner pressed Ctrl+C. */
   cancelled: () => boolean;
+  /** Output goes to a pipe, a file or $( ), not the screen: ls then lists one name per line, like real ls. */
+  piped?: boolean;
 }
 
 type Result = number; // exit status
 type Cmd = (args: string[], stdin: string, io: IO, sh: Shell) => Promise<Result> | Result;
 
 const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+
+/** Expand braces: {1..5} -> 1 2 3 4 5, {a,b}.txt -> a.txt b.txt, file{1..3} -> file1 file2 file3. */
+export function expandBraces(word: string): string[] {
+  const m = /^(.*?)(?<!\$)\{([^{}]*)\}(.*)$/s.exec(word);
+  if (!m) return [word];
+  const [, pre, body, post] = m;
+  let items: string[] | null = null;
+  const r = /^(-?\d+)\.\.(-?\d+)(?:\.\.(-?\d+))?$/.exec(body);
+  const rc = /^([a-zA-Z])\.\.([a-zA-Z])$/.exec(body);
+  if (r) {
+    const a = Number(r[1]), b = Number(r[2]), st = Math.abs(Number(r[3] ?? 1)) || 1;
+    const w = r[1].length > 1 && r[1].startsWith("0") ? r[1].length : 0;
+    items = [];
+    for (let v = a; a <= b ? v <= b : v >= b; v += a <= b ? st : -st) { items.push(w ? String(v).padStart(w, "0") : String(v)); if (items.length > 10000) break; }
+  } else if (rc) {
+    const a = rc[1].charCodeAt(0), b = rc[2].charCodeAt(0); items = [];
+    for (let v = a; a <= b ? v <= b : v >= b; v += a <= b ? 1 : -1) items.push(String.fromCharCode(v));
+  } else if (body.includes(",")) items = body.split(",");
+  if (!items) return [word];
+  return items.flatMap((it) => expandBraces(pre + it + post));
+}
+
+const globRe = (p: string, anchorStart: boolean, anchorEnd: boolean, greedy: boolean) =>
+  new RegExp((anchorStart ? "^" : "") + p.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, greedy ? ".*" : ".*?").replace(/\?/g, ".") + (anchorEnd ? "$" : ""));
+
+/** ${...}: arrays, defaults, length, case changes, trimming, replacing and slicing. */
+export function braceVar(inner: string, env: Record<string, string>): string {
+  const count = (n: string) => Number(env[`${n}[#]`] ?? (env[n] !== undefined ? 1 : 0));
+  const elems = (n: string) => env[`${n}[#]`] !== undefined ? Array.from({ length: count(n) }, (_, i) => env[`${n}[${i}]`] ?? "") : env[n] !== undefined ? [env[n]] : [];
+  let m: RegExpExecArray | null;
+  if ((m = /^#(\w+)\[[@*]\]$/.exec(inner))) return String(elems(m[1]).length);
+  if ((m = /^!(\w+)\[[@*]\]$/.exec(inner))) return elems(m[1]).map((_, i) => i).join(" ");
+  if ((m = /^(\w+)\[[@*]\]$/.exec(inner))) return elems(m[1]).join(" ");
+  if ((m = /^(#?)(\w+)\[([^\]]+)\]$/.exec(inner))) {
+    const ix = /^\d+$/.test(m[3]) ? Number(m[3]) : /^\w+$/.test(m[3]) ? Number(env[m[3]] ?? 0) : arith(m[3], env);
+    const v = elems(m[2])[ix < 0 ? elems(m[2]).length + ix : ix] ?? "";
+    return m[1] ? String(v.length) : v;
+  }
+  if ((m = /^#(\w+)$/.exec(inner))) return String((env[m[1]] ?? "").length);
+  if ((m = /^(\w+)(:?)([-=+?])(.*)$/.exec(inner))) {
+    const v = env[m[1]]; const set = m[2] ? !!v : v !== undefined;
+    if (m[3] === "-") return set ? v! : m[4];
+    if (m[3] === "=") { if (!set) env[m[1]] = m[4]; return env[m[1]]; }
+    if (m[3] === "+") return set ? m[4] : "";
+    return set ? v! : "";
+  }
+  if ((m = /^(\w+)(\^\^|,,|\^|,)$/.exec(inner))) {
+    const v = env[m[1]] ?? "";
+    return m[2] === "^^" ? v.toUpperCase() : m[2] === ",," ? v.toLowerCase() : m[2] === "^" ? v.charAt(0).toUpperCase() + v.slice(1) : v.charAt(0).toLowerCase() + v.slice(1);
+  }
+  if ((m = /^(\w+)(##?|%%?)(.+)$/.exec(inner))) {
+    const v = env[m[1]] ?? "", op = m[2], pat = m[3];
+    if (op[0] === "#") { const re = globRe(pat, true, false, op === "##"); const x = re.exec(v); return x ? v.slice(x[0].length) : v; }
+    for (let k = op === "%%" ? 0 : v.length; op === "%%" ? k <= v.length : k >= 0; k += op === "%%" ? 1 : -1) if (globRe(pat, true, true, true).test(v.slice(k))) return v.slice(0, k);
+    return v;
+  }
+  if ((m = /^(\w+)\/(\/?)([^/]*)\/?(.*)$/.exec(inner))) {
+    const v = env[m[1]] ?? ""; const re = globRe(m[3], false, false, true);
+    return m[2] ? v.split(re).join(m[4]) : v.replace(re, m[4]);
+  }
+  if ((m = /^(\w+):\s*(-?\d+)(?::(\d+))?$/.exec(inner))) {
+    const v = env[m[1]] ?? ""; const off = Number(m[2]) < 0 ? Math.max(0, v.length + Number(m[2])) : Number(m[2]);
+    return m[3] !== undefined ? v.substr(off, Number(m[3])) : v.slice(off);
+  }
+  return env[inner] ?? "";
+}
+
+/** printf FORMAT ARGS: %s %d %i %f %.2f %x %X %o %c %e %5d %-8s %05d %%, and \n \t escapes; the format repeats for extra arguments. */
+export function printfFormat(fmt: string, args: string[]): string {
+  const esc = (t: string) => t.replace(/\\(n|t|r|\\|a|e|0)/g, (_m, c) => ({ n: "\n", t: "\t", r: "\r", "\\": "\\", a: "", e: "\u001b", 0: "" } as Record<string, string>)[c]);
+  let out = "", i = 0;
+  do {
+    let used = 0;
+    out += esc(fmt).replace(/%([-+ 0#]*)(\d+)?(?:\.(\d+))?([sdifxXocebg%])/g, (_m, fl: string, w?: string, pr?: string, t?: string) => {
+      if (t === "%") return "%";
+      const a = args[i++] ?? ""; used++;
+      let v: string;
+      const num = () => { const n = Number(a); return Number.isFinite(n) ? n : (/^'/.test(a) ? a.charCodeAt(1) : 0); };
+      if (t === "s") v = pr !== undefined ? a.slice(0, Number(pr)) : a;
+      else if (t === "c") v = a.charAt(0);
+      else if (t === "d" || t === "i") v = String(Math.trunc(num()));
+      else if (t === "f") v = num().toFixed(pr !== undefined ? Number(pr) : 6);
+      else if (t === "e") v = num().toExponential(pr !== undefined ? Number(pr) : 6).replace(/e([+-])(\d)$/, "e$10$2");
+      else if (t === "g") v = String(Number(num().toPrecision(pr !== undefined ? Number(pr) || 1 : 6)));
+      else if (t === "x") v = (Math.trunc(num()) >>> 0).toString(16);
+      else if (t === "X") v = (Math.trunc(num()) >>> 0).toString(16).toUpperCase();
+      else v = (Math.trunc(num()) >>> 0).toString(8);
+      if (fl.includes("+") && /[dif]/.test(t!) && num() >= 0) v = "+" + v;
+      const width = Number(w ?? 0);
+      if (v.length < width) {
+        if (fl.includes("-")) v = v.padEnd(width);
+        else if (fl.includes("0") && t !== "s") { const neg = v.startsWith("-") || v.startsWith("+"); v = neg ? v[0] + v.slice(1).padStart(width - 1, "0") : v.padStart(width, "0"); }
+        else v = v.padStart(width);
+      }
+      return v;
+    });
+    if (!used) break;
+  } while (i < args.length);
+  return out;
+}
+
+/** Arithmetic statements for (( )) and for ((;;)): i++, i--, ++i, x+=2, x=y*3, comma lists. Returns the last value. */
+export function arithStmt(expr: string, env: Record<string, string>): number {
+  let last = 0;
+  for (const part of expr.split(",").map((x) => x.trim()).filter(Boolean)) {
+    let m: RegExpExecArray | null;
+    if ((m = /^(\w+)\s*(\+\+|--)$/.exec(part))) { last = Number(env[m[1]] ?? 0); env[m[1]] = String(last + (m[2] === "++" ? 1 : -1)); continue; }
+    if ((m = /^(\+\+|--)\s*(\w+)$/.exec(part))) { last = Number(env[m[2]] ?? 0) + (m[1] === "++" ? 1 : -1); env[m[2]] = String(last); continue; }
+    if ((m = /^(\w+)\s*([-+*/%]?)=(?!=)\s*(.+)$/.exec(part))) {
+      const r = arith(m[3], env), cur = Number(env[m[1]] ?? 0);
+      last = m[2] === "+" ? cur + r : m[2] === "-" ? cur - r : m[2] === "*" ? cur * r : m[2] === "/" ? Math.trunc(cur / r) : m[2] === "%" ? cur % r : r;
+      env[m[1]] = String(last); continue;
+    }
+    last = arith(part, env);
+  }
+  return last;
+}
 
 /** Spot the usual beginner slips in if/while lines and say exactly what to change. */
 export function lintLine(line: string): string | null {
@@ -66,10 +186,7 @@ export function tokenize(line: string, env: Record<string, string>, status: numb
     if (/[0-9#@*]/.test(s[j + 1] ?? "")) return [env[s[j + 1] === "*" ? "@" : s[j + 1]] ?? "", j + 2];
     if (s[j + 1] === "{") {
       const e = s.indexOf("}", j); const inner = s.slice(j + 2, e);
-      const d = inner.indexOf(":-");
-      if (d > 0) { const v = env[inner.slice(0, d)]; return [v ? v : inner.slice(d + 2), e + 1]; }
-      if (inner.startsWith("#")) return [String((env[inner.slice(1)] ?? "").length), e + 1];
-      return [env[inner] ?? "", e + 1];
+      return [braceVar(inner, env), e + 1];
     }
     const m = /^[A-Za-z_][A-Za-z0-9_]*/.exec(s.slice(j + 1));
     if (!m) return ["$", j + 1];
@@ -79,9 +196,17 @@ export function tokenize(line: string, env: Record<string, string>, status: numb
     const c = line[i];
     if (c === "'") { const e = line.indexOf("'", i + 1); if (e < 0) return null; cur += line.slice(i + 1, e); has = true; i = e + 1; continue; }
     if (c === '"') {
+      // "${arr[@]}" gives one word per element
+      const am = /^"\$\{(\w+)\[@\]\}"/.exec(line.slice(i));
+      if (am && !has) {
+        const n = Number(env[`${am[1]}[#]`] ?? 0);
+        for (let k = 0; k < n; k++) out.push(env[`${am[1]}[${k}]`] ?? "");
+        i += am[0].length; continue;
+      }
       let j = i + 1; has = true;
       while (j < line.length && line[j] !== '"') {
-        if (line[j] === "\\" && j + 1 < line.length) { cur += line[j + 1]; j += 2; continue; }
+        // Inside double quotes a backslash only escapes $ ` " and \ (so "\n" stays \n for printf and echo -e)
+        if (line[j] === "\\" && j + 1 < line.length) { cur += "$`\"\\".includes(line[j + 1]) ? line[j + 1] : "\\" + line[j + 1]; j += 2; continue; }
         if (line[j] === "$") { const [v, n] = expand(line, j); cur += v; j = n; continue; }
         cur += line[j]; j++;
       }
@@ -89,7 +214,17 @@ export function tokenize(line: string, env: Record<string, string>, status: numb
       i = j + 1; continue;
     }
     if (c === "\\" && i + 1 < line.length) { cur += line[i + 1]; has = true; i += 2; continue; }
-    if (c === "$") { const [v, n] = expand(line, i); cur += v; has = true; i = n; continue; }
+    if (c === "$") {
+      const [v, n] = expand(line, i); i = n;
+      // Unquoted expansions split into words at spaces, as in bash: for w in $list
+      const parts = v.split(/[ \t\n]+/);
+      if (parts.length === 1) { cur += v; if (v !== "") has = true; continue; }
+      parts.forEach((pt, k) => {
+        if (k > 0) { if (has) out.push(cur); cur = ""; has = false; }
+        if (pt) { cur += pt; has = true; }
+      });
+      continue;
+    }
     if (c === " " || c === "\t" || c === "\n") { if (has) { out.push(cur); cur = ""; has = false; } i++; continue; }
     if (c === "2" && !has && line[i + 1] === ">") {
       if (line.startsWith("2>&1", i)) { out.push("\u00002>&1"); i += 4; continue; }
@@ -124,6 +259,8 @@ export class Shell {
   events = new Set<string>();
   /** Shell functions the learner defined: name() { ... } */
   functions = new Map<string, Node[]>();
+  /** Lines waiting for read, while a loop is fed from a file or a pipe. */
+  stdinLines: string[] | null = null;
   /** How deep we are inside scripts and functions (0 = typing at the prompt). */
   depth = 0;
   /** Opens the page's text editor for nano; resolves with the new text, or null if closed without saving. */
@@ -168,7 +305,7 @@ export class Shell {
       if (t) this.log.push({ line: `[board] ${t}`, status: st, out: seen });
       return st;
     }
-    const flat = line.trim().split("\n").map((l) => l.trim()).filter(Boolean).join(" ; ").replace(/\s;\s(then|do|else|fi|done|\})\b/g, "; $1").replace(/\b(then|do|else|\{) ;/g, "$1");
+    const flat = flattenCommand(line);
     if (line.trim()) this.sys.history.push(line.includes("\n") ? flat : line);
     let status: number;
     let seen = "";
@@ -208,6 +345,34 @@ export class Shell {
         }
         if (!hit && n.els) st = await this.execNodes(n.els, io);
         else if (!hit) st = 0;
+      } else if (n.k === "cfor") {
+        st = 0;
+        try { if (n.init) arithStmt(n.init, this.sys.env); } catch (e) { io.err(`bash: for: ${(e as Error).message}\n`); return 1; }
+        for (let count = 0; ; count++) {
+          if (io.cancelled()) throw new Flow("exit", 130);
+          if (count % 20 === 19) await sleepMs(0);
+          if (count > 20000) { io.err("bash: stopped a loop that ran 20000 times (is the condition ever false?)\n"); throw new Flow("exit", 1); }
+          if (n.cond && arithStmt(n.cond, this.sys.env) === 0) break;
+          try { st = await this.execNodes(n.body, io); } catch (e) {
+            if (e instanceof Flow && e.kind === "break") break;
+            if (!(e instanceof Flow && e.kind === "continue")) throw e;
+          }
+          if (n.step) arithStmt(n.step, this.sys.env);
+        }
+      } else if (n.k === "loop" && n.input) {
+        // Feed lines to read: from a file (done < file) or a command (cmd | while read)
+        let text = "";
+        if (n.input.file) {
+          const f = this.sys.find(this.sys.resolve(n.input.file));
+          if (!f || f.kind === "dir") { io.err(`bash: ${n.input.file}: No such file or directory\n`); st = 1; this.sys.lastStatus = st; continue; }
+          text = f.read ? f.read() : f.content;
+        } else {
+          await this.runCmd(n.input.cmd!, { ...io, out: (t) => { text += t; } });
+        }
+        const saved = this.stdinLines;
+        this.stdinLines = text.replace(/\n$/, "").split("\n").filter((l, k, a) => l !== "" || k < a.length - 1);
+        if (!text) this.stdinLines = [];
+        try { st = await this.execNodes([{ ...n, input: undefined }], io); } finally { this.stdinLines = saved; }
       } else if (n.k === "loop") {
         st = 0;
         for (let count = 0; ; count++) {
@@ -224,7 +389,7 @@ export class Shell {
         }
       } else if (n.k === "for") {
         st = 0;
-        const items = (tokenize(await this.substitute(n.items, io), this.sys.env, this.sys.lastStatus) ?? []).flatMap((x) => this.glob(x));
+        const items = (tokenize(await this.substitute(n.items, io), this.sys.env, this.sys.lastStatus) ?? []).flatMap((x) => expandBraces(x)).flatMap((x) => this.glob(x));
         const list = n.items === '"$@"' ? (this.sys.env["@"] ?? "").split(" ").filter(Boolean) : items;
         for (const it of list) {
           if (io.cancelled()) throw new Flow("exit", 130);
@@ -246,9 +411,29 @@ export class Shell {
     const ar = /^\s*(!\s+)?\(\((.*)\)\)\s*$/s.exec(line);
     if (ar) {
       let v: number;
-      try { v = arith(ar[2], this.sys.env); } catch (e) { io.err(`bash: ((: ${(e as Error).message}\n`); return 1; }
+      try { v = arithStmt(ar[2], this.sys.env); } catch (e) { io.err(`bash: ((: ${(e as Error).message}\n`); return 1; }
       const st = v !== 0 ? 0 : 1;
       return ar[1] ? 1 - st : st;
+    }
+    const arr = /^\s*([A-Za-z_]\w*)(\+?)=\((.*)\)\s*$/s.exec(line);
+    if (arr) {
+      const env = this.sys.env;
+      const items = (tokenize(await this.substitute(arr[3], io), env, this.sys.lastStatus) ?? []).flatMap((w) => expandBraces(w)).flatMap((w) => this.glob(w));
+      const start = arr[2] ? Number(env[`${arr[1]}[#]`] ?? 0) : 0;
+      if (!arr[2]) for (const k of Object.keys(env)) if (k.startsWith(arr[1] + "[")) delete env[k];
+      items.forEach((v, k) => { env[`${arr[1]}[${start + k}]`] = v; });
+      env[`${arr[1]}[#]`] = String(start + items.length);
+      env[arr[1]] = env[`${arr[1]}[0]`] ?? "";
+      return 0;
+    }
+    const el = /^\s*([A-Za-z_]\w*)\[([^\]]+)\]=(.*)$/.exec(line);
+    if (el) {
+      const env = this.sys.env;
+      const ix = /^\d+$/.test(el[2]) ? Number(el[2]) : arith(el[2], env);
+      env[`${el[1]}[${ix}]`] = (tokenize(await this.substitute(el[3], io), env, this.sys.lastStatus) ?? []).join(" ");
+      env[`${el[1]}[#]`] = String(Math.max(Number(env[`${el[1]}[#]`] ?? 0), ix + 1));
+      if (ix === 0) env[el[1]] = env[`${el[1]}[0]`];
+      return 0;
     }
     // Split on ; && || first, so $( ) in a later part sees what earlier parts did (cd dir && echo $(pwd)).
     const parts = splitTop(line);
@@ -297,7 +482,7 @@ export class Shell {
         }
         let buf = "";
         const saved = this.sys.lastStatus;
-        await this.execNodes(parse(inner), { out: (t) => { buf += t; }, err: io.err, cancelled: io.cancelled });
+        await this.execNodes(parse(inner), { out: (t) => { buf += t; }, err: io.err, cancelled: io.cancelled, piped: true });
         this.sys.lastStatus = saved;
         out += buf.replace(/\n+$/, "");
         i = j; continue;
@@ -361,7 +546,7 @@ export class Shell {
     for (let i = 0; i < stages.length; i++) {
       const last = i === stages.length - 1;
       let buf = "";
-      const stageIO: IO = last ? io : { out: (t) => { buf += t; }, err: io.err, cancelled: io.cancelled };
+      const stageIO: IO = last ? io : { out: (t) => { buf += t; }, err: io.err, cancelled: io.cancelled, piped: true };
       status = await this.simple(stages[i], input, stageIO);
       input = buf;
     }
@@ -403,7 +588,16 @@ export class Shell {
         errFile = f; if (op(t) === "&>") redirect = { file: f, append: false };
         i++; continue;
       }
-      words.push(...this.glob(t));
+      for (const b of isOp(t) ? [t] : expandBraces(t)) words.push(...this.glob(b));
+    }
+    // VAR=value cmd ...: the variable is set only while cmd runs
+    if (words.length > 1 && /^[A-Za-z_]\w*=/.test(words[0])) {
+      const pre: [string, string][] = [];
+      while (words.length > 1 && /^[A-Za-z_]\w*=/.test(words[0])) { const w = words.shift()!; pre.push([w.slice(0, w.indexOf("=")), w.slice(w.indexOf("=") + 1)]); }
+      const saved = pre.map(([k]) => [k, this.sys.env[k]] as const);
+      for (const [k, v] of pre) this.sys.env[k] = v;
+      try { return await this.simple(words, stdin, io); }
+      finally { for (const [k, v] of saved) { if (v === undefined) delete this.sys.env[k]; else this.sys.env[k] = v; } }
     }
     // VAR=value
     if (words.length === 1 && /^[A-Za-z_]\w*=/.test(words[0])) {
@@ -421,7 +615,7 @@ export class Shell {
     let captured = "", errText = "";
     const outFn = redirect ? (t: string) => { captured += t; } : io.out;
     const errFn = errFile ? (t: string) => { errText += t; } : errToOut ? outFn : io.err;
-    const runIO: IO = { out: outFn, err: errFn, cancelled: io.cancelled };
+    const runIO: IO = { out: outFn, err: errFn, cancelled: io.cancelled, piped: !!redirect || io.piped };
     const status = await this.exec(words, stdin, runIO);
     let st = status;
     if (redirect && this.sys.resolve(redirect.file) !== "/dev/null") {
@@ -632,7 +826,8 @@ const COMMANDS: Record<string, Cmd> = {
           const size = c.read ? 4096 : c.kind === "dir" ? 4096 : c.content.length;
           io.out(`${modeString(c)} 1 ${c.owner.padEnd(7)} ${(c.owner === "learner" ? "learner" : c.name.startsWith("gpio") ? "gpio" : "root").padEnd(7)} ${String(size).padStart(5)} ${fmtDate(c.mtime)} ${show(c)}${c.kind === "dir" ? "/" : ""}${c.link ? ` -> ${c.link}` : ""}\n`);
         }
-      } else if (items.length) io.out(items.map((c) => show(c) + (c.kind === "dir" ? "/" : (c.mode & 0o111) ? "*" : "")).join("  ") + "\n");
+      } else if (items.length && io.piped) io.out(items.map((c) => show(c) + "\n").join(""));
+      else if (items.length) io.out(items.map((c) => show(c) + (c.kind === "dir" ? "/" : (c.mode & 0o111) ? "*" : "")).join("  ") + "\n");
     }
     return st;
   },
@@ -664,7 +859,38 @@ const COMMANDS: Record<string, Cmd> = {
     if (e) text = text.replace(/\\n/g, "\n").replace(/\\t/g, "\t");
     io.out(text + (n ? "" : "\n")); return 0;
   },
-  printf: (args, _i, io) => { io.out((args[0] ?? "").replace(/\\n/g, "\n").replace(/%s/g, () => args.splice(1, 1)[0] ?? "")); return 0; },
+  printf: (args, _i, io, sh) => {
+    if (args[0] === "-v" && args[1]) { sh.sys.env[args[1]] = printfFormat(args[2] ?? "", args.slice(3)); return 0; }
+    io.out(printfFormat(args[0] ?? "", args.slice(1))); return 0;
+  },
+  cut: (args, stdin, io, sh) => {
+    let d = "\t", f: string | null = null, c: string | null = null; const files: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === "-d") d = args[++i] ?? d; else if (a.startsWith("-d")) d = a.slice(2);
+      else if (a === "-f") f = args[++i] ?? null; else if (a.startsWith("-f")) f = a.slice(2);
+      else if (a === "-c") c = args[++i] ?? null; else if (a.startsWith("-c")) c = a.slice(2);
+      else files.push(a);
+    }
+    if (!f && !c) { io.err("cut: you must specify a list of fields (-f) or characters (-c)\n"); return 1; }
+    const pick = (spec: string, n: number) => { const set = new Set<number>(); for (const r of spec.split(",")) { const [a, b] = r.split("-"); const lo = a ? Number(a) : 1, hi = r.includes("-") ? (b ? Number(b) : n) : lo; for (let k = lo; k <= hi; k++) set.add(k); } return [...set].sort((x, y) => x - y).filter((k) => k <= n); };
+    let text = stdin;
+    if (files.length) { const n = sh.sys.find(sh.sys.resolve(files[0])); if (!n) { io.err(`cut: ${files[0]}: No such file or directory\n`); return 1; } text = n.read ? n.read() : n.content; }
+    for (const line of text.replace(/\n$/, "").split("\n")) {
+      if (c) io.out(pick(c, line.length).map((k) => line[k - 1]).join("") + "\n");
+      else { const parts = line.split(d); io.out((parts.length === 1 ? line : pick(f!, parts.length).map((k) => parts[k - 1]).join(d)) + "\n"); }
+    }
+    return 0;
+  },
+  tr: (args, stdin, io) => {
+    const del = args[0] === "-d", sq = args[0] === "-s"; const rest = del || sq ? args.slice(1) : args;
+    const set = (x: string) => x.replace(/\[:upper:\]/g, "A-Z").replace(/\[:lower:\]/g, "a-z").replace(/\[:digit:\]/g, "0-9").replace(/\[:space:\]/g, " \t\n").replace(/(.)-(.)/g, (_m, a: string, b: string) => { let o = ""; for (let k = a.charCodeAt(0); k <= b.charCodeAt(0); k++) o += String.fromCharCode(k); return o; }).replace(/\\n/g, "\n").replace(/\\t/g, "\t");
+    const a = set(rest[0] ?? ""), b = set(rest[1] ?? "");
+    if (del) { io.out([...stdin].filter((ch) => !a.includes(ch)).join("")); return 0; }
+    if (sq) { io.out(stdin.replace(new RegExp(`([${a.replace(/[\]\\^-]/g, "\\$&")}])\\1+`, "g"), "$1")); return 0; }
+    io.out([...stdin].map((ch) => { const k = a.indexOf(ch); return k < 0 ? ch : b[Math.min(k, b.length - 1)] ?? ""; }).join(""));
+    return 0;
+  },
   mkdir: (args, _i, io, sh) => {
     const s = sh.sys; const { f, rest } = flags(args);
     if (!rest.length) { io.err("mkdir: missing operand\n"); return 1; }
@@ -1120,7 +1346,16 @@ const COMMANDS: Record<string, Cmd> = {
     io.out(out); return 0;
   },
   read: (a, stdin, io, sh) => {
-    const names = a.filter((x) => !x.startsWith("-"));
+    const names = a.filter((x, k) => !x.startsWith("-") && a[k - 1] !== "-p" && a[k - 1] !== "-d");
+    if (!names.length) names.push("REPLY");
+    if (!stdin && sh.stdinLines) {
+      if (!sh.stdinLines.length) return 1;
+      const line = sh.stdinLines.shift()!;
+      const ifs = sh.sys.env.IFS;
+      const words = ifs && ifs !== " " ? line.split(new RegExp(`[${ifs.replace(/[\]\\^-]/g, "\\$&")}]`)) : line.trim().split(/\s+/);
+      names.forEach((nm, k) => { sh.sys.env[nm] = k === names.length - 1 ? words.slice(k).join(ifs && ifs !== " " ? ifs[0] : " ") : words[k] ?? ""; });
+      return 0;
+    }
     if (!stdin) { io.err("read: in this web terminal read only works with a pipe (echo 5 | read n) or a file (read n < file). In scripts, pass values as arguments: ./script.sh 5\n"); return 1; }
     const words = stdin.split("\n")[0].trim().split(/\s+/);
     names.forEach((n, i) => { sh.sys.env[n] = i === names.length - 1 ? words.slice(i).join(" ") : words[i] ?? ""; });
@@ -1129,3 +1364,24 @@ const COMMANDS: Record<string, Cmd> = {
   local: (a, _i, _io, sh) => { for (const x of a) { const i = x.indexOf("="); if (i > 0) sh.sys.env[x.slice(0, i)] = x.slice(i + 1); } return 0; },
   basename: (a, _i, io) => { io.out((a[0] ?? "").replace(/\/+$/, "").split("/").pop()!.replace(a[1] ?? "\u0000", "") + "\n"); return 0; },
 };
+
+/** Joins a multi-line if/for/while into one line, the way bash stores it in history. */
+export function flattenCommand(text: string): string {
+  return text.trim().split("\n").map((l) => l.trim()).filter(Boolean).join(" ; ")
+    .replace(/\s;\s(then|do|else|elif|fi|done|\})\b/g, "; $1").replace(/\b(then|do|else|\{) ;/g, "$1");
+}
+
+/** Splits example text into the commands a person would enter one by one (a whole loop counts as one). */
+export function commandGroups(sh: Shell, text: string): string[] {
+  const groups: string[] = [];
+  let buf: string[] = [];
+  for (const l of text.split("\n")) {
+    buf.push(l);
+    const c = buf.join("\n");
+    if (sh.needsMore(c)) continue;
+    groups.push(buf.length > 1 ? flattenCommand(c) : c);
+    buf = [];
+  }
+  if (buf.length) groups.push(flattenCommand(buf.join("\n")));
+  return groups;
+}

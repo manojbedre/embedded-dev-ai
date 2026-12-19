@@ -521,6 +521,77 @@ export const LINUX_LESSONS: LinuxLesson[] = [
           note: "The first four lines are the file; the last two are what running it prints.",
         },
       },
+      {
+        title: "Variables in depth",
+        body: [
+          "A variable is a name for a piece of text. Write name=value with no spaces around =, and read it back with $name. Bash has no types: \"17\" and \"Raspberry Pi\" are both just text, and maths turns text into numbers when needed.",
+          "Use double quotes when you print variables: they keep spaces and still replace $name. Single quotes print everything exactly as typed.",
+        ],
+        examples: [
+          { title: "Set a variable and use it", cmd: "pin=17\necho \"LED is on GPIO $pin\"\necho 'LED is on GPIO $pin'", out: "LED is on GPIO 17\nLED is on GPIO $pin", note: "Double quotes replace $pin with its value; single quotes don't." },
+          { title: "Spaces around = break it", cmd: "pin = 17", out: "pin: command not found", note: "With spaces, bash thinks pin is a command and = and 17 are its arguments. Always write pin=17." },
+          { title: "Braces mark where the name ends", cmd: "dev=sensor\necho \"${dev}1 is ready\"\necho \"$dev1 is ready\"", out: "sensor1 is ready\n is ready", note: "$dev1 looks for a variable called dev1, which is empty. ${dev}1 means \"the variable dev, then the text 1\"." },
+          { title: "A default value when a variable is empty", cmd: "echo \"Port: ${PORT:-/dev/ttyS0}\"\nPORT=/dev/ttyUSB0\necho \"Port: ${PORT:-/dev/ttyS0}\"", out: "Port: /dev/ttyS0\nPort: /dev/ttyUSB0", note: "${NAME:-default} uses the default only when NAME is empty or unset. Great for settings a user may or may not give." },
+        ],
+      },
+      {
+        title: "Working with text: length, trimming, replacing, case",
+        body: ["Bash can change text inside ${ } without starting another program. These are fast and common in scripts that handle file names and device names."],
+        examples: [
+          { title: "Length, trimming and replacing", cmd: "f=sensor_log.csv\necho ${#f}\necho ${f%.csv}\necho ${f#sensor_}\necho ${f/log/data}\necho ${f^^}", out: "14\nsensor_log\nlog.csv\nsensor_data.csv\nSENSOR_LOG.CSV", note: "${#f} length · ${f%.csv} remove from the end · ${f#sensor_} remove from the start · ${f/log/data} replace · ${f^^} upper case." },
+          { title: "Cutting out part of the text", cmd: "id=BOARD-2026-0042\necho ${id:6:4}\necho ${id: -4}", out: "2026\n0042", note: "${id:6:4} starts at position 6 (counting from 0) and takes 4 characters. A negative start counts from the end; it needs a space after the colon." },
+          { title: "Changing a file's extension", cmd: "for f in data.txt log.txt; do echo \"$f -> ${f%.txt}.csv\"; done", out: "data.txt -> data.csv\nlog.txt -> log.csv", note: "A common real job: build the new name from the old one." },
+        ],
+      },
+      {
+        title: "Command output and maths",
+        body: [
+          "$(command) runs a command and puts its output in place, so you can store it in a variable. $(( )) does whole-number maths: + - * / % and ** (power).",
+          "Division drops the fraction: $((7 / 2)) is 3. For decimals, use printf or a tool like awk.",
+        ],
+        examples: [
+          { title: "Store a command's output", cmd: "host=$(hostname)\necho \"Running on $host\"", out: "Running on embedded-lab", note: "Whatever hostname prints becomes the value of host." },
+          { title: "Count something", cmd: "n=$(grep -c WARNING projects/sensor.log)\necho \"Warnings in the log: $n\"", out: "Warnings in the log: 1", note: "grep -c prints how many lines match, so n holds a number you can use in an if." },
+          { title: "Arithmetic", cmd: "a=7; b=2\necho $((a + b)) $((a - b)) $((a * b)) $((a / b)) $((a % b))\necho $((2 ** 10))", out: "9 5 14 3 1\n1024", note: "Inside $(( )) you don't need $ before variable names. % is the remainder." },
+          { title: "Counting up", cmd: "count=0\ncount=$((count + 1))\n(( count++ ))\n(( count += 5 ))\necho $count", out: "7", note: "Three ways to add: the first works in any shell; (( )) is bash's shorter form." },
+        ],
+      },
+      {
+        title: "Script arguments",
+        body: ["Values typed after the script's name arrive as $1, $2 and so on. $# is how many there are, $@ is all of them, and $0 is the script's own name."],
+        examples: [
+          {
+            title: "What a script receives",
+            file: { name: "args.sh", text: "#!/bin/bash\necho \"Script name: $0\"\necho \"First: $1, second: $2\"\necho \"Number of arguments: $#\"\necho \"All: $@\"" },
+            cmd: "./args.sh red green blue",
+            out: "Script name: ./args.sh\nFirst: red, second: green\nNumber of arguments: 3\nAll: red green blue",
+            note: "Arguments are split at spaces. To pass one argument containing a space, quote it: ./args.sh \"dark red\" green.",
+          },
+          {
+            title: "A blink script with a default",
+            file: { name: "blinkn.sh", text: "#!/bin/bash\ntimes=${1:-3}\necho \"Blinking $times times\"\nfor i in $(seq 1 $times); do\n  echo \"blink $i\"\ndone" },
+            cmd: "./blinkn.sh\n./blinkn.sh 2",
+            out: "Blinking 3 times\nblink 1\nblink 2\nblink 3\nBlinking 2 times\nblink 1\nblink 2",
+            note: "${1:-3} means \"the first argument, or 3 if none was given\".",
+          },
+        ],
+      },
+      {
+        title: "Tidy output with printf",
+        body: ["echo prints text as it is. printf takes a format: %s for text, %d for whole numbers, %.2f for 2 decimals, %x for hex, and a width like %-8s (left-aligned in 8 spaces). It does not add a newline, so end with \\n."],
+        examples: [
+          { title: "A neat table", cmd: "printf \"%-8s %5s\\n\" PIN STATE\nprintf \"%-8s %5s\\n\" GPIO17 on\nprintf \"%-8s %5s\\n\" GPIO27 off", out: "PIN      STATE\nGPIO17      on\nGPIO27     off", note: "%-8s pads to 8 characters on the right; %5s pads on the left." },
+          { title: "Numbers: decimals and hex", cmd: "printf \"Voltage: %.2f V\\n\" 3.28734\nprintf \"Register: 0x%04X\\n\" 255", out: "Voltage: 3.29 V\nRegister: 0x00FF", note: "%.2f rounds to 2 decimals. %04X prints hex in capitals, padded to 4 digits with zeros: handy for register values." },
+        ],
+      },
+      {
+        title: "Lists of values: arrays",
+        body: ["An array holds several values under one name: pins=(17 27 22). ${pins[0]} is the first (counting from 0), ${pins[@]} is all of them, ${#pins[@]} is how many. Add with pins+=(5)."],
+        examples: [
+          { title: "Create and read an array", cmd: "pins=(17 27 22)\necho \"first: ${pins[0]}\"\necho \"all: ${pins[@]}\"\necho \"count: ${#pins[@]}\"", out: "first: 17\nall: 17 27 22\ncount: 3", note: "Arrays are bash-only; BusyBox sh on tiny boards doesn't have them." },
+          { title: "Add to it and loop over it", cmd: "pins=(17 27)\npins+=(22)\nfor p in \"${pins[@]}\"; do echo \"GPIO $p\"; done", out: "GPIO 17\nGPIO 27\nGPIO 22", note: "\"${pins[@]}\" in quotes gives one item per element, even if an element contains spaces." },
+        ],
+      },
     ],
     tasks: [
       { text: "Store your name in a variable and print it with echo.", hint: "name=\"Manoj\"   then   echo \"Hello $name\"", done: (sh) => ran(sh, /^[A-Za-z_]\w*=/) && sh.log.some((e) => /^echo\b.*\$\{?[A-Za-z_]/.test(e.line) && e.status === 0) },
@@ -533,6 +604,30 @@ export const LINUX_LESSONS: LinuxLesson[] = [
         done: (sh) => file(sh, "hello.sh").startsWith("#!") && /\$\{?1/.test(file(sh, "hello.sh")),
       },
       { text: "Make it executable and run it with your name after it.", hint: "chmod +x hello.sh   then   ./hello.sh Manoj", done: (sh) => runs(sh, /^(\.\/|bash\s+|sh\s+)hello\.sh\s+\S/).some((e) => e.status === 0) },
+    ],
+    quickRef: [
+      ["Write", "Meaning"],
+      ["name=value", "set a variable (no spaces around =)"],
+      ["$name  ${name}", "use it; braces when text follows"],
+      ["\"…$name…\"  '…$name…'", "double quotes expand, single quotes don't"],
+      ["${name:-default}", "the value, or default if empty"],
+      ["${#name}", "length"],
+      ["${name%.txt}  ${name#pre}", "remove from the end / the start"],
+      ["${name/old/new}", "replace the first match (// for all)"],
+      ["${name^^}  ${name,,}", "upper / lower case"],
+      ["${name:start:len}", "part of the text"],
+      ["$(command)", "the command's output"],
+      ["$(( a + b ))  (( n++ ))", "whole-number maths"],
+      ["$0 $1 $2 … $# $@", "script name, arguments, how many, all"],
+      ["printf \"%-8s %d %.2f\\n\" …", "formatted output"],
+      ["arr=(a b c)  ${arr[0]}  ${arr[@]}  ${#arr[@]}", "arrays"],
+    ],
+    troubleshoot: [
+      { error: "pin: command not found", why: "You wrote pin = 17 with spaces, so bash ran a command called pin.", fix: "pin=17, no spaces." },
+      { error: "bash: ./hello.sh: Permission denied", why: "The script has no execute permission.", fix: "chmod +x hello.sh, or run it as bash hello.sh." },
+      { error: "./hello.sh: line 3: $'\\r': command not found", why: "The file was saved on Windows with CRLF line endings, and bash sees the hidden \\r.", fix: "Save with LF endings (in VS Code: bottom bar CRLF → LF), or run dos2unix hello.sh." },
+      { error: "Bad substitution", why: "The script ran with sh (dash or BusyBox), which doesn't know bash extras like ${name^^} or arrays.", fix: "Start the script with #!/bin/bash and run it with ./script.sh." },
+      { error: "(the variable is empty inside the script)", why: "Variables set at the prompt aren't passed to scripts unless exported.", fix: "export NAME=value, or pass it as an argument: ./script.sh value." },
     ],
     mistakes: [
       "name = Manoj (spaces around =): bash runs a command called name. Write name=Manoj.",
@@ -777,6 +872,51 @@ export const LINUX_LESSONS: LinuxLesson[] = [
         ],
         example: { cmd: "i=3\nwhile [ $i -gt 0 ]; do echo $i; i=$((i - 1)); done\necho Go!", out: "3\n2\n1\nGo!", note: "i=$((i - 1)) counts down, so the check eventually fails and the loop ends." },
       },
+      {
+        title: "for loops: every way you'll meet them",
+        body: ["for runs its body once for each item in a list. The list can be typed out, a range, a set of files, an array, or a C-style counter."],
+        examples: [
+          { title: "A typed list", cmd: "for pin in 17 27 22; do echo \"setting up GPIO $pin\"; done", out: "setting up GPIO 17\nsetting up GPIO 27\nsetting up GPIO 22", note: "pin takes each value in turn." },
+          { title: "A range with {start..end}", cmd: "for i in {1..5}; do echo -n \"$i \"; done\necho\nfor i in {0..10..5}; do echo \"step $i\"; done", out: "1 2 3 4 5 \nstep 0\nstep 5\nstep 10", note: "{1..5} expands to 1 2 3 4 5; {0..10..5} counts in steps of 5. echo -n prints without a newline." },
+          { title: "seq, when the end is in a variable", cmd: "n=3\nfor i in $(seq 1 $n); do echo \"reading $i\"; done", out: "reading 1\nreading 2\nreading 3", note: "{1..$n} does NOT work (braces expand before variables), so use $(seq 1 $n)." },
+          { title: "C-style counter", cmd: "for ((i = 0; i < 3; i++)); do echo \"i = $i\"; done", out: "i = 0\ni = 1\ni = 2", note: "The same three parts as a C for loop: start; condition; step." },
+          { title: "Every file that matches a pattern", cmd: "for f in projects/*; do echo \"found: $f\"; done", out: "found: projects/blink.sh\nfound: projects/sensor.log", note: "projects/* expands to the matching names, sorted." },
+          { title: "Over an array", cmd: "boards=(\"Raspberry Pi\" \"Jetson Orin\" BeagleBone)\nfor b in \"${boards[@]}\"; do echo \"board: $b\"; done", out: "board: Raspberry Pi\nboard: Jetson Orin\nboard: BeagleBone", note: "Quoting \"${boards[@]}\" keeps \"Raspberry Pi\" as one item." },
+        ],
+      },
+      {
+        title: "while and until loops",
+        body: [
+          "while repeats as long as its condition succeeds; until repeats until it succeeds. Use them when you don't know in advance how many times to go round: waiting for a device, reading a file line by line, retrying.",
+        ],
+        examples: [
+          { title: "Count down with while", cmd: "i=3\nwhile [ $i -gt 0 ]; do echo $i; i=$((i - 1)); done\necho Go!", out: "3\n2\n1\nGo!", note: "Something inside the loop must change the condition, or it never ends." },
+          { title: "The same with until", cmd: "i=3\nuntil [ $i -eq 0 ]; do echo $i; i=$((i - 1)); done", out: "3\n2\n1", note: "until is while with the condition flipped. Pick whichever reads more naturally." },
+          { title: "while with (( ))", cmd: "i=0\nwhile (( i < 3 )); do echo \"try $i\"; (( i++ )); done", out: "try 0\ntry 1\ntry 2", note: "(( )) lets you write the condition with < and ++ as in C." },
+          { title: "Read a file line by line", cmd: "while read line; do echo \"> $line\"; done < notes.txt", out: "> Things to learn:\n> - the shell\n> - files and folders\n> - permissions\n> - processes\n> - talking to hardware", note: "< notes.txt after done feeds the file to the loop; read takes one line each time and fails at the end, which stops the loop." },
+          { title: "Split each line into fields", cmd: "while IFS=: read user x uid rest; do echo \"$user has id $uid\"; done < /etc/passwd", out: "root has id 0\nlearner has id 1000", note: "IFS=: tells read to split at colons. The last name (rest) gets everything left over." },
+          { title: "Loop over a command's output", cmd: "grep WARNING projects/sensor.log | while read day time rest; do echo \"overheat at $time\"; done", out: "overheat at 12:15", note: "cmd | while read … is the standard way to process each line another command prints." },
+        ],
+      },
+      {
+        title: "Stopping early: break and continue",
+        body: ["break leaves the loop straight away. continue skips the rest of this round and starts the next one."],
+        examples: [
+          { title: "break: stop at the first problem", cmd: "for t in 21 23 26 22; do\n  if [ $t -gt 25 ]; then echo \"too hot: $t, stopping\"; break; fi\n  echo \"ok: $t\"\ndone", out: "ok: 21\nok: 23\ntoo hot: 26, stopping", note: "22 is never checked: break ended the loop." },
+          { title: "continue: skip some items", cmd: "for n in {1..6}; do\n  (( n % 2 == 0 )) && continue\n  echo \"odd: $n\"\ndone", out: "odd: 1\nodd: 3\nodd: 5", note: "For even numbers continue jumps straight to the next round, so echo is skipped." },
+        ],
+      },
+      {
+        title: "Loops that do real work",
+        body: ["A few patterns you'll reuse again and again: adding things up, counting, nesting, and retrying until something is ready."],
+        examples: [
+          { title: "Add up values", cmd: "total=0\nfor n in 4 8 15 16; do total=$((total + n)); done\necho \"total: $total\"", out: "total: 43", note: "Start at 0 and add each item." },
+          { title: "Count lines in a log", cmd: "count=0\nwhile read line; do count=$((count + 1)); done < projects/sensor.log\necho \"$count readings\"", out: "24 readings", note: "wc -l does this in one command, but the loop lets you count only some lines, or do more per line." },
+          { title: "Nested loops: a small table", cmd: "for r in 1 2 3; do\n  for c in 1 2 3; do printf \"%3d\" $((r * c)); done\n  echo\ndone", out: "  1  2  3\n  2  4  6\n  3  6  9", note: "The inner loop runs completely for each round of the outer loop." },
+          { title: "Retry until a device appears", cmd: "tries=0\nuntil [ -e /dev/i2c-1 ] || [ $tries -ge 5 ]; do sleep 1; tries=$((tries + 1)); done\n[ -e /dev/i2c-1 ] && echo \"I2C ready after $tries retries\"", out: "I2C ready after 0 retries", note: "Start-up scripts wait like this for a driver to create its /dev file, with a limit so they never hang for ever." },
+          { title: "A loop that runs for ever (stop with Ctrl+C)", cmd: "while true; do echo \"tick\"; sleep 1; done", out: "tick\ntick\ntick\n^C", note: "while true never ends by itself. Board programs often look like this; Ctrl+C (SIGINT) stops it. Try it in the terminal.", check: false },
+        ],
+      },
     ],
     tasks: [
       { text: "Print three GPIO numbers with a for loop.", hint: "for pin in 17 27 22; do echo \"GPIO $pin\"; done", done: (sh) => runs(sh, /^for\s/).some((e) => e.status === 0 && e.out.split("\n").filter(Boolean).length >= 3) },
@@ -789,6 +929,29 @@ export const LINUX_LESSONS: LinuxLesson[] = [
         done: (sh) => runs(sh, /^(\.\/|bash\s+|sh\s+)countdown\.sh\s+\d+/).some((e) => e.status === 0 && /Go/.test(e.out)),
       },
       { text: "Start an endless loop and stop it with Ctrl+C.", hint: "while true; do date; sleep 1; done   then press Ctrl+C", done: (sh) => runs(sh, /^while\s+(true|:)/).some((e) => e.status === 130) },
+    ],
+    quickRef: [
+      ["Write", "Meaning"],
+      ["for x in a b c; do …; done", "once per item"],
+      ["for i in {1..10}; do", "a range ({1..10..2} for steps)"],
+      ["for i in $(seq 1 $n); do", "a range that uses a variable"],
+      ["for ((i=0; i<n; i++)); do", "C-style counter"],
+      ["for f in *.log; do", "every matching file"],
+      ["for x in \"${arr[@]}\"; do", "every array element"],
+      ["while COND; do …; done", "repeat while COND succeeds"],
+      ["until COND; do …; done", "repeat until COND succeeds"],
+      ["while read line; do …; done < file", "each line of a file"],
+      ["cmd | while read a b; do", "each line of cmd's output, split into fields"],
+      ["IFS=: read a b c", "split at : instead of spaces"],
+      ["break  /  continue", "leave the loop / skip to the next round"],
+      ["while true; do …; sleep 1; done", "forever (Ctrl+C stops it)"],
+    ],
+    troubleshoot: [
+      { error: "bash: syntax error near unexpected token `done'", why: "Usually a missing do, or a missing ; before do on one line (for i in 1 2 3 do …).", fix: "for i in 1 2 3; do …; done" },
+      { error: "(the loop prints {1..$n} literally)", why: "Brace ranges are expanded before variables, so {1..$n} is never a range.", fix: "Use $(seq 1 $n) or for ((i=1; i<=n; i++))." },
+      { error: "(the loop never stops)", why: "Nothing inside the loop changes the condition, e.g. i=$((i - 1)) is missing.", fix: "Press Ctrl+C, then make sure the condition can become false." },
+      { error: "(a variable set inside cmd | while … is empty after the loop)", why: "In real bash each side of a pipe runs in its own subshell, so changes inside the loop are lost when it ends.", fix: "Feed the loop with done < file or done < <(cmd) instead of a pipe." },
+      { error: "(a file name with spaces is split into two)", why: "for f in $(ls) splits at spaces.", fix: "Use for f in * and quote \"$f\" everywhere." },
     ],
     mistakes: [
       "Forgetting to change the counter in a while loop: it runs forever. Ctrl+C gets you out.",
@@ -831,6 +994,17 @@ export const LINUX_LESSONS: LinuxLesson[] = [
           note: "G=/sys/class/gpio saves typing the long path every time.",
         },
       },
+      {
+        title: "The building blocks, one at a time",
+        body: ["Before running the full project, try each piece on its own. Every one of these is something you will reuse in real board scripts."],
+        examples: [
+          { title: "Export a pin only if needed", cmd: "[ -d /sys/class/gpio/gpio17 ] || echo 17 > /sys/class/gpio/export\n[ -d /sys/class/gpio/gpio17 ] || echo 17 > /sys/class/gpio/export\nls /sys/class/gpio", out: "export  gpio17/  unexport", note: "The second line does nothing because gpio17 already exists, so there's no \"Device or resource busy\" error." },
+          { title: "A function for the LED", cmd: "echo 17 > /sys/class/gpio/export\necho out > /sys/class/gpio/gpio17/direction\nled() { echo \"$1\" > /sys/class/gpio/gpio17/value; echo \"LED set to $1\"; }\nled 1\nled 0", out: "LED set to 1\nLED set to 0", note: "A function gives a sequence of commands a name; $1 inside it is the function's first argument." },
+          { title: "Read the button into a variable", cmd: "echo 27 > /sys/class/gpio/export\nv=$(cat /sys/class/gpio/gpio27/value)\nif [ \"$v\" = \"0\" ]; then echo pressed; else echo released; fi", out: "released", note: "The button pulls the pin to 0 when pressed, so 1 means released." },
+          { title: "React only when the value changes", cmd: "prev=1\nfor v in 1 1 0 0 1; do\n  if [ \"$v\" != \"$prev\" ]; then echo \"changed to $v\"; fi\n  prev=$v\ndone", out: "changed to 0\nchanged to 1", note: "Here a list stands in for five button readings. Remembering the last value means you act once per press, not on every loop." },
+          { title: "Clean up when stopped", file: { name: "cleanup.sh", text: "#!/bin/bash\nstop() {\n  echo \"stopping: LED off\"\n  exit 0\n}\ntrap stop INT\necho \"running (Ctrl+C to stop)\"\nwhile true; do sleep 1; done" }, cmd: "./cleanup.sh", out: "running (Ctrl+C to stop)\n^C\nstopping: LED off", note: "trap stop INT runs stop when you press Ctrl+C, so the script can switch the LED off before leaving.", check: false },
+        ],
+      },
     ],
     tasks: [
       {
@@ -842,6 +1016,22 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "Make it executable and start it.", hint: "chmod +x button.sh   then   ./button.sh", done: (sh) => sh.sys.ledFollowedButton || runs(sh, /^(\.\/|bash\s+|sh\s+)button\.sh/).some((e) => e.status !== 126 && e.status !== 127) },
       { text: "Hold the button in the Board panel: the LED should light while you hold it.", hint: "press and hold the button on the right while the script runs", done: (sh) => sh.sys.ledFollowedButton },
       { text: "Stop the script with Ctrl+C.", hint: "click in the terminal and press Ctrl+C", done: (sh) => runs(sh, /^(\.\/|bash\s+|sh\s+)button\.sh/).some((e) => e.status === 130) },
+    ],
+    quickRef: [
+      ["Write", "Meaning"],
+      ["[ -d $G/gpio17 ] || echo 17 > $G/export", "export once"],
+      ["echo out > $G/gpio17/direction", "make it an output"],
+      ["echo 1 > $G/gpio17/value", "LED on (0 = off)"],
+      ["v=$(cat $G/gpio27/value)", "read the button (0 = pressed)"],
+      ["name() { …; }", "define a function; call it as name arg"],
+      ["trap func INT", "run func on Ctrl+C"],
+      ["sleep 0.1", "wait 100 ms so the loop doesn't use 100% CPU"],
+    ],
+    troubleshoot: [
+      { error: "bash: echo: write error: Device or resource busy", why: "The pin is already exported (or used by a driver).", fix: "Check first: [ -d /sys/class/gpio/gpio17 ] || echo 17 > /sys/class/gpio/export." },
+      { error: "bash: echo: write error: Operation not permitted", why: "You wrote a value before setting the direction to out.", fix: "echo out > /sys/class/gpio/gpio17/direction first." },
+      { error: "bash: /sys/class/gpio/export: Permission denied", why: "On a real board GPIO files belong to root or the gpio group.", fix: "Run with sudo, or add your user to the gpio group (sudo usermod -aG gpio $USER, then log in again)." },
+      { error: "(the LED stays on after Ctrl+C)", why: "The script stopped mid-loop with no cleanup.", fix: "Add a trap that switches the LED off and unexports the pins." },
     ],
     mistakes: [
       "Writing if [ $v = 0 ] while the pin isn't exported yet: $v is empty, and [ = 0 ] is an error. Export first, and quote \"$v\".",
