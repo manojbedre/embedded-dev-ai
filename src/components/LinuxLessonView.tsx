@@ -160,6 +160,13 @@ export function LinuxLessonView({ slug }: { slug: string }) {
           )}
           <h2>Common mistakes</h2>
           <ul className="lx-mistakes">{lesson.mistakes.map((m, i) => <li key={i}>{m}</li>)}</ul>
+          {lesson.jetson && (
+            <details className="lx-realboard">
+              <summary>On a real board: Jetson Orin Nano</summary>
+              {lesson.jetson.notes.map((n, i) => <p key={i}>{n}</p>)}
+              {lesson.jetson.cmds && <CodeSample code={lesson.jetson.cmds} />}
+            </details>
+          )}
           {lesson.interview && (
             <>
               <h2>Interview questions</h2>

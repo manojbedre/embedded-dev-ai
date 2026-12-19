@@ -46,6 +46,8 @@ export interface LinuxLesson {
   hardware?: boolean;
   /** Show the Linux layer diagram at the top of the theory. */
   diagram?: "layers";
+  /** How to do this lesson on a real Jetson Orin Nano: paragraphs, then commands. */
+  jetson?: { notes: string[]; cmds?: string };
   /** Interview questions with model answers. */
   interview?: { q: string; a: string }[];
 }
@@ -441,6 +443,12 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "Turn it off again.", hint: "echo 0 > /sys/class/gpio/gpio17/value", done: (sh) => ran(sh, /echo\s+0\s*>\s*\/sys\/class\/gpio\/gpio17\/value/) && !sh.sys.ledOn() },
       { text: "Export GPIO 27 (the button) and read it while you hold the button.", hint: "echo 27 > /sys/class/gpio/export   then hold the button and   cat /sys/class/gpio/gpio27/value", done: (sh) => sh.sys.gpio.has(27) && sh.sys.sawButtonPressed },
     ],
+    jetson: {
+      notes: ["Wiring: LED on header pin 7 through a 330 Ω resistor to GND (pin 9); button from pin 15 to GND (pin 14) with a 10 kΩ resistor from pin 15 to 3.3V (pin 1). 3.3V only: never connect 5V to a GPIO pin.",
+        "The Orin Nano runs JetPack 6, where the /sys/class/gpio numbers are large and change between releases, so on that board use the libgpiod tools instead (they come up properly in lesson 18). The ideas in this lesson are the same.",
+        "On the Orin Nano the lessons' GPIO 17 is line 144 and GPIO 27 is line 85 on the tegra234-gpio chip (usually gpiochip0). Check with gpioinfo, because NVIDIA's numbers can change between JetPack versions."],
+      cmds: "sudo apt install gpiod\nsudo gpioset --mode=wait gpiochip0 144=1   # LED on until you press Enter\nsudo gpioget gpiochip0 85                  # 1 = released, 0 = pressed",
+    },
     mistakes: [
       "Writing to value before setting direction out: the pin is still an input, so nothing lights.",
       "export twice: the second time says Device or resource busy. The pin is already yours; just carry on.",
@@ -1243,6 +1251,12 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       "Switching between PC and board builds without make clean: make sees the old programs are newer than the sources and builds nothing.",
       "Cross toolchain and board C library versions too far apart: a program built against a newer glibc fails on the board with \"version `GLIBC_2.38' not found\". Use the toolchain that matches the board image (the SDK from Buildroot or Yocto).",
     ],
+    jetson: {
+      notes: ["Wiring: LED on header pin 7 through a 330 Ω resistor to GND (pin 9); button from pin 15 to GND (pin 14) with a 10 kΩ resistor from pin 15 to 3.3V (pin 1). 3.3V only: never connect 5V to a GPIO pin.",
+        "The Orin Nano is aarch64 like the simulated board, so the same aarch64-linux-gnu-gcc programs run on it. Install the cross compiler on your PC with sudo apt install gcc-aarch64-linux-gnu, copy with scp to your Jetson's user and IP address (hostname -I on the Jetson shows it), and run with ssh.",
+        "The Jetson is powerful enough to compile natively too: sudo apt install build-essential libgpiod-dev, then gcc led.c -o led -lgpiod right on the board. Companies still cross-compile because product boards are much smaller."],
+      cmds: "# on the PC\nsudo apt install gcc-aarch64-linux-gnu\naarch64-linux-gnu-gcc hello.c -o hello_arm\nscp hello_arm YOUR_USER@JETSON_IP:\nssh YOUR_USER@JETSON_IP ./hello_arm",
+    },
     interview: [
       { q: "What is cross-compilation, and why is it used in embedded Linux?", a: "Building on a host machine (usually x86-64) for a different target architecture (ARM, RISC-V). Targets are slow, have little RAM and storage, and often no compiler, so building there is slow or impossible. A cross toolchain on the host is much faster and integrates with build systems like Buildroot and Yocto that build the whole image." },
       { q: "What does a toolchain contain?", a: "A compiler (gcc or clang), binutils (assembler as, linker ld, objdump, strip, objcopy), the C library for the target (glibc, musl or uClibc-ng) with its headers, and the kernel headers. Cross tools are prefixed with the target triple, for example aarch64-linux-gnu-gcc." },
@@ -1337,6 +1351,12 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       "Polling a button in a tight loop: it burns CPU. Request the line for edge events and wait for them (gpiomon from the shell, gpiod_line_event_wait() in C).",
       "Expecting GPIO to work under QEMU or on the PC: there is no GPIO chip there. Test logic in QEMU, hardware on the board.",
     ],
+    jetson: {
+      notes: ["Wiring: LED on header pin 7 through a 330 Ω resistor to GND (pin 9); button from pin 15 to GND (pin 14) with a 10 kΩ resistor from pin 15 to 3.3V (pin 1). 3.3V only: never connect 5V to a GPIO pin.",
+        "JetPack 6 ships libgpiod v1, the same API as led.c, so only the line number changes: set #define LED_LINE 144 and run the program with sudo (or add your user to the gpio group).",
+        "If the LED stays dark, the pin may still be in another mode. Run sudo /opt/nvidia/jetson-io/jetson-io.py, set the header pin to GPIO, save and reboot, then check gpioinfo shows line 144 as unused before your program runs."],
+      cmds: "sudo apt install gpiod libgpiod-dev\nsudo gpiodetect\ngpioinfo gpiochip0 | grep -E \"line +(144|85):\"\ngcc led.c -o led -lgpiod      # natively on the Jetson\nsudo ./led",
+    },
     interview: [
       { q: "Why is the sysfs GPIO interface deprecated, and what replaces it?", a: "sysfs GPIO has no ownership (any process can change an exported pin and it stays exported after a crash), uses fragile global numbers, can't change several lines atomically and only supports polling for events. Since Linux 4.8 the GPIO character device /dev/gpiochipN replaces it, used through libgpiod: lines are requested exclusively by a process and released automatically, addressed by chip and offset or name, set in bulk, and edge events arrive with timestamps." },
       { q: "How would you read a button efficiently in Linux user space?", a: "Request the line with edge detection (both or falling, with a bias pull-up if the hardware needs it) and block in gpiod_line_event_wait() or poll() on the request's fd, then read the events. That uses no CPU while waiting and gives kernel timestamps. Add debouncing, either in software by ignoring events within a few ms or with the debounce setting in libgpiod v2 where the driver supports it." },

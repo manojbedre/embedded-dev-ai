@@ -488,3 +488,6 @@ button.danger { background: var(--err); color: #fff; border-color: var(--err); }
 .race-mem { border: 1px dashed var(--line); border-radius: 8px; padding: 8px 10px; }
 .race-counter { font: 600 22px var(--mono); margin: 6px 0; }
 .race-log { max-height: 160px; overflow-y: auto; }
+
+.lx-realboard { background: var(--panel); border: 1px solid var(--accent, #3b82f6); border-radius: 8px; padding: 10px 14px; margin: 14px 0; }
+.lx-realboard summary { cursor: pointer; font-weight: 600; }
