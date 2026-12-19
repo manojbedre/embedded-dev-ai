@@ -1562,7 +1562,7 @@ export const LINUX_LESSONS: LinuxLesson[] = [
         title: "What happens on a segmentation fault",
         examples: [
           {"title": "A program that crashes", "cmd": "/opt/demos/bad_pointer\necho \"exit code: $?\"", "out": "writing through p...\nSegmentation fault (core dumped)\nexit code: 139", "note": "139 = 128 + 11, and signal 11 is SIGSEGV."},
-          {"title": "The kernel writes it down", "cmd": "/opt/demos/bad_pointer\ndmesg | tail -n 1", "out": "writing through p...\nSegmentation fault (core dumped)\n[  754.200000] bad_pointer[1200]: segfault at 0 ip 0000aaaab2c10754 sp 0000ffffe3a1c9e0 error 6 in bad_pointer[aaaab2c10000+1000]", "note": "The address it tried (0) and where in the program it happened."},
+          {"title": "The kernel writes it down", "cmd": "/opt/demos/bad_pointer\ndmesg | tail -n 1", "out": "writing through p...\nSegmentation fault (core dumped)\n[  754.200000] bad_pointer[1200]: segfault at 0 ip 0000aaaab2c10754 sp 0000ffffe3a1c9e0 error 6 in bad_pointer[aaaab2c10000+1000]", "note": "The address it tried (0) and where in the program it happened. The numbers depend on how long the board has been up.", "check": false},
         ],
         body: [
           "1) The program writes through a pointer to address 0.  2) The MMU looks it up: no page is mapped there, so it raises a page-fault exception.  3) The kernel's page-fault handler checks: is this address in one of the process's valid areas? No.  4) The kernel sends signal SIGSEGV to the process. Its default action is to terminate (and dump core).  5) The shell sees the process died from signal 11 and prints \"Segmentation fault\"; the exit status is 128 + 11 = 139.",
@@ -1669,6 +1669,20 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "Turn on the mutex and step the threads again. Try to make thread 2 lock while thread 1 holds it.", hint: "tick Protect it with a mutex, then step T1 once and T2 once", done: (sh) => did(sh, "race-mutex-wait") || did(sh, "race-mutex-ok") },
       { text: "Run it 1000 times with the mutex: no lost updates.", hint: "press Run 1000 times at random with the mutex on", done: (sh) => did(sh, "race-stress-mutex") },
     ],
+    quickRef: [
+      ["Tool", "Use it when"],
+      ["mutex", "one thread at a time in a block of code; it may sleep while waiting"],
+      ["semaphore", "counting free slots (for example 4 buffers)"],
+      ["spinlock", "very short sections in the kernel or interrupt code; it never sleeps"],
+      ["atomic variable", "a single counter or flag"],
+      ["lock order", "always take several locks in the same order to avoid deadlock"],
+      ["PTHREAD_PRIO_INHERIT", "stop priority inversion on a mutex"],
+    ],
+    troubleshoot: [
+      {"error": "The counter is sometimes lower than expected", "why": "A race: two threads read, add and write back at the same time.", "fix": "Protect the read-add-write with a mutex, or use an atomic increment."},
+      {"error": "The program hangs and uses no CPU", "why": "Deadlock: each thread holds one lock and waits for the other.", "fix": "Take locks in one fixed order everywhere, or use pthread_mutex_trylock."},
+      {"error": "A high-priority task misses its deadline now and then", "why": "Priority inversion: it waits for a lock held by a low-priority task that keeps getting preempted.", "fix": "Use priority-inheritance mutexes (PTHREAD_PRIO_INHERIT)."},
+    ],
     mistakes: [
       "Thinking volatile makes code thread-safe: it stops the compiler caching a value, but doesn't make counter++ atomic or order memory between cores.",
       "Holding a lock while doing slow work (printing, file I/O): every other thread waits. Keep critical sections short.",
@@ -1729,7 +1743,7 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       {
         title: "Watch the interrupt count",
         examples: [
-          {"title": "All the interrupt counters", "cmd": "cat /proc/interrupts", "out": "           CPU0       CPU1\n 11:     754200     739116     GICv2  30 Level     arch_timer\n 23:      48211          0     GICv2  66 Level     mmc0\n 31:       2290          0     GICv2 153 Level     dwc2_usb\n 45:          3          0  pinctrl  27 Edge      gpio-button\n 52:        611          0     GICv2 121 Level     ttyS0 (uart)\nIPI0:      9112       8807       Rescheduling interrupts", "note": "One row per interrupt line, one column per CPU core."},
+          {"title": "All the interrupt counters", "cmd": "cat /proc/interrupts", "out": "           CPU0       CPU1\n 11:     754200     739116     GICv2  30 Level     arch_timer\n 23:      48211          0     GICv2  66 Level     mmc0\n 31:       2290          0     GICv2 153 Level     dwc2_usb\n 45:          3          0  pinctrl  27 Edge      gpio-button\n 52:        611          0     GICv2 121 Level     ttyS0 (uart)\nIPI0:      9112       8807       Rescheduling interrupts", "note": "One row per interrupt line, one column per CPU core. The timer counts keep growing, so yours will differ.", "check": false},
           {"title": "Just the button", "cmd": "grep gpio-button /proc/interrupts", "out": " 45:          3          0  pinctrl  27 Edge      gpio-button", "note": "Press the button in the panel and run this again: the number goes up."},
           {"title": "Find the interrupt threads", "cmd": "ps -eo pid,cls,rtprio,comm | grep -E 'irq|softirq'", "out": "  14  TS      - [ksoftirqd/0]\n 152  FF     50 [irq/45-gpio-button]", "note": "Threaded handlers run as FF (SCHED_FIFO) with priority 50, above all normal programs."},
         ],
