@@ -321,7 +321,9 @@ const scp: Cmd = (args, _i, io, sh) => {
 
 const ssh: Cmd = async (args, _i, io, sh) => {
   if (sh.sys.machine !== "pc") return notHere("ssh", io);
-  const rest = args.filter((a) => !/^-[a-zA-Z]$/.test(a));
+  // Options come before the host; everything after the host is the remote command, flags and all.
+  const first = args.findIndex((a) => !/^-[a-zA-Z]$/.test(a));
+  const rest = first < 0 ? [] : args.slice(first);
   if (!rest.length) { io.err("usage: ssh [user@]host [command]\n"); return 255; }
   const m = /^(?:([\w.-]+)@)?([\w.-]+)$/.exec(rest[0]);
   if (!m) { io.err(`ssh: Could not resolve hostname ${rest[0]}\n`); return 255; }

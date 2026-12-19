@@ -125,6 +125,11 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "The kernel: the only one allowed to touch hardware",
+        examples: [
+          {"title": "Which kernel is running?", "cmd": "uname -r\nuname -m", "out": "6.12.0-embedded\naarch64", "note": "The version and the CPU it was built for. You'll need both when you build drivers."},
+          {"title": "The kernel's own description", "cmd": "cat /proc/version", "out": "Linux version 6.12.0-embedded (gcc 14.2) #1 SMP PREEMPT", "note": "/proc/version isn't a real file: the kernel writes this text the moment you read it."},
+          {"title": "The kernel's first words after power-on", "cmd": "dmesg | head -n 4", "out": "[    0.000000] Booting Linux on physical CPU 0x0\n[    0.000000] Linux version 6.12.0-embedded (gcc 14.2) #1 SMP PREEMPT\n[    0.000000] Machine model: Embedded Lab board (simulated)\n[    0.000000] Memory: 948056K/1048576K available", "note": "Every driver that loads says hello here. This is the first place to look when hardware doesn't work."},
+        ],
         layer: "kernel",
         body: [
           "The CPU itself has two modes. Code in kernel mode can do anything: write any register, reach any memory. Code in user mode can't; if it tries, the CPU stops it and the kernel ends that program.",
@@ -134,6 +139,10 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "User space: where your programs live",
+        examples: [
+          {"title": "The very first program", "cmd": "ps aux | head -n 2", "out": "USER       PID %CPU %MEM STAT COMMAND\nroot         1  0.0  0.4 S    /sbin/init", "note": "PID 1 (init) is the first user-space program. The kernel starts it, and it starts everything else."},
+          {"title": "Your own shell is a process too", "cmd": "echo $$\nps aux | grep bash", "out": "785\nlearner    785  0.5  0.4 S    -bash", "note": "$$ is the PID of the shell you're typing in."},
+        ],
         layer: "user",
         body: [
           "The shell, ls, grep, Python, and the C programs you will write all run in user mode. Each one is a process with its own private memory.",
@@ -152,6 +161,11 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Everything is a file",
+        examples: [
+          {"title": "Devices are files in /dev", "cmd": "ls /dev", "out": "gpiochip0  i2c-1  mmcblk0  mmcblk0p1  mmcblk0p2  null  random  spidev0.0  ttyS0  zero", "note": "ttyS0 is a serial port, i2c-1 an I2C bus, gpiochip0 the GPIO controller."},
+          {"title": "Read live kernel information", "cmd": "grep -c processor /proc/cpuinfo\nhead -n 1 /proc/meminfo", "out": "2\nMemTotal:         948056 kB", "note": "Two cores and the total memory, read like ordinary text files."},
+          {"title": "Read the CPU temperature", "cmd": "cat /sys/class/thermal/thermal_zone0/temp", "out": "46250", "note": "Millidegrees: 46250 means 46.25 °C. A driver fills this file in every time you read it."},
+        ],
         layer: "kernel",
         body: [
           "The kernel shows almost everything as files, so the same few commands work on all of it: /dev holds devices (serial ports like /dev/ttyS0, I2C buses like /dev/i2c-1), /sys holds live driver settings like GPIO, and /proc holds live information about the kernel and processes.",
@@ -161,6 +175,10 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "How a Linux board starts",
+        examples: [
+          {"title": "The boot partition", "cmd": "ls /boot", "out": "board.dtb  config.txt  Image  u-boot.bin", "note": "u-boot.bin is the bootloader, Image is the kernel, board.dtb is the device tree."},
+          {"title": "How the kernel is started", "cmd": "cat /boot/config.txt", "out": "# Board firmware settings\nenable_uart=1\ndtparam=i2c_arm=on", "note": "The bootloader reads this to know which kernel and device tree to load, and what to pass to the kernel."},
+        ],
         layer: "boot",
         body: [
           "1) Power on: a tiny program in the chip's ROM runs and finds the boot device (SD card, eMMC or flash).  2) The bootloader (U-Boot) starts, sets up the RAM and loads two files into memory: the kernel (Image) and the device tree (.dtb).  3) The kernel starts, reads the device tree to learn what hardware exists, and loads the right drivers. You see this in dmesg.  4) The kernel mounts the root file system and starts the first user-space program, init (usually systemd), with PID 1.  5) init starts services (network, SSH, your app) and finally a login prompt. Then you get a shell.",
@@ -175,6 +193,21 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "See the user-space programs that are running.", hint: "ps aux", done: (sh) => ran(sh, /^ps\b/) },
       { text: "See the devices the kernel offers as files.", hint: "ls /dev", done: (sh) => ran(sh, /^ls\s+(-\w+\s+)?\/dev\/?$/) },
       { text: "Read the first kernel messages from boot.", hint: "dmesg | head", done: (sh) => ran(sh, /^dmesg\b/) },
+    ],
+    quickRef: [
+      ["Command", "Shows you"],
+      ["uname -r", "the kernel version"],
+      ["uname -m", "the CPU architecture"],
+      ["cat /proc/version", "the kernel and how it was built"],
+      ["dmesg | head", "the first kernel messages from boot"],
+      ["ps aux", "the user-space programs"],
+      ["ls /dev", "devices as files"],
+      ["ls /boot", "bootloader, kernel, device tree"],
+      ["cat /sys/class/thermal/thermal_zone0/temp", "CPU temperature (millidegrees)"],
+    ],
+    troubleshoot: [
+      {"error": "dmesg: read kernel buffer failed: Operation not permitted", "why": "Many systems only let root read the kernel log.", "fix": "sudo dmesg"},
+      {"error": "cat: /proc/1234/status: No such file or directory", "why": "That process has finished, so its /proc folder is gone.", "fix": "Find the current PID with ps aux."},
     ],
     mistakes: [
       "Thinking Linux = Ubuntu: Ubuntu is one distribution. Linux is the kernel inside it, and the same kernel runs your phone, routers and the Raspberry Pi.",
@@ -1286,6 +1319,9 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     concepts: [
       {
         title: "Process: a program with its own world",
+        examples: [
+          {"title": "Parent and child", "cmd": "echo \"my shell is $$\"\nps -o pid,ppid,comm", "out": "my shell is 785\n PID PPID COMMAND\n 785    1 bash\n 882  785 python3\n1031  785 camera_app\n1044  785 backup.sh\n1059  785 motor_ctrl", "note": "Every process except init has a parent (PPID). Here your shell is the parent of the programs it started."},
+        ],
         body: [
           "When you run a program, the kernel creates a process: a private virtual memory space (code, data, heap, stack), a table of open files, a PID, a user ID for permissions, and one thread to run it.",
           "Because each process has private memory, a bug in one can't corrupt another. That isolation is why your camera_app crashing doesn't take down sshd.",
@@ -1294,6 +1330,9 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "How a new process starts: fork, exec, wait",
+        examples: [
+          {"title": "The whole family", "cmd": "pstree -p", "out": "init(1)\n├─systemd-journald(494)\n├─sshd(591)\n├─cron(688)\n└─bash(785)\n  ├─python3(882)\n  ├─camera_app(1031)───3*[{threads}]\n  ├─backup.sh(1044)\n  └─motor_ctrl(1059)", "note": "init(1) at the top, then services, then your bash and everything it started."},
+        ],
         body: [
           "1) The shell calls fork(): the kernel makes a child that is a copy of the shell (thanks to copy-on-write, nothing is really copied until someone writes).  2) The child calls exec(\"/bin/ls\"), which throws away the shell's code and loads ls.  3) The parent shell calls wait() and sleeps until ls exits, then reads its exit code into $?.",
           "If a parent never calls wait(), its finished children stay as zombies (state Z). If a parent dies first, its children become orphans and are adopted by PID 1 (init/systemd), which reaps them.",
@@ -1302,6 +1341,10 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Threads: several workers sharing one process",
+        examples: [
+          {"title": "The threads of one process", "cmd": "ps -T -p 1031", "out": "  PID  SPID CMD\n 1031  1031 camera_app\n 1031  1032 capture\n 1031  1033 encode\n 1031  1034 network", "note": "Same PID, different SPID (thread ID). All four share camera_app's memory."},
+          {"title": "Count them", "cmd": "grep Threads /proc/1031/status", "out": "Threads:\t4", "note": "The kernel keeps this number up to date for every process."},
+        ],
         body: [
           "A thread is cheaper than a process: it shares the process's memory, so creating it and switching between threads of the same process doesn't change the memory map (no page-table switch, fewer TLB flushes).",
           "The price is safety: threads can overwrite each other's data, which is why they need locks (lesson 14). In Linux, the kernel schedules threads, not processes: each thread is a task with its own ID.",
@@ -1318,6 +1361,11 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Process states",
+        examples: [
+          {"title": "Who is running, who is waiting?", "cmd": "ps -o pid,stat,comm", "out": " PID STAT COMMAND\n 785    S bash\n 882    R python3\n1031    R camera_app\n1044    R backup.sh\n1059    S motor_ctrl", "note": "R running or ready, S sleeping (waiting for something), D waiting for hardware, Z finished but not collected, T stopped."},
+          {"title": "Stop and continue a process", "cmd": "kill -STOP 1044\nps -o pid,stat,comm | grep backup\nkill -CONT 1044\nps -o pid,stat,comm | grep backup", "out": "[backup.sh 1044 is stopped (state T). kill -CONT 1044 resumes it]\n1044    T backup.sh\n1044    S backup.sh", "note": "SIGSTOP freezes it (T), SIGCONT lets it carry on (S)."},
+          {"title": "Context switches", "cmd": "grep ctxt /proc/1031/status", "out": "voluntary_ctxt_switches:\t900\nnonvoluntary_ctxt_switches:\t4100", "note": "voluntary: it gave the CPU up itself (waiting for I/O). nonvoluntary: the scheduler took it away."},
+        ],
         body: [
           "R = running or ready to run, waiting for a CPU.  S = sleeping until something happens (a key press, data, a timer). Most processes are here most of the time.  D = uninterruptible sleep, usually waiting for disk or hardware. It can't be killed until the I/O finishes.  T = stopped (Ctrl+Z or a debugger).  Z = zombie: finished, waiting for its parent to read the exit code.",
         ],
@@ -1329,6 +1377,19 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "See the whole process family tree.", hint: "pstree -p", done: (sh) => ran(sh, /^pstree/) },
       { text: "List the threads of camera_app (PID 1031).", hint: "ps -T -p 1031", done: (sh) => ran(sh, /^ps\b.*-[TL]/) },
       { text: "Read camera_app's state, thread count and context switches from /proc.", hint: "cat /proc/1031/status", done: (sh) => ran(sh, /\/proc\/\d+\/status/) },
+    ],
+    quickRef: [
+      ["Command", "Shows you"],
+      ["echo $$", "your shell's PID"],
+      ["ps -o pid,ppid,stat,comm", "PIDs, parents and states"],
+      ["pstree -p", "the family tree"],
+      ["ps -T -p PID", "a process's threads"],
+      ["cat /proc/PID/status", "state, threads, context switches"],
+      ["kill -STOP / -CONT PID", "freeze / continue"],
+    ],
+    troubleshoot: [
+      {"error": "A Z (zombie) process won't go away", "why": "It has finished, but its parent never called wait() to collect it.", "fix": "Fix or restart the parent. Killing a zombie does nothing."},
+      {"error": "A D process won't die, even with kill -9", "why": "It is waiting inside a driver for hardware and can't be interrupted.", "fix": "Find the stuck device in dmesg; often only a reboot clears it."},
     ],
     mistakes: [
       "Saying a thread is \"a small process\": the key difference is that threads share one address space.",
@@ -1377,6 +1438,11 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "What Linux actually does for normal tasks: fair share by weight",
+        examples: [
+          {"title": "Nice value, priority and policy", "cmd": "ps -eo pid,ni,pri,cls,comm", "out": " PID NI PRI CLS COMMAND\n   1  0  20  TS init\n   2  0  20  TS [kthreadd]\n 494  0  20  TS systemd-journald\n 591  0  20  TS sshd\n 688  0  20  TS cron\n 785  0  20  TS bash\n 882  0  20  TS python3\n  14  0  20  TS [ksoftirqd/0]\n 152  - -51  FF [irq/45-gpio-button]\n1031  0  20  TS camera_app\n1044  0  20  TS backup.sh\n1059  0  20  TS motor_ctrl", "note": "NI is the nice value (-20 most important, 19 least). CLS TS means the normal fair scheduler."},
+          {"title": "Make a CPU hog nicer", "cmd": "renice -n 10 -p 1044\nps -eo pid,ni,comm | grep backup", "out": "1044 (process ID) old priority 0, new priority 10\n1044 10 backup.sh", "note": "Raising nice is allowed for your own processes. Lowering it below 0 needs root."},
+          {"title": "Being greedy needs root", "cmd": "renice -n -5 -p 882", "out": "renice: failed to set priority for 882 (process ID): Permission denied\n(Normal users may only make their tasks *less* important. Lowering nice needs sudo.)", "note": "Only root may make a process more important than normal."},
+        ],
         body: [
           "Linux's normal scheduler doesn't hand out fixed slices. Each task has a virtual runtime that grows as it runs, scaled by its nice weight (nice 0 = 1024, and each nice step changes the weight by about 1.25 times). The scheduler always picks the task that is furthest behind. CFS did this for 15 years; since kernel 6.6, EEVDF uses the same weighting and adds deadlines so short, interactive tasks get served sooner.",
           "The result: two busy tasks at nice 0 get 50/50. At nice 0 versus nice 10, the nice 0 task gets about 90% of the CPU. Pick the \"nice 0 vs nice 10\" preset with the Linux fair scheduler to see it.",
@@ -1385,6 +1451,11 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Real-time policies: when late means broken",
+        examples: [
+          {"title": "Check a process's policy", "cmd": "chrt -p 152", "out": "pid 152's current scheduling policy: SCHED_FIFO\npid 152's current scheduling priority: 50", "note": "The button's IRQ thread runs as SCHED_FIFO: it always runs before normal tasks."},
+          {"title": "Make the motor task real-time", "cmd": "sudo chrt -f -p 60 1059\nchrt -p 1059", "out": "pid 1059's current scheduling policy: SCHED_FIFO\npid 1059's current scheduling priority: 60", "note": "-f is SCHED_FIFO, 60 is the real-time priority (1 to 99)."},
+          {"title": "Real-time needs root", "cmd": "chrt -f -p 60 1059", "out": "chrt: failed to set pid 1059's policy: Operation not permitted (real-time scheduling needs sudo)", "note": "A runaway real-time task can freeze the board, so normal users aren't allowed."},
+        ],
         body: [
           "SCHED_FIFO and SCHED_RR tasks have a priority from 1 to 99 and always run before every normal task. A FIFO task keeps the CPU until it blocks or a higher real-time priority wakes up; there is no time slice. SCHED_RR is the same but rotates between tasks of equal priority.",
           "Use them for control loops, audio and motor control. Be careful: a buggy FIFO task in an endless loop can freeze everything below it. Linux keeps 5% of each second for normal tasks by default (RT throttling) so you can still log in and kill it. With the PREEMPT_RT patches, now part of the mainline kernel since 6.12, even most kernel code can be preempted, giving latencies in the tens of microseconds.",
@@ -1412,6 +1483,20 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "In the terminal, list processes with their nice value, priority and policy.", hint: "ps -eo pid,ni,pri,cls,comm", done: (sh) => ran(sh, /^ps\b.*\b(ni|cls)\b/) },
       { text: "backup.sh (PID 1044) is hogging the CPU. Make it nicer (nice 10).", hint: "renice -n 10 -p 1044", done: (sh) => (sh.sys.findProc(1044)?.nice ?? 0) >= 5 },
       { text: "Check the policy of the button's IRQ thread (PID 152), then make motor_ctrl (PID 1059) SCHED_FIFO priority 60.", hint: "chrt -p 152   then   sudo chrt -f -p 60 1059", done: (sh) => sh.sys.findProc(1059)?.policy === "FF" },
+    ],
+    quickRef: [
+      ["Command", "Does"],
+      ["ps -eo pid,ni,pri,cls,comm", "show nice, priority and policy"],
+      ["nice -n 10 CMD", "start CMD with lower priority"],
+      ["renice -n 10 -p PID", "change a running process's nice value"],
+      ["chrt -p PID", "show its policy"],
+      ["sudo chrt -f -p 60 PID", "SCHED_FIFO priority 60"],
+      ["sudo chrt -r -p 60 PID", "SCHED_RR priority 60"],
+    ],
+    troubleshoot: [
+      {"error": "renice: failed to set priority for 882 (process ID): Permission denied", "why": "Only root may lower nice below 0 (make a process greedier).", "fix": "sudo renice, or raise nice on the other processes instead."},
+      {"error": "chrt: failed to set pid 1059's policy: Operation not permitted", "why": "Real-time policies need root (or CAP_SYS_NICE).", "fix": "sudo chrt -f -p 60 1059"},
+      {"error": "The whole board froze after making a task real-time", "why": "A SCHED_FIFO task in an endless loop never gives the CPU up.", "fix": "Make real-time tasks sleep or wait in their loop, and keep their work short."},
     ],
     mistakes: [
       "Saying a higher nice value means higher priority: it is the opposite. nice 19 is the most polite (least CPU).",
@@ -1446,6 +1531,10 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     concepts: [
       {
         title: "From the STM32 to virtual memory",
+        examples: [
+          {"title": "How much memory is there?", "cmd": "free -h", "out": "               total        used        free      shared  buff/cache   available\nMem:           925Mi       142Mi       596Mi       2.1Mi       185Mi       763Mi\nSwap:          100Mi          0B       100Mi", "note": "available is what new programs can still get without anything being thrown out."},
+          {"title": "The kernel's detailed view", "cmd": "head -n 3 /proc/meminfo", "out": "MemTotal:         948056 kB\nMemFree:          611204 kB\nMemAvailable:     782340 kB", "note": "free reads its numbers from this file."},
+        ],
         body: [
           "On the STM32, 0x20000000 is always the same SRAM cell, and any code can write anywhere, including over other code. On Linux every process sees its own private address space, from 0 up to a very large number, and the MMU translates every single access into a physical address.",
           "That gives three big wins: isolation (a process can't even name another process's memory), flexibility (memory doesn't need to be contiguous in RAM), and efficiency (pages are only loaded when first touched, and identical pages such as library code are shared).",
@@ -1460,6 +1549,10 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "The layout of a process",
+        examples: [
+          {"title": "Code, data, heap, stack", "cmd": "cat /proc/1031/maps", "out": "00400000-00452000 r-xp 00000000 b3:02 4012  /usr/bin/camera_app      <- code (text): read + execute\n00462000-00464000 rw-p 00052000 b3:02 4012  /usr/bin/camera_app      <- global variables (data, bss)\n01a3c000-01e5d000 rw-p 00000000 00:00 0     [heap]                   <- malloc() memory, grows up\n7f8a100000-7f8a2a0000 r-xp 00000000 b3:02 811  /usr/lib/libc.so.6     <- shared library code\n7f8a400000-7f8a800000 rw-p 00000000 00:00 0     [stack:capture]          <- a thread's own stack\n7ffd5e000000-7ffd5e021000 rw-p 00000000 00:00 0 [stack]               <- main thread stack, grows down", "note": "Each line is one region of camera_app's virtual memory, with its permissions (r w x p)."},
+          {"title": "Just the stack and heap", "cmd": "grep -E 'heap|stack' /proc/1031/maps", "out": "01a3c000-01e5d000 rw-p 00000000 00:00 0     [heap]                   <- malloc() memory, grows up\n7f8a400000-7f8a800000 rw-p 00000000 00:00 0     [stack:capture]          <- a thread's own stack\n7ffd5e000000-7ffd5e021000 rw-p 00000000 00:00 0 [stack]               <- main thread stack, grows down", "note": "The heap grows up from below, the stack grows down from the top."},
+        ],
         body: [
           "From low to high addresses: the program's code (text, read-only and executable), its global variables (data and bss), the heap that grows upward when you malloc, shared libraries like libc, and at the top the stack that grows downward. Each thread gets its own stack.",
         ],
@@ -1467,6 +1560,10 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "What happens on a segmentation fault",
+        examples: [
+          {"title": "A program that crashes", "cmd": "/opt/demos/bad_pointer\necho \"exit code: $?\"", "out": "writing through p...\nSegmentation fault (core dumped)\nexit code: 139", "note": "139 = 128 + 11, and signal 11 is SIGSEGV."},
+          {"title": "The kernel writes it down", "cmd": "/opt/demos/bad_pointer\ndmesg | tail -n 1", "out": "writing through p...\nSegmentation fault (core dumped)\n[  754.200000] bad_pointer[1200]: segfault at 0 ip 0000aaaab2c10754 sp 0000ffffe3a1c9e0 error 6 in bad_pointer[aaaab2c10000+1000]", "note": "The address it tried (0) and where in the program it happened."},
+        ],
         body: [
           "1) The program writes through a pointer to address 0.  2) The MMU looks it up: no page is mapped there, so it raises a page-fault exception.  3) The kernel's page-fault handler checks: is this address in one of the process's valid areas? No.  4) The kernel sends signal SIGSEGV to the process. Its default action is to terminate (and dump core).  5) The shell sees the process died from signal 11 and prints \"Segmentation fault\"; the exit status is 128 + 11 = 139.",
           "Valid page faults happen constantly and are normal: the first touch of new heap memory, a page of a program not yet loaded from disk (major fault), or a copy-on-write page after fork().",
@@ -1486,6 +1583,19 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "Look at camera_app's memory layout.", hint: "cat /proc/1031/maps", done: (sh) => ran(sh, /\/proc\/\d+\/maps/) },
       { text: "Read the crashing program's source, then run it.", hint: "cat /opt/demos/bad_pointer.c   then   /opt/demos/bad_pointer", done: (sh) => runs(sh, /bad_pointer$/).some((e) => e.status === 139) },
       { text: "Find the kernel's record of the segfault.", hint: "dmesg | tail -n 3", done: (sh) => runs(sh, /^dmesg/).some((e) => /segfault/.test(e.out)) },
+    ],
+    quickRef: [
+      ["Command", "Shows you"],
+      ["free -h", "total, used and available memory"],
+      ["cat /proc/meminfo", "the detailed numbers"],
+      ["cat /proc/PID/maps", "a process's memory regions"],
+      ["cat /proc/PID/status | grep Vm", "its memory use (VmRSS is what's really in RAM)"],
+      ["dmesg | tail", "segfault and out-of-memory messages"],
+    ],
+    troubleshoot: [
+      {"error": "Segmentation fault (core dumped)", "why": "The program used an address it isn't allowed to (NULL, freed or out of range memory).", "fix": "Build with -g and run it in gdb, or check pointers before using them."},
+      {"error": "Out of memory: Killed process 1031 (camera_app)", "why": "RAM ran out and the kernel's OOM killer stopped the biggest process.", "fix": "Find the leak (memory growing over time in VmRSS), or reduce buffers."},
+      {"error": "Exit code 139", "why": "128 + 11: the program was killed by signal 11, SIGSEGV.", "fix": "Same as a segmentation fault."},
     ],
     mistakes: [
       "Thinking a pointer value is a RAM address on Linux: it is a virtual address, only meaningful inside that process.",
@@ -1618,6 +1728,11 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Watch the interrupt count",
+        examples: [
+          {"title": "All the interrupt counters", "cmd": "cat /proc/interrupts", "out": "           CPU0       CPU1\n 11:     754200     739116     GICv2  30 Level     arch_timer\n 23:      48211          0     GICv2  66 Level     mmc0\n 31:       2290          0     GICv2 153 Level     dwc2_usb\n 45:          3          0  pinctrl  27 Edge      gpio-button\n 52:        611          0     GICv2 121 Level     ttyS0 (uart)\nIPI0:      9112       8807       Rescheduling interrupts", "note": "One row per interrupt line, one column per CPU core."},
+          {"title": "Just the button", "cmd": "grep gpio-button /proc/interrupts", "out": " 45:          3          0  pinctrl  27 Edge      gpio-button", "note": "Press the button in the panel and run this again: the number goes up."},
+          {"title": "Find the interrupt threads", "cmd": "ps -eo pid,cls,rtprio,comm | grep -E 'irq|softirq'", "out": "  14  TS      - [ksoftirqd/0]\n 152  FF     50 [irq/45-gpio-button]", "note": "Threaded handlers run as FF (SCHED_FIFO) with priority 50, above all normal programs."},
+        ],
         body: ["/proc/interrupts shows every IRQ and how many times it fired on each CPU. Read it, press the button in the Board panel a few times, and read it again: line 45 (gpio-button) goes up."],
         example: { cmd: "cat /proc/interrupts", out: "           CPU0       CPU1\n 11:     754210     739125  GICv2  30 Level  arch_timer\n...\n 45:          3          0  pinctrl 27 Edge  gpio-button", note: "Edge = triggered on a change, like EXTI rising/falling. arch_timer is the scheduler tick, firing all the time." },
       },
@@ -1626,6 +1741,18 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "Read the interrupt counters.", hint: "cat /proc/interrupts", done: (sh) => sh.sys.irqReads.length > 0 },
       { text: "Press the button in the Board panel a few times, then read them again: IRQ 45 should have grown.", hint: "press the button, then   cat /proc/interrupts", done: (sh) => { const r = sh.sys.irqReads; return r.length > 1 && r[r.length - 1] > r[0]; } },
       { text: "Find the threaded IRQ handler and the softirq thread among the processes, with their policy.", hint: "ps -eo pid,cls,rtprio,comm", done: (sh) => runs(sh, /^ps\b.*\bcls\b/).some((e) => /irq\//.test(e.out)) },
+    ],
+    quickRef: [
+      ["Command", "Shows you"],
+      ["cat /proc/interrupts", "how many times each IRQ fired, per CPU"],
+      ["grep NAME /proc/interrupts", "one device's count"],
+      ["ps -eo pid,cls,rtprio,comm", "threaded IRQ handlers (irq/N-name) and softirq threads"],
+      ["dmesg | grep -i irq", "IRQ setup messages and errors"],
+    ],
+    troubleshoot: [
+      {"error": "The IRQ count doesn't change when you press the button", "why": "The interrupt isn't set up: wrong pin in the device tree, or the driver didn't load.", "fix": "Check dmesg for the driver, and the pin in the device tree."},
+      {"error": "irq 45: nobody cared (try booting with the \"irqpoll\" option)", "why": "The interrupt keeps firing and no handler says it was theirs, so the kernel turns it off.", "fix": "The handler must clear the interrupt in the hardware and return IRQ_HANDLED."},
+      {"error": "BUG: scheduling while atomic", "why": "Something that may sleep (a mutex, msleep, a big kmalloc) was used in an interrupt handler.", "fix": "Move that work to the threaded handler or a workqueue."},
     ],
     mistakes: [
       "Calling something that may sleep in a top half (mutex_lock, msleep, I2C transfers): the kernel warns \"scheduling while atomic\" or locks up.",
@@ -1658,6 +1785,9 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     concepts: [
       {
         title: "Everything open is a numbered file descriptor",
+        examples: [
+          {"title": "What a process has open", "cmd": "ls -l /proc/1031/fd", "out": "total 28\nlrwx------ 1 learner learner  4096 19 Dec 18:12 0 -> /dev/null\nlrwx------ 1 learner learner  4096 19 Dec 18:12 1 -> /var/log/camera.log\nlrwx------ 1 learner learner  4096 19 Dec 18:12 2 -> /var/log/camera.log\nlrwx------ 1 learner learner  4096 19 Dec 18:12 3 -> /dev/video0\nlrwx------ 1 learner learner  4096 19 Dec 18:12 4 -> socket:[20481]\nlrwx------ 1 learner learner  4096 19 Dec 18:12 5 -> pipe:[19876]\nlrwx------ 1 learner learner  4096 19 Dec 18:12 6 -> anon_inode:[eventfd]", "note": "0 stdin, 1 stdout, 2 stderr, then whatever it opened: here the camera and a network socket.", "check": false},
+        ],
         body: [
           "When a program calls open(\"/dev/ttyS0\", O_RDWR), the kernel returns the lowest free number, say 3. From then on the program just says read(3, …) and write(3, …). The same calls work for files, serial ports, pipes and network sockets, which is the \"everything is a file\" idea from lesson 0, seen from C.",
           "Every process starts with three already open: 0 (stdin, the keyboard), 1 (stdout, the screen) and 2 (stderr, also the screen, kept separate so errors don't get mixed into data).",
@@ -1666,6 +1796,12 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Redirection and pipes, from the inside",
+        examples: [
+          {"title": "Output and errors to separate files", "cmd": "ls notes.txt nothing.txt > out.txt 2> err.txt\ncat out.txt\ncat err.txt", "out": "notes.txt\nls: cannot access 'nothing.txt': No such file or directory", "note": "> is short for 1>, and 2> sends descriptor 2 (errors) somewhere else."},
+          {"title": "Both to the same file", "cmd": "ls notes.txt nothing.txt > all.txt 2>&1\ncat all.txt", "out": "notes.txt\nls: cannot access 'nothing.txt': No such file or directory", "note": "2>&1 means \"send errors wherever 1 is going now\". The order matters: it must come after > all.txt."},
+          {"title": "Throw errors away", "cmd": "ls notes.txt nothing.txt 2> /dev/null", "out": "notes.txt", "note": "/dev/null swallows anything written to it."},
+          {"title": "A pipe connects stdout to stdin", "cmd": "ps aux | grep -c python", "out": "1", "note": "The | gives grep's descriptor 0 the other end of ps's descriptor 1."},
+        ],
         body: [
           "Before starting a command, the shell rearranges its file descriptors. For ls > out.txt, it opens out.txt and puts it at fd 1 (the dup2() call), then runs ls. ls has no idea: it just writes to fd 1 as always.",
           "For a | b, the shell asks the kernel for a pipe (the pipe() call gives two fds, a read end and a write end), starts both programs, and connects a's fd 1 to the write end and b's fd 0 to the read end. Both run at the same time; if b is slow, a blocks when the pipe's buffer (64 KB) is full.",
@@ -1674,6 +1810,10 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Signals: tapping a process on the shoulder",
+        examples: [
+          {"title": "The list of signals", "cmd": "kill -l", "out": " 1) SIGHUP\n 2) SIGINT\n 3) SIGQUIT\n 4) SIGILL\n 6) SIGABRT\n 8) SIGFPE\n 9) SIGKILL\n10) SIGUSR1\n11) SIGSEGV\n12) SIGUSR2\n13) SIGPIPE\n14) SIGALRM\n15) SIGTERM\n17) SIGCHLD\n18) SIGCONT\n19) SIGSTOP\n20) SIGTSTP\n28) SIGWINCH", "note": "The ones you'll use: 2 INT (Ctrl+C), 9 KILL, 15 TERM (the default), 10 USR1, 19 STOP, 18 CONT."},
+          {"title": "Ask for status, then stop politely", "cmd": "kill -USR1 1059\nkill 1059", "out": "[motor_ctrl caught SIGUSR1: printing its status]\nmotor_ctrl: speed=1200rpm temp=41C errors=0\n[motor_ctrl caught SIGTERM: ramping the motor down safely, closing files, then exiting]", "note": "The program chose what to do with each signal: print status, then stop the motor safely."},
+        ],
         body: [
           "A signal interrupts a process wherever it is and runs a handler, or the default action: terminate, dump core, stop or ignore. Ctrl+C sends SIGINT to the foreground program; kill PID sends SIGTERM; a crash sends SIGSEGV; a child ending sends SIGCHLD to its parent.",
           "Two signals can't be caught or ignored: SIGKILL (9) and SIGSTOP. That's why kill -9 always works, and also why it's a last resort: the program gets no chance to save files, release hardware or stop a motor. Always try SIGTERM first.",
@@ -1719,6 +1859,23 @@ export const LINUX_LESSONS: LinuxLesson[] = [
         done: (sh) => sh.sys.signals.some((x) => x.sig === "INT-trapped"),
       },
     ],
+    quickRef: [
+      ["Write", "Meaning"],
+      ["> F  /  2> F", "send output / errors to F"],
+      ["> F 2>&1", "both to F"],
+      ["2> /dev/null", "throw errors away"],
+      ["A | B", "A's output becomes B's input"],
+      ["kill -l", "list signals"],
+      ["kill -USR1 PID", "a custom signal"],
+      ["kill PID", "SIGTERM: please stop"],
+      ["kill -9 PID", "SIGKILL: stop now, no cleanup"],
+      ["trap 'CMD' TERM INT", "run CMD when the signal arrives"],
+    ],
+    troubleshoot: [
+      {"error": "Errors still appear on screen after > out.txt", "why": "> only redirects stdout (1); errors go to stderr (2).", "fix": "Add 2> err.txt, or 2>&1 to send them to the same place."},
+      {"error": "2>&1 > all.txt still prints errors", "why": "The order matters: 2>&1 copied where 1 pointed before the > changed it.", "fix": "Write > all.txt 2>&1"},
+      {"error": "The program left a half-written file after kill -9", "why": "SIGKILL can't be caught, so it had no chance to clean up.", "fix": "Use kill (SIGTERM) first and handle it in the program."},
+    ],
     mistakes: [
       "Reaching for kill -9 first: the program can't clean up. Send SIGTERM, wait a moment, and only then use -9.",
       "Writing 2>&1 > file and expecting both in the file: order matters. > file 2>&1 is the one that works.",
@@ -1757,6 +1914,9 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     concepts: [
       {
         title: "Why not just compile on the board?",
+        examples: [
+          {"title": "Two machines, two CPUs", "cmd": "uname -m\nssh learner@embedded-lab uname -m", "out": "x86_64\naarch64", "note": "The PC is x86_64, the board aarch64. A program built for one won't run on the other."},
+        ],
         body: [
           "You can on a big board, but a real product board may have 256 MB of RAM, a slow CPU and no compiler installed at all; building a large program there could take hours or simply fail. Your PC does the same job in seconds.",
           "So the normal loop is: edit on the PC, build with the cross compiler, copy to the board (scp, NFS or a new image), run and test, repeat. Lesson 0 said the board's CPU is ARM; this lesson's terminal is a different machine, your PC (dev-pc, x86-64), which can reach the board learner@embedded-lab over the network.",
@@ -1771,6 +1931,11 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Step by step: what gcc really does",
+        examples: [
+          {"title": "Build and run natively", "cmd": "gcc hello.c -o hello\n./hello", "out": "Hello from C!\nBuilt for: x86-64, the PC's CPU", "note": "On the PC, for the PC."},
+          {"title": "Cross-compile for the board", "cmd": "aarch64-linux-gnu-gcc hello.c -o hello_arm\nfile hello_arm", "out": "hello_arm: ELF 64-bit LSB pie executable, ARM aarch64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-linux-aarch64.so.1, for GNU/Linux 3.7.0, not stripped", "note": "Same source, different compiler, ARM machine code."},
+          {"title": "Forgetting a library is a link error", "cmd": "aarch64-linux-gnu-gcc led.c -o led", "out": "aarch64-linux-gnu-ld: /tmp/cc8Hq2Xa.o: in function `main':\nled.c:(.text.startup+0x18): undefined reference to `gpiod_chip_open'\naarch64-linux-gnu-ld: led.c:(.text.startup+0x2c): undefined reference to `gpiod_chip_get_line'\ncollect2: error: ld returned 1 exit status\n(Hint: the compiler found gpiod.h, but the code of those functions is in the library. Add -lgpiod at the end.)", "note": "It compiled fine, but the linker couldn't find gpiod_chip_open. Add -lgpiod."},
+        ],
         body: [
           "1) Preprocess: handle #include and #define, and pick #if blocks. hello.c uses #if defined(__aarch64__), which each compiler answers differently, so the same source says which CPU it was built for. 2) Compile: turn C into assembly for one CPU. 3) Assemble: turn that into machine code (an object file .o). 4) Link: join the object file with the C library and any -l libraries into an ELF program.",
           "Errors tell you which step failed. \"fatal error: gpiod.h: No such file or directory\" is the preprocessor (it can't find a header). \"expected ';'\" is the compiler. \"undefined reference to `gpiod_chip_open'\" is the linker: the header promised the function exists, but you didn't say which library contains it. Add -lgpiod, which means \"link libgpiod.so\".",
@@ -1779,6 +1944,10 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "How Linux knows who can run a program",
+        examples: [
+          {"title": "Compare the two builds", "cmd": "gcc hello.c -o hello\naarch64-linux-gnu-gcc hello.c -o hello_arm\nfile hello hello_arm", "out": "hello: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, for GNU/Linux 3.2.0, not stripped\nhello_arm: ELF 64-bit LSB pie executable, ARM aarch64, version 1 (SYSV), dynamically linked, interpreter /lib/ld-linux-aarch64.so.1, for GNU/Linux 3.7.0, not stripped", "note": "file reads the header at the start of the program (the ELF header), which says which CPU it's for."},
+          {"title": "Run the wrong one", "cmd": "aarch64-linux-gnu-gcc hello.c -o hello_arm\n./hello_arm", "out": "bash: ./hello_arm: cannot execute binary file: Exec format error\n(This program was built for ARM (aarch64), but this computer is x86-64.)", "note": "\"cannot execute binary file\" means it was built for another CPU."},
+        ],
         body: [
           "Every program starts with an ELF header that names its architecture. When you run ./hello_arm, the kernel's execve() reads that header, sees ARM code on an x86 CPU, and refuses with \"Exec format error\". The file command reads the same header for you.",
           "QEMU's user mode can still run it on the PC by translating each ARM instruction. A dynamically linked program also needs the ARM loader and C library (ld-linux-aarch64.so.1, libc.so.6), so you point QEMU at the sysroot with -L. Or link everything inside the program with -static, which makes it bigger but self-contained.",
@@ -1795,6 +1964,9 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "make: building with one word",
+        examples: [
+          {"title": "Build only what changed", "cmd": "make CROSS_COMPILE=aarch64-linux-gnu-\nmake CROSS_COMPILE=aarch64-linux-gnu-", "out": "aarch64-linux-gnu-gcc -Wall -O2 -o hello hello.c\naarch64-linux-gnu-gcc -Wall -O2 -o led led.c -lgpiod\nmake: Nothing to be done for 'all'.", "note": "The second make has nothing to do: the programs are newer than their sources."},
+        ],
         body: [
           "Typing long gcc lines gets old fast, so projects have a Makefile. Each rule says target: what it needs, then a tab-indented command. make compares file times and rebuilds only targets older than their sources.",
           "The common embedded trick is the CROSS_COMPILE variable: the Makefile uses CC = $(CROSS_COMPILE)gcc, so plain make builds for the PC and make CROSS_COMPILE=aarch64-linux-gnu- builds for the board. The Linux kernel and U-Boot use exactly this variable. If the programs already exist, make says \"Nothing to be done\", so run make clean when switching between PC and board builds.",
@@ -1813,6 +1985,23 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "Copy led to the board's home folder.", hint: "scp led learner@embedded-lab:", done: (sh) => !!sh.board.sys.find("/home/learner/led")?.content.startsWith("\u007fELF") },
       { text: "Run led on the board over ssh and watch the LED blink.", hint: "ssh learner@embedded-lab ./led", done: (sh) => sh.board.sys.cLedToggles >= 2 },
       { text: "Rebuild everything for the board with make and CROSS_COMPILE.", hint: "make clean   then   make CROSS_COMPILE=aarch64-linux-gnu-", done: (sh) => runs(sh, /^make\b.*CROSS_COMPILE=aarch64-linux-gnu-/).some((e) => e.status === 0 && /aarch64-linux-gnu-gcc/.test(e.out)) },
+    ],
+    quickRef: [
+      ["Command", "Does"],
+      ["gcc x.c -o x", "build for this machine"],
+      ["aarch64-linux-gnu-gcc x.c -o x", "build for 64-bit ARM"],
+      ["file x", "which CPU a program is for"],
+      ["-lgpiod", "link with libgpiod"],
+      ["qemu-aarch64 -L /usr/aarch64-linux-gnu ./x", "run an ARM program on the PC"],
+      ["scp x learner@embedded-lab:", "copy it to the board"],
+      ["ssh learner@embedded-lab ./x", "run it there"],
+      ["make CROSS_COMPILE=aarch64-linux-gnu-", "rebuild everything for the board"],
+    ],
+    troubleshoot: [
+      {"error": "cannot execute binary file: Exec format error", "why": "It was built for a different CPU.", "fix": "Check with file, then rebuild with the right compiler."},
+      {"error": "undefined reference to `gpiod_chip_open'", "why": "A link error: the library wasn't given to the linker.", "fix": "Add -lgpiod at the end of the command."},
+      {"error": "fatal error: gpiod.h: No such file or directory", "why": "The library's header isn't installed for the cross compiler.", "fix": "Install the ARM version of the -dev package, or point -I at your sysroot."},
+      {"error": "error: expected ';' before '}' token", "why": "A missing semicolon on the line before.", "fix": "Read the line and column in the message and look just before it."},
     ],
     mistakes: [
       "Copying a program built with plain gcc to the board: it is x86 code, so the board says Exec format error. Check with file before copying.",
@@ -1872,6 +2061,10 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "The command-line tools first",
+        examples: [
+          {"title": "The GPIO chips", "cmd": "gpiodetect", "out": "gpiochip0 [pinctrl-embedded] (54 lines)", "note": "Usually one chip on a small board. Big SoCs like the Jetson have several.", "on": "board"},
+          {"title": "Read the button", "cmd": "gpioget gpiochip0 27", "out": "1", "note": "1 = released. Hold the button in the panel and run it again to see 0.", "on": "board"},
+        ],
         body: [
           "libgpiod comes with four tools that are perfect for checking wiring before writing code. gpiodetect lists the chips, gpioinfo lists each chip's lines with names, direction and who is using them, gpioget reads lines and gpioset writes them.",
           "These run on the board, so either log in with ssh learner@embedded-lab first or put the command after ssh learner@embedded-lab.",
@@ -1913,6 +2106,22 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       { text: "Rebuild led for the board, copy it and run it: the LED should blink 5 times.", hint: "make CROSS_COMPILE=aarch64-linux-gnu- led   then   scp led learner@embedded-lab:   then   ssh learner@embedded-lab ./led", done: (sh) => { const n = sh.board.sys.find("/home/learner/led"); return !!n && /"blinks":5\b/.test(n.content) && sh.board.sys.cLedToggles >= 10; } },
       { text: "Run the ARM build of led on the PC with QEMU and read why it fails there.", hint: "qemu-aarch64 -L /usr/aarch64-linux-gnu ./led", done: (sh) => runs(sh, /^qemu-aarch64\b.*\bled\b/).some((e) => e.status === 1) },
+    ],
+    quickRef: [
+      ["Command / call", "Does"],
+      ["gpiodetect", "list GPIO chips"],
+      ["gpioinfo", "list lines with their names and users"],
+      ["gpioset gpiochip0 17=1", "drive line 17 high"],
+      ["gpioget gpiochip0 27", "read line 27"],
+      ["gpiod_chip_open(\"/dev/gpiochip0\")", "open the chip in C"],
+      ["gpiod_line_request_output(...)", "claim a line as output"],
+      ["gpiod_line_set_value(line, 1)", "write it"],
+      ["gpiod_line_release(line)", "give it back"],
+    ],
+    troubleshoot: [
+      {"error": "gpioset: error setting the GPIO line values: Device or resource busy", "why": "Another program (or the sysfs export) already owns that line.", "fix": "gpioinfo shows who uses it. Stop that program or unexport the pin."},
+      {"error": "gpiodetect: unable to access GPIO chips: Permission denied", "why": "/dev/gpiochip0 belongs to root or the gpio group.", "fix": "sudo, or add your user to the gpio group."},
+      {"error": "The LED doesn't change but no error", "why": "Wrong line number: header pin numbers aren't GPIO line numbers.", "fix": "Check gpioinfo and the board's pinout."},
     ],
     mistakes: [
       "Using global sysfs numbers with libgpiod: libgpiod wants the chip and the line offset on that chip (gpiochip0 line 17), and the two can differ on boards with several chips.",
