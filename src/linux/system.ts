@@ -3,6 +3,9 @@
 // It is not a real kernel: it behaves like one for the commands the lessons teach, instantly,
 // so every lesson can check what the learner did.
 
+import { Net } from "./net";
+import { TCP_CLIENT_C, TCP_SERVER_C, UDP_CLIENT_C, UDP_SERVER_C } from "./netsrc";
+
 export interface FileNode {
   kind: "file" | "dir" | "dev";
   name: string;
@@ -135,13 +138,34 @@ export class LinuxSystem {
   /** How many times a compiled C program switched the LED (set by the C runner). */
   cLedToggles = 0;
 
-  constructor(machine: "board" | "pc" = "board") {
+  /** The home network this machine is on (shared with the other machine in two-machine lessons). */
+  net: Net;
+  /** Reads of the CPU temperature so far (it drifts a little each time). */
+  private tempReads = 0;
+
+  constructor(machine: "board" | "pc" = "board", net?: Net) {
     this.machine = machine;
     this.arch = machine === "pc" ? "x86_64" : "aarch64";
     if (machine === "pc") this.hostname = "dev-pc";
     this.root = dir("", 0o755, "root");
     this.build();
-    if (machine === "pc") this.buildPc();
+    if (machine === "pc") {
+      this.buildPc();
+      this.mkdirs("/home/learner/project/net", 0o755, "learner");
+      this.writeNew("/home/learner/project/net/tcp_client.c", TCP_CLIENT_C, 0o644, "learner");
+      this.writeNew("/home/learner/project/net/udp_client.c", UDP_CLIENT_C, 0o644, "learner");
+    }
+    this.net = net ?? new Net();
+    this.net.attach(this);
+    this.writeNew("/etc/hosts", `127.0.0.1\tlocalhost\n127.0.1.1\t${this.hostname}\n\n# The other machines on the home network\n192.168.1.1\trouter\n192.168.1.10\tdev-pc\n192.168.1.50\tembedded-lab\n`, 0o644, "root");
+    if (machine === "board") {
+      this.mkdirs("/home/learner/net", 0o755, "learner");
+      this.writeNew("/home/learner/net/tcp_server.c", TCP_SERVER_C, 0o644, "learner");
+      this.writeNew("/home/learner/net/udp_server.c", UDP_SERVER_C, 0o644, "learner");
+      this.mkdirs("/sys/class/thermal/thermal_zone0", 0o755, "root");
+      this.dyn("/sys/class/thermal/thermal_zone0/temp", () => `${46250 + 250 * (this.tempReads++ % 5)}\n`);
+      this.writeNew("/sys/class/thermal/thermal_zone0/type", "cpu-thermal\n", 0o444, "root");
+    }
   }
 
   /** The developer PC: an x86 machine with a cross toolchain and a C project for the board. */

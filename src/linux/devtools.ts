@@ -18,6 +18,30 @@ export interface Elf {
   out: string[];
   /** For programs that blink an LED through libgpiod. */
   gpio?: { line: number; blinks: number };
+  /** For socket programs: what they do on the network. */
+  net?: NetModel;
+}
+
+/** What the compiler learned about a socket program. */
+export interface NetModel {
+  role: "tcp-server" | "tcp-client" | "udp-server" | "udp-client";
+  /** The port as the program really uses it (byte-swapped if htons was forgotten). */
+  port: number;
+  /** The address it connects or sends to (clients), or binds to (servers). */
+  addr: string;
+  /** Text it sends: the request (clients) or the reply (TCP servers). */
+  send: string;
+  /** The variable or literal passed to send(), so printf can show it. */
+  sendArg: string;
+  /** Keeps serving after the first client (a while (1) loop). */
+  loop: boolean;
+  /** printf calls before the first network call, then those after it, with their argument names. */
+  start: { fmt: string; args: string[] }[];
+  each: { fmt: string; args: string[] }[];
+  /** perror() labels, so errors print the way the program wrote them. */
+  perror: Record<string, string>;
+  /** sendto() called this many times (UDP clients), from a for loop count if any. */
+  repeat: number;
 }
 
 const MARK = "\u0000EDA-ELF:";
@@ -46,7 +70,7 @@ export function describeElf(content: string): string {
   return `ELF 64-bit LSB ${e.static ? "executable" : "pie executable"}, ${arm ? "ARM aarch64" : "x86-64"}, version 1 (SYSV), ${link}, for GNU/Linux ${arm ? "3.7.0" : "3.2.0"}, not stripped`;
 }
 
-const STD_HEADERS = new Set(["stdio.h", "stdlib.h", "string.h", "unistd.h", "stdint.h", "stdbool.h", "errno.h", "fcntl.h", "signal.h", "time.h", "math.h", "sys/ioctl.h", "sys/types.h", "sys/stat.h", "linux/gpio.h"]);
+const STD_HEADERS = new Set(["stdio.h", "stdlib.h", "string.h", "unistd.h", "stdint.h", "stdbool.h", "errno.h", "fcntl.h", "signal.h", "time.h", "math.h", "sys/ioctl.h", "sys/types.h", "sys/stat.h", "linux/gpio.h", "sys/socket.h", "netinet/in.h", "arpa/inet.h", "netdb.h"]);
 
 function unescapeC(s: string) {
   return s.replace(/\\(n|t|\\|"|0)/g, (_m, c) => (c === "n" ? "\n" : c === "t" ? "\t" : c === "0" ? "" : c)).replace(/%%/g, "%");
@@ -130,7 +154,57 @@ export function compileC(name: string, src: string, arch: Elf["arch"], opts: { l
     const lineArg = /gpiod_chip_get_line\s*\(\s*\w+\s*,\s*(\w+)\s*\)/.exec(all)?.[1] ?? "17";
     elf.gpio = { line: /^\d+$/.test(lineArg) ? Number(lineArg) : num(lineArg, 17), blinks: Math.min(blinks, 20) };
   }
+  if (/\bsocket\s*\(/.test(all)) {
+    const m = netModel(code.map((c) => c.text).join("\n"), defs);
+    if (typeof m === "string") return { ok: false, msg: `${name}: ${m}\n` };
+    elf.net = m;
+  }
   return { ok: true, msg: "", elf };
+}
+
+/** Reads a socket program closely enough to act it out on the simulated network. */
+function netModel(src: string, defs: Map<string, string>): NetModel | string {
+  const val = (x: string) => defs.get(x) ?? x;
+  const lit = (x: string | undefined): string | null => {
+    if (!x) return null;
+    x = val(x.trim());
+    const q = /^"((?:[^"\\]|\\.)*)"$/.exec(x);
+    if (q) return unescapeC(q[1]);
+    const v = new RegExp(`\\b${x.replace(/\W/g, "")}\\s*(?:\\[\\s*\\d*\\s*\\])?\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"`).exec(src);
+    return v ? unescapeC(v[1]) : null;
+  };
+  const udp = /SOCK_DGRAM/.test(src);
+  const server = /\bbind\s*\(/.test(src);
+  if (!udp && server && !/\blisten\s*\(/.test(src)) return "error: this TCP server never calls listen(), so clients will be refused (add listen(server_fd, 5) after bind)";
+  if (!udp && server && !/\baccept\s*\(/.test(src)) return "error: this TCP server never calls accept(), so it can't take a client (add accept() inside the loop)";
+  const pm = /sin_port\s*=\s*(htons\s*\(\s*)?([\w]+)/.exec(src);
+  let port = pm ? Number(val(pm[2])) : 0;
+  if (pm && !pm[1] && port) port = ((port & 0xff) << 8) | (port >> 8);
+  const am = /inet_pton\s*\(\s*AF_INET\s*,\s*([^,]+),/.exec(src) ?? /inet_addr\s*\(\s*([^)]+)\)/.exec(src);
+  const addr = /INADDR_ANY/.test(src) && server ? "0.0.0.0" : lit(am?.[1]) ?? (server ? "0.0.0.0" : "127.0.0.1");
+  const sm = /\b(?:send|sendto|write)\s*\(\s*\w+\s*,\s*([^,]+),/.exec(src);
+  const send = lit(sm?.[1]) ?? "";
+  const lines = src.split("\n");
+  const firstNet = lines.findIndex((l) => /\b(accept|connect|recvfrom|sendto|recv)\s*\(/.test(l));
+  const prints = (from: number, to: number) => {
+    const out: { fmt: string; args: string[] }[] = [];
+    for (const m of lines.slice(from, to).join("\n").matchAll(/\bprintf\s*\(\s*"((?:[^"\\]|\\.)*)"\s*((?:,[^;]*)?)\)\s*;/g))
+      out.push({ fmt: unescapeC(m[1]).replace(/%%/g, "%"), args: m[2].split(",").map((a) => a.trim()).filter(Boolean) });
+    return out;
+  };
+  const perror: Record<string, string> = {};
+  for (const m of src.matchAll(/(\w+)\s*\([^;]*\)\s*<\s*0\s*\)\s*\{?\s*perror\s*\(\s*"([^"]*)"\s*\)/g)) perror[m[1]] = m[2];
+  for (const k of ["socket", "bind", "listen", "accept", "connect", "sendto", "recvfrom"]) if (!perror[k] && new RegExp(`perror\\s*\\(\\s*"${k}"`).test(src)) perror[k] = k;
+  const loopN = /for\s*\([^;]*;\s*\w+\s*<\s*(\w+)/.exec(src)?.[1];
+  return {
+    role: `${udp ? "udp" : "tcp"}-${server ? "server" : "client"}` as NetModel["role"],
+    port, addr, send, sendArg: sm?.[1].trim() ?? "",
+    loop: /while\s*\(\s*(1|true)\s*\)|for\s*\(\s*;\s*;\s*\)/.test(src),
+    start: prints(0, firstNet < 0 ? lines.length : firstNet),
+    each: firstNet < 0 ? [] : prints(firstNet, lines.length),
+    perror,
+    repeat: !server && udp && loopN ? Math.min(20, Number(val(loopN)) || 1) : 1,
+  };
 }
 
 const wait = async (ms: number, io: IO) => {
@@ -141,6 +215,7 @@ const wait = async (ms: number, io: IO) => {
 
 /** Run a compiled program on `sys` (the CPU check was done by the caller). */
 export async function runProgram(e: Elf, sys: LinuxSystem, io: IO): Promise<number> {
+  if (e.net) return runNet(e.net, sys, io);
   if (!e.gpio) { io.out(e.out.join("")); return 0; }
   if (!sys.find("/dev/gpiochip0")) { io.err("gpiod_chip_open: No such file or directory\n(This computer has no GPIO chip. The program has to run on the board.)\n"); return 1; }
   const set = (v: 0 | 1) => {
@@ -394,3 +469,72 @@ export const DEV_COMMANDS: Record<string, Cmd> = {
   ssh,
   make,
 };
+
+interface NetCtx { peerIp?: string; peerPort?: number; data?: string; i?: number }
+
+/** printf with the program's own arguments, filled in from what happened on the network. */
+function fill(m: NetModel, p: { fmt: string; args: string[] }, c: NetCtx) {
+  let k = 0;
+  return p.fmt.replace(/%-?\d*(?:z|l|ll|h)?([sdiuxc])/g, (spec, t: string) => {
+    const a = (p.args[k++] ?? "").toLowerCase();
+    let v: string | number;
+    if (/ntohs|sin_port/.test(a)) v = c.peerPort ?? m.port;
+    else if (/port/.test(a)) v = m.port;
+    else if (a === m.sendArg.toLowerCase() && m.sendArg) v = m.send;
+    else if (/ip|addr|host|ntoa|ntop/.test(a)) v = c.peerIp ?? m.addr;
+    else if (/^(i|k|count|seq)(\s*\+\s*\d+)?$/.test(a)) v = (c.i ?? 0) + Number(/\+\s*(\d+)/.exec(a)?.[1] ?? 0);
+    else if (/^(n|len|bytes|got|received|nbytes|r)$/.test(a) || /strlen/.test(a)) v = new TextEncoder().encode(c.data ?? m.send).length;
+    else v = c.data ?? "";
+    const w = /^%(-?)(\d+)/.exec(spec);
+    let str = t === "s" ? String(v) : String(Number(v) || 0);
+    if (w) str = w[1] ? str.padEnd(Number(w[2])) : str.padStart(Number(w[2]));
+    return str;
+  });
+}
+
+async function runNet(m: NetModel, sys: LinuxSystem, io: IO): Promise<number> {
+  const net = sys.net;
+  const me = net.ipFor(sys);
+  const say = (list: NetModel["start"], c: NetCtx) => { for (const p of list) io.out(fill(m, p, c)); };
+  const fail = (call: string, why: string) => { io.err(`${m.perror[call] ?? call}: ${why}\n`); return 1; };
+  const server = m.role.endsWith("server");
+  if (server) {
+    if (m.port > 0 && m.port < 1024 && !sys.isRoot()) return fail("bind", "Permission denied");
+    const proto = m.role.startsWith("udp") ? "udp" : "tcp";
+    const pid = sys.nextPid++;
+    sys.procs.push({ pid, user: sys.user, cmd: "./server", cpu: 0, mem: 0.2, state: "S" });
+    let done = false, n = 0;
+    const l = net.listen({
+      proto, host: me, ip: m.addr, port: m.port, prog: "server", pid, user: sys.user,
+      handle: (msg) => {
+        if (done) return "";
+        n++;
+        say(m.each, { peerIp: msg.fromIp, peerPort: msg.fromPort, data: msg.data, i: n });
+        if (!m.loop) done = true;
+        return proto === "tcp" ? m.send : "";
+      },
+    });
+    if (l === "in-use") { sys.procs = sys.procs.filter((p) => p.pid !== pid); return fail("bind", "Address already in use"); }
+    say(m.start, {});
+    const end = Date.now() + 10 * 60 * 1000;
+    while (!done && !io.cancelled() && Date.now() < end) await new Promise((r) => setTimeout(r, 40));
+    net.close(l);
+    sys.procs = sys.procs.filter((p) => p.pid !== pid);
+    return io.cancelled() ? 130 : 0;
+  }
+  const ip = net.resolve(m.addr) ?? m.addr;
+  say(m.start, {});
+  if (m.role === "tcp-client") {
+    const r = await net.tcp(me, ip, m.port, m.send, "client");
+    if (!r.ok) return fail("connect", r.error === "refused" ? "Connection refused" : r.error === "unreachable-net" ? "Network is unreachable" : "No route to host");
+    say(m.each, { peerIp: ip, data: r.reply });
+    return 0;
+  }
+  for (let i = 0; i < m.repeat; i++) {
+    const r = await net.udp(me, ip, m.port, m.send);
+    if (r === "unreachable-net") return fail("sendto", "Network is unreachable");
+    say(m.each, { peerIp: ip, i, data: m.send });
+    if (i < m.repeat - 1 && !(await wait(300, io))) return 130;
+  }
+  return 0;
+}

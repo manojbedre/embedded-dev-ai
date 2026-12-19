@@ -9,6 +9,7 @@ import { LinuxTerminal } from "./LinuxTerminal";
 import { LinuxLayers } from "./LinuxLayers";
 import { SchedulerSim } from "./SchedulerSim";
 import { RaceSim } from "./RaceSim";
+import { TcpUdpSim } from "./TcpUdpSim";
 
 /** The LED on GPIO 17 and the button on GPIO 27, as the simulated board sees them. */
 function GpioPanel({ shell, tick, remote }: { shell: Shell; tick: number; remote?: boolean }) {
@@ -69,11 +70,13 @@ function HintSteps({ hint, type }: { hint: string; type: (cmd: string) => void }
         const pre = /^((?:press|hold) the button, then )(.*)$/.exec(st);
         const post = /^(.*?)(\s+then press .*)$/.exec(pre ? pre[2] : st);
         const cmd = post ? post[1] : pre ? pre[2] : st;
-        const typeable = !cmd.includes("<") && !/^press\b|^use |^click |^tick |^T1 /.test(cmd);
+        const typeable = !cmd.includes("<") && !/^press\b|^use |^click |^tick |^T1 |^Theory tab/.test(cmd);
+        const board = /^\[board\]\s*/.exec(cmd);
         return (
           <li key={i}>
             {pre && <span>{pre[1].replace(/, then $/, ", then type:")} </span>}
-            <code>{cmd}</code>
+            {board && <span className="badge lx-on-board">board</span>}
+            {/^Theory tab/.test(cmd) ? <span>{cmd}</span> : <code>{board ? cmd.slice(board[0].length) : cmd}</code>}
             {post && <span> {post[2].trim()}</span>}
             {typeable && <> <button className="link" onClick={() => type(cmd)}>Type it for me</button></>}
           </li>
@@ -91,6 +94,9 @@ export function LinuxLessonView({ slug }: { slug: string }) {
   const [tick, setTick] = useState(0);
   const [shown, setShown] = useState<Set<number>>(new Set());
   const typeRef = useRef<((cmd: string) => void) | null>(null);
+  const boardTypeRef = useRef<((cmd: string) => void) | null>(null);
+  /** Hint steps that start with "[board]" go to the board's terminal. */
+  const typeInto = (c: string) => { const b = /^\[board\]\s*/.exec(c); (b ? boardTypeRef : typeRef).current?.(b ? c.slice(b[0].length) : c); };
   const key = `linux/${slug}`;
   const [wasDone, setWasDone] = useState(false);
   const [layer, setLayer] = useState<string | undefined>(undefined);
@@ -115,14 +121,15 @@ export function LinuxLessonView({ slug }: { slug: string }) {
   }, [shell, lesson.machine]);
 
   const [pending, setPending] = useState<string | null>(null);
-  const tryExample = (ex: { file?: { name: string; text: string }; cmd: string }) => {
-    if (ex.file) shell.sys.writeNew(`${shell.sys.cwd}/${ex.file.name}`, ex.file.text, 0o755, shell.sys.user);
+  const tryExample = (ex: { file?: { name: string; text: string }; cmd: string; on?: "board" }) => {
+    const target = ex.on === "board" ? shell.board : shell;
+    if (ex.file) target.sys.writeNew(`${target.sys.cwd}/${ex.file.name}`, ex.file.text, 0o755, target.sys.user);
     setView("practice");
-    setPending(ex.cmd);
+    setPending((ex.on === "board" ? "[board] " : "") + ex.cmd);
   };
   useEffect(() => {
     if (view !== "practice" || pending === null) return;
-    const t = setTimeout(() => { typeRef.current?.(pending); setPending(null); }, 50);
+    const t = setTimeout(() => { typeInto(pending); setPending(null); }, 50);
     return () => clearTimeout(t);
   }, [view, pending]);
   const mark = (e: string) => { shell.events.add(e); setTick((t) => t + 1); };
@@ -173,6 +180,7 @@ export function LinuxLessonView({ slug }: { slug: string }) {
               )}
               {c.sim === "scheduler" && <SchedulerSim onEvent={mark} />}
               {c.sim === "race" && <RaceSim onEvent={mark} />}
+              {c.sim === "tcpudp" && <TcpUdpSim onEvent={mark} />}
               {c.examples?.map((ex, k) => (
                 <div key={k} className="lx-wex">
                   <h3>Example {i + 1}.{k + 1}: {ex.title}</h3>
@@ -253,7 +261,12 @@ export function LinuxLessonView({ slug }: { slug: string }) {
 
       {view === "practice" && (
         <div className="lx-practice">
-          <LinuxTerminal shell={shell} onRan={() => setTick((t) => t + 1)} typeRef={typeRef} />
+          {lesson.boardTerminal
+            ? <div className="lx-two-terms">
+                <LinuxTerminal shell={shell} onRan={() => setTick((t) => t + 1)} typeRef={typeRef} label="💻 PC terminal (dev-pc, 192.168.1.10)" compact />
+                <LinuxTerminal shell={shell.board} onRan={() => setTick((t) => t + 1)} typeRef={boardTypeRef} label="🔌 Board terminal (ssh learner@embedded-lab, 192.168.1.50)" compact />
+              </div>
+            : <LinuxTerminal shell={shell} onRan={() => setTick((t) => t + 1)} typeRef={typeRef} />}
           <div className="lx-side">
             <div className="checks">
               <h3>Tasks {allDone && <span className="badge ok">Lesson complete</span>}</h3>
@@ -266,7 +279,7 @@ export function LinuxLessonView({ slug }: { slug: string }) {
                     {!status[i] && (
                       shown.has(i)
                         ? <div className="lx-hint">
-                            <HintSteps hint={t.hint} type={(c) => typeRef.current?.(c)} />
+                            <HintSteps hint={t.hint} type={typeInto} />
                             {t.code && <CodeSample code={t.code} />}
                           </div>
                         : <div><button className="link" onClick={() => setShown(new Set(shown).add(i))}>Show me</button></div>

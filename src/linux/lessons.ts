@@ -27,6 +27,8 @@ export interface WorkedExample {
   note: string;
   /** false: don't check this one in the simulated terminal (for example, it needs a real board). */
   check?: false;
+  /** In two-terminal lessons: type this one into the board's terminal. */
+  on?: "board";
 }
 
 export interface LinuxConcept {
@@ -42,15 +44,17 @@ export interface LinuxConcept {
   /** Several complete worked examples for this section. */
   examples?: WorkedExample[];
   /** An interactive simulator shown in this section. */
-  sim?: "scheduler" | "race";
+  sim?: "scheduler" | "race" | "tcpudp";
 }
 
 export interface LinuxLesson {
   slug: string;
   /** Which part of the Linux track this lesson belongs to. */
-  track?: "Basic Linux" | "Shell scripting" | "How Linux works" | "Programming the board";
+  track?: "Basic Linux" | "Shell scripting" | "How Linux works" | "Programming the board" | "Networking";
   /** "pc": the terminal is the developer PC, which reaches the board over the network. */
   machine?: "pc";
+  /** Show a second terminal, logged in to the board, under the PC's (networking lessons). */
+  boardTerminal?: boolean;
   title: string;
   goal: string;
   /** Why an embedded developer needs this. */
@@ -529,7 +533,7 @@ export const LINUX_LESSONS: LinuxLesson[] = [
         ],
         examples: [
           { title: "Set a variable and use it", cmd: "pin=17\necho \"LED is on GPIO $pin\"\necho 'LED is on GPIO $pin'", out: "LED is on GPIO 17\nLED is on GPIO $pin", note: "Double quotes replace $pin with its value; single quotes don't." },
-          { title: "Spaces around = break it", cmd: "pin = 17", out: "pin: command not found", note: "With spaces, bash thinks pin is a command and = and 17 are its arguments. Always write pin=17." },
+          { title: "Spaces around = break it", cmd: "pin = 17", out: "pin: command not found\n(To set a variable, write pin=17 with no spaces around =.)", note: "With spaces, bash thinks pin is a command and = and 17 are its arguments. Always write pin=17." },
           { title: "Braces mark where the name ends", cmd: "dev=sensor\necho \"${dev}1 is ready\"\necho \"$dev1 is ready\"", out: "sensor1 is ready\n is ready", note: "$dev1 looks for a variable called dev1, which is empty. ${dev}1 means \"the variable dev, then the text 1\"." },
           { title: "A default value when a variable is empty", cmd: "echo \"Port: ${PORT:-/dev/ttyS0}\"\nPORT=/dev/ttyUSB0\necho \"Port: ${PORT:-/dev/ttyS0}\"", out: "Port: /dev/ttyS0\nPort: /dev/ttyUSB0", note: "${NAME:-default} uses the default only when NAME is empty or unset. Great for settings a user may or may not give." },
         ],
@@ -1705,6 +1709,538 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { q: "How would you read a button efficiently in Linux user space?", a: "Request the line with edge detection (both or falling, with a bias pull-up if the hardware needs it) and block in gpiod_line_event_wait() or poll() on the request's fd, then read the events. That uses no CPU while waiting and gives kernel timestamps. Add debouncing, either in software by ignoring events within a few ms or with the debounce setting in libgpiod v2 where the driver supports it." },
       { q: "A GPIO request fails with EBUSY. How do you debug it?", a: "Run gpioinfo to see the line's consumer: another process, a leftover sysfs export, or a kernel driver that claimed the pin through the device tree (for example as an LED, I2C or a regulator enable). Check /sys/kernel/debug/gpio and /sys/kernel/debug/pinctrl for pin muxing. The fix is to stop the other user, remove the export, or change the device tree so the pin is free." },
       { q: "When would you write a kernel driver instead of using libgpiod from user space?", a: "When timing is tight (microsecond reactions), when the pin belongs to a bigger device that other kernel subsystems should see (an LED trigger, a button as an input device, a regulator), when an interrupt must be handled with low latency, or when several programs need a safe shared interface. For simple application control of a few pins, libgpiod from user space is preferred: easier to write, debug and update." },
+    ],
+  },
+  {
+    slug: "network-basics",
+    track: "Networking",
+    machine: "pc",
+    boardTerminal: true,
+    title: "19. Network basics: addresses, ports and ping",
+    goal: "Find each machine's IP address, check that the PC can reach the board, and see which programs wait for connections on which ports.",
+    why: "Almost every embedded Linux product talks over a network: a camera streams video, a sensor sends readings to a server, you log in with ssh to update it. When it doesn't work, the first questions are always the same: what is my address, can I reach the other side, and is anything listening on that port?",
+    terms: [
+      { term: "IP address", meaning: "A machine's number on the network, like 192.168.1.50. Like a house number: other machines send packets to it." },
+      { term: "Subnet (/24)", meaning: "Which addresses are \"local\". 192.168.1.50/24 means every 192.168.1.x is on the same home network and can be reached directly." },
+      { term: "Gateway (router)", meaning: "The machine that forwards packets to everything that isn't local, such as the internet. Here: 192.168.1.1." },
+      { term: "Port", meaning: "A number from 1 to 65535 that picks one program on a machine. IP address = the building, port = the flat number. ssh uses 22, web servers 80." },
+      { term: "Packet", meaning: "One small piece of data sent over the network, with the sender's and receiver's address and port written on it." },
+      { term: "Interface", meaning: "A network connection of the machine: eth0 is the Ethernet cable, wlan0 Wi-Fi, lo the loopback (the machine talking to itself)." },
+      { term: "localhost / 127.0.0.1", meaning: "\"This same machine\". Packets to it never leave the computer." },
+      { term: "Listening", meaning: "A program waiting for others to connect to its port, like a shop with its door open." },
+    ],
+    concepts: [
+      {
+        title: "Two machines on one network",
+        body: [
+          "In this lesson you have two terminals. The top one is your PC (dev-pc). The bottom one is logged in to the board (embedded-lab), the way you'd use ssh in a second window on a real desk.",
+          "Both are plugged into the same home router. Each has an IP address on the 192.168.1.x network, so they can send packets straight to each other. The router (192.168.1.1) is only needed to reach the internet.",
+          "Names like embedded-lab are a convenience. Before anything is sent, the name is turned into an address. Here that happens with the /etc/hosts file; on a real network a DNS server or mDNS (embedded-lab.local) does it.",
+        ],
+        table: [
+          ["Machine", "Name", "Address", "What runs there"],
+          ["Your PC", "dev-pc", "192.168.1.10", "compiler, MQTT broker (port 1883)"],
+          ["The board", "embedded-lab", "192.168.1.50", "ssh server (port 22), your programs"],
+          ["Home router", "router", "192.168.1.1", "gateway to the internet"],
+        ],
+        examples: [
+          { title: "Your address, the short way", cmd: "hostname -I", out: "192.168.1.10 ", note: "-I (capital i) prints only the IP addresses. It's the quickest answer to \"what is this machine's address?\"." },
+          { title: "Every interface, short form", cmd: "ip -br a", out: "lo               UNKNOWN        127.0.0.1/8\neth0             UP             192.168.1.10/24", note: "-br means brief: one line per interface. eth0 is UP and has 192.168.1.10/24. lo is the loopback that every Linux machine has." },
+          { title: "How names become addresses", cmd: "cat /etc/hosts", out: "127.0.0.1\tlocalhost\n127.0.1.1\tdev-pc\n\n# The other machines on the home network\n192.168.1.1\trouter\n192.168.1.10\tdev-pc\n192.168.1.50\tembedded-lab", note: "When you type embedded-lab, Linux finds 192.168.1.50 here. On real products you add the board's name here if your network has no DNS." },
+          { title: "Ask for one name", cmd: "host embedded-lab", out: "embedded-lab has address 192.168.1.50", note: "host looks a name up and prints its address. If it says \"not found\", nothing else that uses the name will work either." },
+        ],
+      },
+      {
+        title: "ip: what the board's network looks like",
+        body: [
+          "ip is the modern tool for everything about the network. The old ifconfig is not installed on most new systems, so learn ip.",
+          "ip addr shows addresses, ip route shows where packets go, ip link shows whether the cable is connected.",
+        ],
+        examples: [
+          { title: "The full picture of the board's addresses", on: "board", cmd: "ip addr", out: "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN group default qlen 1000\n    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n    inet 127.0.0.1/8 scope host lo\n       valid_lft forever preferred_lft forever\n2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP group default qlen 1000\n    link/ether dc:a6:32:12:34:56 brd ff:ff:ff:ff:ff:ff\n    inet 192.168.1.50/24 brd 192.168.1.255 scope global dynamic eth0\n       valid_lft 86234sec preferred_lft 86234sec", note: "Read it like this: eth0 is UP; LOWER_UP means the cable is plugged in; link/ether is the MAC address burned into the chip; inet is the IPv4 address. \"dynamic\" means the router handed it out (DHCP)." },
+          { title: "Where do packets go?", on: "board", cmd: "ip route", out: "default via 192.168.1.1 dev eth0 proto dhcp src 192.168.1.50 metric 100\n192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.50 metric 100", note: "Line 2: any 192.168.1.x is reached directly through eth0. Line 1: everything else (the internet) goes to the router, 192.168.1.1. If the default line is missing, the board can reach the PC but not the internet." },
+          { title: "Only IPv4, only eth0", on: "board", cmd: "ip -4 addr show eth0", out: "2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP group default qlen 1000\n    inet 192.168.1.50/24 brd 192.168.1.255 scope global dynamic eth0\n       valid_lft 86234sec preferred_lft 86234sec", note: "-4 hides the MAC line and IPv6; show eth0 picks one interface. Handy in scripts." },
+          { title: "ifconfig is gone", cmd: "ifconfig", out: "bash: ifconfig: command not found\n(ifconfig is the old tool and is not installed on new systems. Use ip addr instead, or ip -br a for a short list.)", note: "Old tutorials use ifconfig. ip addr shows the same information." },
+        ],
+      },
+      {
+        title: "ping: can I reach it?",
+        body: [
+          "ping sends a tiny packet (an ICMP echo request) and the other machine answers. It tells you two things: the other side is reachable, and how long a round trip takes.",
+          "On a local network a reply takes well under 1 ms. Over the internet it's 10 to 100 ms. On Linux ping runs until you press Ctrl+C, so use -c to send a fixed number.",
+        ],
+        examples: [
+          { title: "Ping the board three times", cmd: "ping -c 3 embedded-lab", out: "PING embedded-lab (192.168.1.50) 56(84) bytes of data.\n64 bytes from embedded-lab (192.168.1.50): icmp_seq=1 ttl=64 time=0.433 ms\n64 bytes from embedded-lab (192.168.1.50): icmp_seq=2 ttl=64 time=0.454 ms\n64 bytes from embedded-lab (192.168.1.50): icmp_seq=3 ttl=64 time=0.412 ms\n\n--- embedded-lab ping statistics ---\n3 packets transmitted, 3 received, 0% packet loss, time 2003ms\nrtt min/avg/max/mdev = 0.412/0.433/0.454/0.017 ms", note: "icmp_seq counts the packets; a gap means one was lost. time is the round trip. The summary at the end is what you check: 0% packet loss means the link is healthy." },
+          { title: "A name that doesn't exist", cmd: "ping -c 1 embeded-lab", out: "ping: embeded-lab: Name or service not known", note: "A typo in the name. ping never sent anything: it couldn't turn the name into an address. Check /etc/hosts or use the IP address." },
+          { title: "An address where nothing answers", cmd: "ping -c 2 192.168.1.99", out: "PING 192.168.1.99 (192.168.1.99) 56(84) bytes of data.\nFrom 192.168.1.10 icmp_seq=1 Destination Host Unreachable\nFrom 192.168.1.10 icmp_seq=2 Destination Host Unreachable\n\n--- 192.168.1.99 ping statistics ---\n2 packets transmitted, 0 received, +2 errors, 100% packet loss, time 1003ms", note: "The address is local, but no machine has it: the board is off, its cable is out, or it got a different address. Check the board's ip addr." },
+          { title: "Use the result in a script", file: { name: "wait-for-board.sh", text: "#!/bin/bash\n# Wait until the board answers, then say so.\nfor try in 1 2 3; do\n  if ping -c 1 embedded-lab > /dev/null 2>&1; then\n    echo \"board is up (try $try)\"\n    exit 0\n  fi\n  echo \"no answer, trying again\"\n  sleep 1\ndone\necho \"board did not answer\"\nexit 1\n" }, cmd: "./wait-for-board.sh", out: "board is up (try 1)", note: "ping's exit status is 0 when a reply came back. Scripts that flash or update a board often start with a loop like this." },
+        ],
+      },
+      {
+        title: "Ports and ss: who is listening?",
+        body: [
+          "An address gets a packet to the right machine; the port gets it to the right program. Programs that offer a service listen on a fixed, well-known port: ssh on 22, web servers on 80 and 443, MQTT on 1883.",
+          "Ports below 1024 are reserved: only root may listen on them. Your own programs use bigger numbers such as 5000 or 8080.",
+          "ss lists sockets: the programs that listen and the connections that are open. The flags you'll type most are -t (TCP), -u (UDP), -l (listening), -n (numbers, not names) and -p (which program).",
+        ],
+        table: [
+          ["Port", "Service", "Used for"],
+          ["22", "ssh", "logging in and copying files (scp)"],
+          ["80 / 443", "http / https", "web pages and web APIs"],
+          ["53", "DNS", "turning names into addresses"],
+          ["1883", "MQTT", "IoT messages (lesson 22)"],
+          ["5000–9000", "(yours)", "your own servers while developing"],
+        ],
+        examples: [
+          { title: "What listens on the board?", on: "board", cmd: "ss -tln", out: "State   Recv-Q  Send-Q  Local Address:Port  Peer Address:Port\nLISTEN  0       128     0.0.0.0:22          0.0.0.0:*", note: "One listener: port 22 is the ssh server. 0.0.0.0 means \"on every address of this machine\", so you can reach it from the network." },
+          { title: "Names instead of numbers", on: "board", cmd: "ss -tl", out: "State   Recv-Q  Send-Q  Local Address:Port  Peer Address:Port\nLISTEN  0       128     0.0.0.0:ssh         0.0.0.0:*", note: "Without -n, ss shows the service name from /etc/services. -n is clearer when you're looking for your own port number." },
+          { title: "The PC runs an MQTT broker", cmd: "ss -tln", out: "State   Recv-Q  Send-Q  Local Address:Port  Peer Address:Port\nLISTEN  0       128     0.0.0.0:1883        0.0.0.0:*", note: "mosquitto, the MQTT broker you'll use in lesson 22, waits on port 1883 of the PC." },
+          { title: "Is the port open? Ask from the other side", cmd: "nc -zv embedded-lab 22", out: "Connection to embedded-lab (192.168.1.50) 22 port [tcp/ssh] succeeded!", note: "nc -z only checks if something accepts a connection, without sending data. -v prints the result. This is the fastest test for \"is my server reachable?\"." },
+          { title: "Scan a few ports", cmd: "nc -zv embedded-lab 20-23", out: "nc: connect to embedded-lab (192.168.1.50) port 20 (tcp) failed: Connection refused\nnc: connect to embedded-lab (192.168.1.50) port 21 (tcp) failed: Connection refused\nConnection to embedded-lab (192.168.1.50) 22 port [tcp/ssh] succeeded!\nnc: connect to embedded-lab (192.168.1.50) port 23 (tcp) failed: Connection refused", note: "\"Connection refused\" means the board is reachable but nothing listens on that port. That's a different problem from \"No route to host\", where the board itself can't be reached." },
+        ],
+      },
+      {
+        title: "When the network is down",
+        body: [
+          "Taking an interface down is like pulling out the cable. It needs root, because it changes the whole machine.",
+          "Try it on the board, then bring it back up. Watch how the error changes: the board can't even try to send.",
+        ],
+        examples: [
+          { title: "Without sudo", on: "board", cmd: "ip link set eth0 down", out: "RTNETLINK answers: Operation not permitted\n(Changing network settings needs root: put sudo in front.)", note: "Reading settings is for everyone; changing them needs root." },
+          { title: "Cable out, then back in", on: "board", cmd: "sudo ip link set eth0 down\nping -c 1 dev-pc\nsudo ip link set eth0 up\nhostname -I", out: "ping: connect: Network is unreachable\n192.168.1.50 ", note: "With eth0 down the board has no route to anything, so ping fails at once with \"Network is unreachable\". After up, the address is back." },
+        ],
+      },
+    ],
+    quickRef: [
+      ["Command", "What it tells you"],
+      ["hostname -I", "this machine's IP addresses"],
+      ["ip -br a", "every interface, one line each"],
+      ["ip addr show eth0", "full details of one interface"],
+      ["ip route", "where packets go (default = the router)"],
+      ["ip link", "is the cable connected (UP, LOWER_UP)?"],
+      ["host NAME", "the address a name stands for"],
+      ["ping -c 3 HOST", "can I reach it, and how fast?"],
+      ["ss -tln", "TCP ports this machine listens on"],
+      ["ss -tulpn", "TCP and UDP, with the program names"],
+      ["nc -zv HOST PORT", "does that port accept connections?"],
+      ["sudo ip link set eth0 down/up", "disconnect or reconnect an interface"],
+    ],
+    troubleshoot: [
+      { error: "ping: NAME: Name or service not known", why: "The name couldn't be turned into an address: a typo, or the name is not in /etc/hosts or DNS.", fix: "Check the spelling, try the IP address instead, or add the name to /etc/hosts." },
+      { error: "Destination Host Unreachable", why: "The address is on your network but no machine answers it. The board is off, unplugged, or has a different address.", fix: "On the board run ip -br a and compare. Check the cable or Wi-Fi." },
+      { error: "ping: connect: Network is unreachable", why: "This machine has no route to that network: its own interface is down or it has no address.", fix: "ip -br a: is eth0 UP and does it have an address? Try sudo ip link set eth0 up." },
+      { error: "Connection refused", why: "The machine answered, but no program listens on that port.", fix: "On the server run ss -tln and check the port. Is the server running? Is it the right port?" },
+      { error: "bash: ifconfig: command not found", why: "ifconfig is the old tool and isn't installed on new systems.", fix: "Use ip addr (or ip -br a)." },
+      { error: "RTNETLINK answers: Operation not permitted", why: "Changing network settings needs root.", fix: "Put sudo in front." },
+    ],
+    tasks: [
+      { text: "On the PC, find your IP address.", hint: "hostname -I", done: (sh) => ran(sh, /^hostname\s+-I/) || ran(sh, /^ip\s+(-br\s+)?a(ddr)?\b/) },
+      { text: "In the board's terminal, find the board's address with ip.", hint: "[board] ip -br a", done: (sh) => ran(sh.board, /^ip\s+(-\S+\s+)*a(ddr)?\b/) },
+      { text: "From the PC, ping the board 3 times.", hint: "ping -c 3 embedded-lab", done: (sh) => ran(sh, /^ping\b.*(embedded-lab|192\.168\.1\.50)/) },
+      { text: "On the board, show which ports it listens on.", hint: "[board] ss -tln", done: (sh) => ran(sh.board, /^ss\b.*l/) },
+      { text: "From the PC, check that the board's ssh port is open with nc.", hint: "nc -zv embedded-lab 22", done: (sh) => sh.sys.net.tcpLog.some((t) => t.from === "192.168.1.10" && t.to === "192.168.1.50" && t.port === 22 && t.ok) },
+      { text: "Ping an address where no machine is, and read the error.", hint: "ping -c 2 192.168.1.99", done: (sh) => runs(sh, /^ping\b.*192\.168\.1\.99/).length > 0 },
+    ],
+    mistakes: [
+      "Mixing up \"Connection refused\" (machine is there, port is closed) with \"No route to host\" or \"Unreachable\" (machine can't be reached at all). They point to different fixes.",
+      "Forgetting -c with ping and waiting forever. Press Ctrl+C to stop it.",
+      "Trying to run a server on port 80 or 22 as a normal user: ports below 1024 need root.",
+    ],
+    interview: [
+      { q: "What is the difference between an IP address and a port?", a: "The IP address picks the machine; the port picks the program on that machine. A connection is identified by four numbers: source IP and port, destination IP and port." },
+      { q: "What does /24 mean in 192.168.1.50/24?", a: "The first 24 bits (192.168.1) are the network part, so every 192.168.1.x address is on the same local network and is reached directly. Anything else goes through the default gateway." },
+      { q: "The board doesn't respond to your app. How do you debug it?", a: "From the bottom up. ip -br a on the board: does it have an address and is the link up? ping it from the PC: is it reachable? ss -tln on the board: is my program listening on the right port and address (0.0.0.0, not 127.0.0.1)? nc -zv from the PC: does the port accept connections? Then a firewall, then the application itself." },
+      { q: "What is 127.0.0.1 and why does a server bound to it not work from another machine?", a: "It's the loopback address: packets to it never leave the machine. A server bound to 127.0.0.1 only accepts connections from the same machine. Bind to 0.0.0.0 (all addresses) to accept connections from the network." },
+    ],
+  },
+  {
+    slug: "tcp-udp",
+    track: "Networking",
+    machine: "pc",
+    boardTerminal: true,
+    title: "20. TCP vs UDP: reliable or fast",
+    goal: "See what TCP adds on top of plain packets (a handshake, acknowledgements, resending, order), what UDP leaves out, and when an embedded product should use each.",
+    why: "Every network program you write picks one of the two. Picking wrong means either a sluggish video stream (TCP waiting for a lost frame that's already too old) or a firmware update with missing bytes (UDP dropping a packet). It's also one of the most common embedded interview questions.",
+    terms: [
+      { term: "TCP", meaning: "Transmission Control Protocol. A connection that delivers every byte, in order, or tells you it failed. Like a phone call." },
+      { term: "UDP", meaning: "User Datagram Protocol. Separate messages sent with no connection and no guarantee. Like sending postcards." },
+      { term: "Three-way handshake", meaning: "How TCP opens a connection: SYN (may I?), SYN-ACK (yes, may I?), ACK (yes). Only then does data flow." },
+      { term: "ACK", meaning: "Acknowledgement: \"I got everything up to here\". TCP resends whatever isn't acknowledged in time." },
+      { term: "Retransmission", meaning: "Sending a packet again after a timeout because no ACK came back." },
+      { term: "Datagram", meaning: "One UDP message. It arrives whole, or not at all." },
+      { term: "netcat (nc)", meaning: "A tool that sends or receives raw TCP or UDP from the command line. Perfect for testing before you write C." },
+      { term: "tcpdump", meaning: "Shows every packet that passes through an interface. Needs sudo." },
+    ],
+    concepts: [
+      {
+        title: "Watch the packets",
+        sim: "tcpudp",
+        body: [
+          "The PC sends 5 messages to the board over a link that loses some packets. Press Send, first with TCP, then with UDP. Then move the loss slider and try \"New luck\".",
+          "With TCP you'll see the handshake first, an ACK for every message, and every lost message sent again. The board always gets #1 to #5, in order, but it costs more packets and more time.",
+          "With UDP each message is sent once. Lost ones are simply gone, and the PC never finds out. Tick \"out of order\" to see that UDP doesn't keep order either. In exchange there's no setup and no waiting.",
+        ],
+      },
+      {
+        title: "TCP and UDP side by side",
+        body: [
+          "Neither is better. TCP is for data that must be complete: files, commands, configuration, firmware updates, web pages. UDP is for data where the newest value matters more than every value: live audio and video, sensor streams sent many times a second, game positions, and discovery broadcasts.",
+          "UDP is also simpler and lighter, which matters on tiny devices. Protocols built on it (like DNS, or QUIC for HTTP/3) add their own resending only where they need it.",
+        ],
+        table: [
+          ["", "TCP", "UDP"],
+          ["Connection", "yes: handshake first", "no: just send"],
+          ["Delivery", "every byte, or an error", "maybe"],
+          ["Order", "kept", "not kept"],
+          ["Lost packet", "sent again automatically", "gone, nobody is told"],
+          ["Message edges", "a stream of bytes: no edges", "each datagram arrives whole"],
+          ["Overhead", "20-byte header, ACKs, setup", "8-byte header, nothing else"],
+          ["Socket type in C", "SOCK_STREAM", "SOCK_DGRAM"],
+          ["Used by", "ssh, HTTP, MQTT, file copies", "DNS, video/audio, sensor streams"],
+        ],
+      },
+      {
+        title: "TCP with netcat: a message from the PC to the board",
+        body: [
+          "nc -l PORT listens; nc HOST PORT connects. Whatever goes into one end comes out of the other. This is how you test a network path before writing any code.",
+          "Do it with both terminals: start the listener on the board first, then send from the PC.",
+        ],
+        examples: [
+          { title: "Step 1: the board listens on port 5000", on: "board", check: false, cmd: "echo 'got it, thanks' | nc -l 5000", out: "(waits)\nhello board", note: "nc waits for a connection. The text piped in (got it, thanks) is the board's answer. When the PC connects, its message appears here and nc exits." },
+          { title: "Step 2: the PC connects and sends", check: false, cmd: "echo 'hello board' | nc embedded-lab 5000", out: "got it, thanks", note: "The PC's line went to the board, and the board's answer came back over the same connection. TCP is two-way." },
+          { title: "Nobody listening: TCP tells you at once", cmd: "echo hi | nc embedded-lab 5000", out: "nc: connect to embedded-lab (192.168.1.50) port 5000 (tcp) failed: Connection refused", note: "The board answered the SYN with a reset (RST) because no program listens on 5000. With TCP the sender always finds out." },
+          { title: "See your listener while it waits", on: "board", check: false, cmd: "ss -tlnp", out: "State   Recv-Q  Send-Q  Local Address:Port  Peer Address:Port  Process\nLISTEN  0       128     0.0.0.0:22          0.0.0.0:*\nLISTEN  0       128     0.0.0.0:5000        0.0.0.0:*          users:((\"nc\",pid=1203,fd=3))", note: "Run this in a moment when nc -l is waiting (Ctrl+C it afterwards). -p shows which program owns the port. ss shows the ssh server's program only to root." },
+        ],
+      },
+      {
+        title: "UDP with netcat: send and hope",
+        body: [
+          "Add -u for UDP. There's no connection: each line is sent as one datagram, whether anyone is listening or not.",
+        ],
+        examples: [
+          { title: "Nobody listening: UDP doesn't care", cmd: "echo 'temp=24' | nc -u -w1 embedded-lab 6000\necho $?", out: "0", note: "No error, exit status 0, and the message is lost. This is the most important difference to remember: a UDP sender can't tell whether anyone received anything." },
+          { title: "Step 1: the board listens for UDP", on: "board", check: false, cmd: "nc -lu 6000", out: "temp=24\ntemp=25", note: "Every datagram is printed as it arrives. Press Ctrl+C to stop." },
+          { title: "Step 2: the PC sends two readings", check: false, cmd: "echo 'temp=24' | nc -u -w1 embedded-lab 6000\necho 'temp=25' | nc -u -w1 embedded-lab 6000", out: "", note: "Nothing is printed on the PC: UDP sends and forgets. -w1 makes nc quit after a second instead of waiting for a reply." },
+          { title: "nc -z can't really check UDP", cmd: "nc -zvu embedded-lab 6000", out: "Connection to embedded-lab (192.168.1.50) 6000 port [udp/*] succeeded!", note: "It says \"succeeded\" even though nothing listens: without a handshake there's nothing to check. Never trust a UDP port scan." },
+        ],
+      },
+      {
+        title: "tcpdump: see the handshake for real",
+        body: [
+          "tcpdump prints every packet that passes an interface. It needs root, because it sees everyone's traffic. -n shows numbers instead of names, -t hides the timestamps, and a filter like \"port 5000\" keeps only the packets you care about.",
+          "On the board you'd normally open a third window for this, because the listener and tcpdump both wait. Here, capture a refused connection: in the board's terminal start sudo tcpdump -n -t port 5000, then on the PC run nc -zv embedded-lab 5000, then press Ctrl+C in the board's terminal.",
+        ],
+        examples: [
+          { title: "A refused connection, packet by packet", on: "board", check: false, cmd: "sudo tcpdump -n -t port 5000", out: "tcpdump: verbose output suppressed, use -v[v]... for full protocol decode\nlistening on eth0, link-type EN10MB (Ethernet), snapshot length 262144 bytes\nIP 192.168.1.10.43129 > 192.168.1.50.5000: Flags [S], seq 2000, win 64240, options [mss 1460], length 0\nIP 192.168.1.50.5000 > 192.168.1.10.43129: Flags [R.], seq 0, ack 2001, win 0, length 0\n^C\n2 packets captured\n2 packets received by filter\n0 packets dropped by kernel", note: "Flags [S] is the PC's SYN. Flags [R.] is the board's reset: \"nobody here\". That reset is what nc reports as Connection refused." },
+          { title: "A full TCP conversation", on: "board", check: false, cmd: "sudo tcpdump -n -t port 5000", out: "IP 192.168.1.10.43136 > 192.168.1.50.5000: Flags [S], seq 3000, win 64240, options [mss 1460], length 0\nIP 192.168.1.50.5000 > 192.168.1.10.43136: Flags [S.], seq 3500, ack 3001, win 65160, options [mss 1460], length 0\nIP 192.168.1.10.43136 > 192.168.1.50.5000: Flags [.], ack 1, win 502, length 0\nIP 192.168.1.10.43136 > 192.168.1.50.5000: Flags [P.], seq 1:13, ack 1, win 502, length 12\nIP 192.168.1.50.5000 > 192.168.1.10.43136: Flags [.], ack 13, win 509, length 0\nIP 192.168.1.10.43136 > 192.168.1.50.5000: Flags [F.], seq 13, ack 1, win 502, length 0\nIP 192.168.1.50.5000 > 192.168.1.10.43136: Flags [F.], seq 1, ack 14, win 509, length 0\nIP 192.168.1.10.43136 > 192.168.1.50.5000: Flags [.], ack 2, win 502, length 0", note: "Captured with a third window: nc -l 5000 running on the board, and echo 'hello board' | nc embedded-lab 5000 on the PC. Lines 1–3 are the handshake (S, S., .). Line 4 [P.] carries the 12 bytes of data, line 5 acknowledges them, and the last three close the connection (F = FIN). 8 packets to send 12 bytes." },
+          { title: "The same message over UDP", on: "board", check: false, cmd: "sudo tcpdump -n -t udp port 6000", out: "IP 192.168.1.10.43150 > 192.168.1.50.6000: UDP, length 8\nIP 192.168.1.50 > 192.168.1.10: ICMP 192.168.1.50 udp port 6000 unreachable, length 44", note: "One packet, no handshake. Because nothing listened, the board's kernel sent back an ICMP \"port unreachable\". nc ignored it: UDP programs usually never see it." },
+          { title: "Without sudo", on: "board", cmd: "tcpdump -i eth0", out: "tcpdump: eth0: You don't have permission to perform this capture on that device\n(socket: Operation not permitted)\n(Watching all traffic needs root: put sudo in front.)", note: "Capturing packets would let any user read everyone's traffic, so it needs root." },
+        ],
+      },
+    ],
+    quickRef: [
+      ["Command", "What it does"],
+      ["nc -l 5000", "wait for one TCP connection on port 5000, print what arrives"],
+      ["nc -lk 5000", "same, but keep listening after each client"],
+      ["echo text | nc HOST 5000", "connect by TCP, send text, print the answer"],
+      ["nc -lu 6000", "print every UDP datagram that arrives on 6000"],
+      ["echo text | nc -u -w1 HOST 6000", "send one UDP datagram"],
+      ["nc -zv HOST PORT", "is a TCP port open? (useless for UDP)"],
+      ["sudo tcpdump -n port 5000", "show packets to or from port 5000"],
+      ["sudo tcpdump -n -t udp", "only UDP, without timestamps"],
+      ["Flags [S] [S.] [.]", "SYN, SYN-ACK, ACK: the handshake"],
+      ["Flags [P.] [F.] [R.]", "data (push), close (FIN), reset (refused)"],
+    ],
+    troubleshoot: [
+      { error: "nc: connect to … failed: Connection refused", why: "TCP: the machine is reachable, but no program listens on that port (or it listens on another one).", fix: "Start the listener first, and check its port with ss -tln on that machine." },
+      { error: "nc: Address already in use", why: "Another program already listens on that port, maybe an nc from earlier that's still running.", fix: "ss -tlnp shows who has it. Stop that program (Ctrl+C) or pick another port." },
+      { error: "nc: Permission denied", why: "Ports below 1024 need root.", fix: "Use a port above 1024, like 5000." },
+      { error: "UDP: nothing arrives, no error anywhere", why: "That's UDP: the sender isn't told. The listener may be on another port, not running, or the packet was lost.", fix: "Run sudo tcpdump -n udp on the receiver to see whether packets arrive at all." },
+      { error: "tcpdump: You don't have permission to perform this capture", why: "Packet capture needs root.", fix: "sudo tcpdump …" },
+    ],
+    tasks: [
+      { text: "In the simulator above, send with TCP while some packets are lost, and watch TCP resend them.", hint: "Theory tab: choose TCP, keep packet loss above 0, press ▶ Send 5 messages", done: (sh) => did(sh, "tcpudp-tcp-recovered") },
+      { text: "Now send with UDP and lose a packet.", hint: "Theory tab: choose UDP, press ▶ Send 5 messages (try 🎲 New luck if nothing is lost)", done: (sh) => did(sh, "tcpudp-udp-lost") },
+      { text: "From the PC, send to port 5000 on the board while nothing listens, and read the error.", hint: "echo hi | nc embedded-lab 5000", done: (sh) => sh.sys.net.tcpLog.some((t) => t.from === "192.168.1.10" && t.port === 5000 && !t.ok) },
+      { text: "Make the board listen on TCP port 5000, then send it a message from the PC.", hint: "[board] nc -l 5000   then   echo 'hello board' | nc embedded-lab 5000", done: (sh) => sh.sys.net.tcpLog.some((t) => t.from === "192.168.1.10" && t.to === "192.168.1.50" && t.port === 5000 && t.ok) },
+      { text: "Make the board listen for UDP on port 6000 and send it a reading from the PC.", hint: "[board] nc -lu 6000   then   echo 'temp=24' | nc -u -w1 embedded-lab 6000", done: (sh) => sh.sys.net.udpLog.some((t) => t.port === 6000 && t.delivered) },
+      { text: "On the board, capture the packets of a TCP connection with tcpdump (start it, connect from the PC, then Ctrl+C).", hint: "[board] sudo tcpdump -n -t port 5000   then   nc -zv embedded-lab 5000   then   press Ctrl+C in the board's terminal", done: (sh) => runs(sh.board, /^sudo\s+tcpdump\b/).length > 0 },
+    ],
+    mistakes: [
+      "Starting the client before the server. With TCP you get Connection refused; with UDP the message is silently lost.",
+      "Thinking UDP \"failed\" because nothing printed. A UDP sender never prints anything about delivery: check the receiver.",
+      "Expecting TCP to keep message boundaries. TCP is a byte stream: two sends can arrive as one recv, or one send as two. Mark where messages end (a newline or a length).",
+      "Using UDP for something that must arrive completely, such as a firmware file, without adding your own checks and resends.",
+    ],
+    interview: [
+      { q: "Explain the TCP three-way handshake.", a: "The client sends SYN with its starting sequence number. The server answers SYN-ACK: its own sequence number, and an ACK of the client's. The client sends ACK. Both sides now know the other is there and agree on sequence numbers, so data can flow and be acknowledged." },
+      { q: "When would you choose UDP over TCP on an embedded device?", a: "When fresh data matters more than complete data, or when it must be very light: live audio or video, frequent sensor readings where the next one replaces a lost one, broadcasts for discovery, or a tiny device with no room for a TCP stack. If every byte matters (commands, files, updates), use TCP or add acknowledgements on top of UDP." },
+      { q: "How does TCP make delivery reliable?", a: "Every byte has a sequence number. The receiver acknowledges what it got. If an ACK doesn't arrive in time, the sender retransmits. The receiver puts segments back in order and drops duplicates. Flow control (the window) stops a fast sender from overrunning a slow receiver." },
+      { q: "What does \"Connection refused\" tell you, compared with a timeout?", a: "Refused means the machine answered with a reset: it's reachable, but nothing listens on that port. A timeout means nothing answered at all: the machine is down, unreachable, or a firewall drops the packets." },
+      { q: "Is TCP message-based?", a: "No. TCP is a byte stream. The receiver may get two messages in one recv() or half a message. The application must frame messages, for example with a newline or a length prefix. UDP keeps each datagram whole." },
+    ],
+  },
+  {
+    slug: "sockets-in-c",
+    track: "Networking",
+    machine: "pc",
+    boardTerminal: true,
+    title: "21. Sockets in C: a TCP server on the board",
+    goal: "Read, build and run a real TCP server on the board and a client on the PC, then do the same with UDP, and recognise the classic socket bugs.",
+    why: "nc is for testing; products use C. A board that reports sensor data, takes commands from an app, or receives updates does it through the socket calls in this lesson: socket, bind, listen, accept, connect, send and recv. Interviewers expect you to name them in order.",
+    terms: [
+      { term: "Socket", meaning: "A file descriptor for a network connection. You read and write it with recv/send, much like a file." },
+      { term: "socket()", meaning: "Creates a socket. SOCK_STREAM gives TCP, SOCK_DGRAM gives UDP." },
+      { term: "bind()", meaning: "Server side: attach the socket to a port (and address) on this machine." },
+      { term: "listen()", meaning: "TCP server: start accepting connections; the number is how many may wait in the queue." },
+      { term: "accept()", meaning: "TCP server: wait for one client and return a new socket just for it." },
+      { term: "connect()", meaning: "TCP client: do the handshake with the server." },
+      { term: "htons()", meaning: "Host To Network Short: turns a port number into network byte order (big-endian). Forgetting it is a classic bug." },
+      { term: "struct sockaddr_in", meaning: "An IPv4 address plus port, the way the socket calls want it." },
+    ],
+    concepts: [
+      {
+        title: "The calls, in order",
+        body: [
+          "A TCP server and client are mirror images. The server prepares a socket and waits; the client connects to it. After that both sides just send and recv.",
+          "UDP is shorter: no listen, no accept, no connect. The receiver binds and calls recvfrom; the sender calls sendto with the address every time.",
+        ],
+        table: [
+          ["Step", "TCP server (board)", "TCP client (PC)", "UDP receiver", "UDP sender"],
+          ["1", "socket(SOCK_STREAM)", "socket(SOCK_STREAM)", "socket(SOCK_DGRAM)", "socket(SOCK_DGRAM)"],
+          ["2", "bind(port 5000)", "", "bind(port 6000)", ""],
+          ["3", "listen(5)", "", "", ""],
+          ["4", "accept() → new socket", "connect(board:5000)", "", ""],
+          ["5", "recv / send", "send / recv", "recvfrom", "sendto(board:6000)"],
+          ["6", "close(client), loop", "close", "loop", "close"],
+        ],
+      },
+      {
+        title: "The server, line by line",
+        body: [
+          "Open net/tcp_server.c on the board (cd net, then nano tcp_server.c). The comments number the steps from the table. Three details matter most:",
+          "INADDR_ANY binds to every address the board has, so the PC can reach it. htons(PORT) puts the port in network byte order. accept() returns a new socket (client_fd) for this one client, while server_fd keeps listening for the next.",
+          "SO_REUSEADDR lets you restart the server straight away. Without it, Linux keeps the port reserved for about a minute after the server stops (the TIME_WAIT state), and bind fails with \"Address already in use\".",
+        ],
+        examples: [
+          { title: "Build the server on the board", on: "board", cmd: "cd net\ngcc -Wall -o tcp_server tcp_server.c\nls", out: "tcp_server*  tcp_server.c  udp_server.c", note: "No output from gcc means it worked (ls marks the new program with * because it can run). The board has its own gcc, so small programs can be built right there. For bigger projects you cross-compile on the PC (lesson 17)." },
+          { title: "Run it", on: "board", check: false, cmd: "./tcp_server", out: "Listening on port 5000", note: "It's now blocked inside accept(), waiting for a client. Leave it running." },
+          { title: "Check that it really listens", check: false, cmd: "nc -zv embedded-lab 5000", out: "Connection to embedded-lab (192.168.1.50) 5000 port [tcp/*] succeeded!", note: "Testing the port with nc before writing a client is a good habit: if this fails, the client would too." },
+        ],
+      },
+      {
+        title: "The client on the PC",
+        body: [
+          "net/tcp_client.c is on the PC. It fills in the server's address with inet_pton (text \"192.168.1.50\" to binary), connects, sends one message and prints the reply.",
+          "connect() is where the handshake happens. If it fails, perror(\"connect\") prints the reason from errno, such as Connection refused.",
+        ],
+        examples: [
+          { title: "Build it for the PC", cmd: "cd net\ngcc -Wall -o tcp_client tcp_client.c", out: "", note: "The client runs on the PC, so the PC's own gcc builds it." },
+          { title: "Run it before the server is up", cmd: "cd net\ngcc -o tcp_client tcp_client.c\n./tcp_client", out: "Connecting to 192.168.1.50:5000\nconnect: Connection refused", note: "If you stopped the server (or never started it), connect() fails. Your code must handle this: check the return value of every socket call." },
+          { title: "Run it while the server runs", check: false, cmd: "./tcp_client", out: "Connecting to 192.168.1.50:5000\nServer replied: OK from the board", note: "In the board's terminal the server prints Client connected: 192.168.1.10 and Received 17 bytes: Hello from the PC, then waits for the next client because of while (1)." },
+        ],
+      },
+      {
+        title: "The same with UDP",
+        body: [
+          "udp_server.c (on the board) and udp_client.c (on the PC) send three readings. Notice what's missing: no listen, accept or connect, and the client never learns whether anything arrived.",
+        ],
+        examples: [
+          { title: "Build and start the receiver", on: "board", check: false, cmd: "cd net\ngcc -o udp_server udp_server.c\n./udp_server", out: "Waiting for UDP messages on port 6000\nFrom 192.168.1.10: temp=24.5\nFrom 192.168.1.10: temp=24.5\nFrom 192.168.1.10: temp=24.5", note: "The three lines appear when the PC sends. Ctrl+C stops it." },
+          { title: "Send from the PC", cmd: "cd net\ngcc -o udp_client udp_client.c\n./udp_client", out: "Sent 1: temp=24.5\nSent 2: temp=24.5\nSent 3: temp=24.5", note: "This prints the same whether or not the board's receiver is running. sendto() succeeding only means the packet left the PC." },
+        ],
+      },
+      {
+        title: "Bugs every embedded developer meets",
+        body: [
+          "These four cause most \"my server doesn't work\" questions. Each has a clear sign once you know it.",
+        ],
+        examples: [
+          { title: "Port still in use", on: "board", check: false, cmd: "./tcp_server", out: "bind: Address already in use", note: "Another copy is still running (maybe in another window), or the port is in TIME_WAIT and the code has no SO_REUSEADDR. ss -tlnp shows who has it." },
+          { title: "Forgot htons()", on: "board", check: false, cmd: "sed -i 's/htons(PORT)/PORT/' tcp_server.c\ngcc -o tcp_server tcp_server.c\n./tcp_server", out: "Listening on port 5000", note: "It still says 5000, because printf prints the PORT macro. But from the PC, nc -zv embedded-lab 5000 is refused, while nc -zv embedded-lab 34835 succeeds. 5000 is 0x1388; stored without htons on a little-endian CPU (ARM and x86 both are), the bytes are swapped: 0x8813 = 34835. Put it back with sed -i 's/= PORT;/= htons(PORT);/' tcp_server.c and rebuild." },
+          { title: "Bound to 127.0.0.1", check: false, cmd: "./tcp_client", out: "connect: Connection refused", note: "If the server binds to 127.0.0.1 (inet_pton(…\"127.0.0.1\"…) instead of INADDR_ANY), only programs on the board itself can connect. From the PC it looks as if nothing listens." },
+          { title: "Port below 1024", on: "board", check: false, cmd: "./tcp_server", out: "bind: Permission denied", note: "With #define PORT 80 a normal user can't bind. Use a high port, or (on a product) give the program the CAP_NET_BIND_SERVICE capability instead of running it as root." },
+        ],
+      },
+    ],
+    quickRef: [
+      ["Call", "Meaning"],
+      ["socket(AF_INET, SOCK_STREAM, 0)", "a TCP socket (SOCK_DGRAM for UDP)"],
+      ["addr.sin_port = htons(5000)", "port in network byte order"],
+      ["addr.sin_addr.s_addr = INADDR_ANY", "server: accept on every address"],
+      ["inet_pton(AF_INET, \"192.168.1.50\", &a.sin_addr)", "client: text address to binary"],
+      ["bind(fd, &addr, sizeof addr)", "server: take the port"],
+      ["listen(fd, 5)", "TCP server: start accepting, queue of 5"],
+      ["cfd = accept(fd, &peer, &len)", "TCP server: wait for one client"],
+      ["connect(fd, &addr, sizeof addr)", "TCP client: handshake"],
+      ["send / recv", "TCP data (check the return value!)"],
+      ["sendto / recvfrom", "UDP data, with the address each time"],
+      ["setsockopt(… SO_REUSEADDR …)", "restart a server without waiting"],
+      ["perror(\"bind\")", "print why the last call failed"],
+    ],
+    troubleshoot: [
+      { error: "bind: Address already in use", why: "The port is taken by another program, or still in TIME_WAIT after the last run.", fix: "ss -tlnp to find it; stop it. Add SO_REUSEADDR to your server." },
+      { error: "connect: Connection refused", why: "Nothing listens on that address and port: server not running, wrong port (htons!), or bound to 127.0.0.1.", fix: "On the board: ss -tln. Check the port number and that it shows 0.0.0.0." },
+      { error: "bind: Permission denied", why: "Ports below 1024 need root.", fix: "Use a port above 1024." },
+      { error: "Server shows garbage after the message", why: "recv() doesn't add a '\\0'. Printing buf with %s reads past the data.", fix: "buf[n] = '\\0'; after recv, and receive at most sizeof(buf) - 1 bytes." },
+      { error: "Client hangs in connect() for a long time", why: "Packets are dropped (machine off, wrong address, firewall), so no reset comes back.", fix: "ping the server first. Set a timeout with SO_SNDTIMEO or a non-blocking connect." },
+    ],
+    tasks: [
+      { text: "On the board, build the TCP server.", hint: "[board] cd net   then   [board] gcc -Wall -o tcp_server tcp_server.c", done: (sh) => !!sh.board.sys.find("/home/learner/net/tcp_server") },
+      { text: "On the PC, build the TCP client.", hint: "cd net   then   gcc -Wall -o tcp_client tcp_client.c", done: (sh) => !!sh.sys.find("/home/learner/project/net/tcp_client") },
+      { text: "Start the server on the board, then run the client on the PC and read the reply.", hint: "[board] ./tcp_server   then   ./tcp_client", done: (sh) => sh.sys.net.tcpLog.some((t) => t.from === "192.168.1.10" && t.to === "192.168.1.50" && t.port === 5000 && t.ok) && runs(sh, /tcp_client/).some((e) => e.status === 0) },
+      { text: "Build and start the UDP receiver on the board, then send readings from the PC.", hint: "[board] gcc -o udp_server udp_server.c && ./udp_server   then   gcc -o udp_client udp_client.c && ./udp_client", done: (sh) => sh.sys.net.udpLog.filter((t) => t.port === 6000 && t.delivered).length >= 3 },
+      { text: "Stop the board's TCP server (Ctrl+C), run the client again, and read the error.", hint: "press Ctrl+C in the board's terminal   then   ./tcp_client", done: (sh) => runs(sh, /tcp_client/).some((e) => e.status === 1) && sh.sys.net.tcpLog.some((t) => t.port === 5000 && t.ok) },
+    ],
+    mistakes: [
+      "Not checking return values. Every socket call can fail; perror() tells you why.",
+      "Forgetting htons() for the port (and ntohs() when reading one). The program builds fine and listens on the wrong port.",
+      "Treating recv() as \"one message\". It returns however many bytes have arrived: maybe part of a message, maybe two.",
+      "Using strlen() on received data without adding the '\\0' first.",
+      "Closing server_fd instead of client_fd after each client: the server stops listening.",
+    ],
+    interview: [
+      { q: "List the system calls a TCP server makes, in order.", a: "socket(), optionally setsockopt(SO_REUSEADDR), bind(), listen(), then a loop of accept(), recv()/send() on the returned socket, and close() of that socket. The client calls socket(), connect(), send()/recv(), close()." },
+      { q: "Why do we need htons() and what happens without it?", a: "Network protocols send multi-byte numbers big-endian. ARM and x86 are little-endian, so the port must be converted. Without htons, port 5000 (0x1388) is stored as 0x8813 = 34835, and clients can't find the server." },
+      { q: "What does accept() return and why is it a new socket?", a: "A new file descriptor connected to that one client. The original socket keeps listening, so the server can accept more clients (and give each its own socket, thread or process)." },
+      { q: "How would a server handle several clients at once?", a: "A thread or process per client (simple, costs memory), or one thread with select/poll/epoll that waits on many sockets and serves whichever is ready. On small embedded systems poll or epoll is common." },
+      { q: "What is TIME_WAIT and why does bind fail after a restart?", a: "After a TCP connection closes, the side that closed first keeps the address and port reserved for a while (twice the maximum packet lifetime) so late packets aren't mistaken for a new connection. SO_REUSEADDR allows binding the listening port anyway." },
+    ],
+    jetson: {
+      notes: [
+        "On the Jetson the server code is exactly the same. Build it on the Jetson with gcc (it has a full toolchain), and run the client on your PC with the Jetson's address from hostname -I.",
+        "If your PC can't connect, check the Jetson's firewall: Ubuntu's ufw may block the port. sudo ufw status shows it; sudo ufw allow 5000/tcp opens it.",
+      ],
+      cmds: "hostname -I\ngcc -Wall -o tcp_server tcp_server.c\n./tcp_server\nsudo ufw allow 5000/tcp",
+    },
+  },
+  {
+    slug: "http-mqtt",
+    track: "Networking",
+    machine: "pc",
+    boardTerminal: true,
+    hardware: true,
+    title: "22. HTTP and MQTT: a connected sensor",
+    goal: "Serve and fetch data over HTTP, then build a small IoT system with MQTT: the board publishes its temperature, the PC watches it, and a message from the PC switches the board's LED.",
+    why: "Raw sockets are the foundation, but products rarely invent their own protocol. Devices fetch updates and talk to cloud APIs over HTTP, and IoT devices report and take commands over MQTT. Knowing both, and when each fits, is expected for connected-product jobs.",
+    terms: [
+      { term: "HTTP", meaning: "The web's protocol, on top of TCP. The client sends a request (GET /temp.txt), the server sends a response (200 OK and the data)." },
+      { term: "Status code", meaning: "The number in an HTTP response: 200 OK, 404 Not Found, 500 server error." },
+      { term: "curl", meaning: "Command-line HTTP client: fetches a URL and prints the answer." },
+      { term: "MQTT", meaning: "A light publish/subscribe protocol for IoT, on top of TCP, port 1883." },
+      { term: "Broker", meaning: "The MQTT server that passes messages on. Devices never talk to each other directly. Here: mosquitto on the PC." },
+      { term: "Topic", meaning: "The name a message is published under, like board/temp. Levels are separated by /." },
+      { term: "Wildcards", meaning: "In a subscription, + matches one level (board/+/temp) and # matches everything below (board/#)." },
+      { term: "Retained message", meaning: "A message the broker keeps and hands to anyone who subscribes later: the last known value." },
+    ],
+    concepts: [
+      {
+        title: "HTTP: ask and answer",
+        body: [
+          "HTTP is a request and a response over a TCP connection. The client names a path and a method (GET to read, POST to send), and the server answers with a status code, some headers and the body.",
+          "Python ships a tiny web server that serves the files of the folder it runs in. On a board it's a quick way to share logs or readings while developing. Real products use a proper server, but the protocol is the same.",
+        ],
+        examples: [
+          { title: "Fetch a page from the internet", cmd: "curl http://example.com/", out: "<!doctype html>\n<html><head><title>Example Domain</title></head>\n<body><h1>Example Domain</h1></body></html>", note: "The request went out through the router. curl prints only the body." },
+          { title: "See the response headers too", cmd: "curl -i http://example.com/", out: "HTTP/1.0 200 OK\nServer: nginx\nDate: (now)\nContent-type: text/html\nContent-Length: 115\n\n<!doctype html>\n<html><head><title>Example Domain</title></head>\n<body><h1>Example Domain</h1></body></html>", check: false, note: "-i adds the status line and headers. 200 OK means success; Content-Length is the size of the body in bytes." },
+          { title: "Step 1: the board serves its files", on: "board", check: false, cmd: "cat /sys/class/thermal/thermal_zone0/temp > temp.txt\npython3 -m http.server 8000", out: "Serving HTTP on 0.0.0.0 port 8000 (http://0.0.0.0:8000/) ...\n192.168.1.10 - - [19/Dec/2026 22:41:07] \"GET /temp.txt HTTP/1.1\" 200 -", note: "The temperature file is in millidegrees: 46250 means 46.25 °C. The server logs one line for every request: who asked, what, and the status." },
+          { title: "Step 2: the PC reads the board's temperature", check: false, cmd: "curl http://embedded-lab:8000/temp.txt", out: "46250", note: "Any program that speaks HTTP (a browser, a phone app, a script) can now read the board." },
+          { title: "A file that isn't there", check: false, cmd: "curl -i http://embedded-lab:8000/nothere", out: "HTTP/1.0 404 Not Found\nServer: SimpleHTTP/0.6 Python/3.12.3\n…\n<h1>Error response</h1>\n<p>Error code: 404</p>\n<p>Message: File not found.</p>", note: "The connection worked; the server just has no such file. Don't confuse an HTTP error (the server answered) with a connection error." },
+          { title: "No server running", cmd: "curl http://embedded-lab:8000/temp.txt", out: "curl: (7) Failed to connect to embedded-lab port 8000 after 1 ms: Couldn't connect to server", note: "Error 7 is curl's way of saying Connection refused: nothing listens on port 8000." },
+          { title: "Check it in a script", file: { name: "check-web.sh", text: "#!/bin/bash\n# curl -f fails (exit 22) on HTTP errors; exit 7 means no server.\ncurl -sf http://embedded-lab:8000/temp.txt > /dev/null\ncase $? in\n  0)  echo \"server OK\" ;;\n  7)  echo \"server not running\" ;;\n  22) echo \"server answered with an error\" ;;\n  *)  echo \"other problem\" ;;\nesac\n" }, cmd: "./check-web.sh", out: "server not running", note: "-s hides progress output, -f turns HTTP errors into a failing exit status. Health checks in deployment scripts look like this." },
+        ],
+      },
+      {
+        title: "MQTT: publish and subscribe",
+        body: [
+          "With HTTP the client has to ask. With MQTT, devices publish messages to topics on a broker, and anyone subscribed to a topic receives them as they come. Nobody needs to know anybody else's address, only the broker's.",
+          "That fits IoT well: a sensor publishes board/temp every few seconds; a dashboard, a logger and a phone app all subscribe; and the board subscribes to board/led/set to receive commands. The connection to the broker stays open, so messages arrive in both directions even when the board is behind a router.",
+          "In this lesson the broker (mosquitto) runs on the PC, at dev-pc port 1883. mosquitto_pub publishes one message; mosquitto_sub subscribes and prints what arrives until you press Ctrl+C.",
+        ],
+        table: [
+          ["", "HTTP", "MQTT"],
+          ["Style", "request → response", "publish → many subscribers"],
+          ["Who starts", "the client asks every time", "messages are pushed as they happen"],
+          ["Addressing", "the server's URL", "a topic on the broker"],
+          ["Connection", "short, one per request (often)", "long-lived, to the broker"],
+          ["Good for", "APIs, files, updates, web pages", "telemetry, commands, many small devices"],
+        ],
+        examples: [
+          { title: "Step 1: the PC subscribes to everything from the board", check: false, cmd: "mosquitto_sub -h dev-pc -t 'board/#' -v", out: "board/temp 46.2\nboard/status online", note: "# matches every topic under board/. -v prints the topic before each message. It keeps waiting until Ctrl+C." },
+          { title: "Step 2: the board publishes", on: "board", check: false, cmd: "mosquitto_pub -h dev-pc -t board/temp -m 46.2\nmosquitto_pub -h dev-pc -t board/status -m online", out: "", note: "mosquitto_pub prints nothing when it works. The messages appear at once in the PC's terminal." },
+          { title: "Forgot -h: the broker isn't on the board", on: "board", cmd: "mosquitto_pub -t board/temp -m 46.2", out: "Error: Connection refused\n(No broker runs on this machine. Add -h with the broker's name, for example -h dev-pc.)", note: "Without -h the clients use localhost. The board has no broker, so the connection is refused." },
+          { title: "Missing message", on: "board", cmd: "mosquitto_pub -h dev-pc -t board/temp", out: "Error: Both topic and message must be supplied.\nUse 'mosquitto_pub --help' to see usage.", note: "-t names the topic, -m is the message text." },
+          { title: "Wait for exactly one message", file: { name: "last-temp.sh", text: "#!/bin/bash\n# Publish a reading as retained, then read it back once.\nmosquitto_pub -h dev-pc -t board/temp -m 47.0 -r\nmosquitto_sub -h dev-pc -t board/temp -C 1\n" }, on: "board", cmd: "./last-temp.sh", out: "47.0", note: "-r asks the broker to keep the message. A subscriber that joins later gets it at once, so -C 1 (stop after one message) returns immediately. Retained messages are how a new dashboard shows the last value without waiting." },
+        ],
+      },
+      {
+        title: "Topic wildcards",
+        body: [
+          "Design topics like a folder path, from general to specific: building/room/device/measurement. Subscribers then pick what they need with + (one level) and # (all levels below, only at the end).",
+        ],
+        table: [
+          ["Subscription", "board/temp", "board/led/set", "lab2/board/temp"],
+          ["board/temp", "✓", "", ""],
+          ["board/#", "✓", "✓", ""],
+          ["board/+", "✓", "", ""],
+          ["board/+/set", "", "✓", ""],
+          ["+/board/temp", "", "", "✓"],
+          ["#", "✓", "✓", "✓"],
+        ],
+      },
+      {
+        title: "Project: a connected board",
+        body: [
+          "Put it together. The board publishes its CPU temperature every 2 seconds. The PC watches it. Then the board waits for commands on board/led/set, and the PC switches the LED on and off from across the network.",
+          "Both scripts are in the examples below; Try it puts them on the board. For the LED you need GPIO 17 exported as an output first (lesson 6).",
+        ],
+        examples: [
+          { title: "The temperature publisher (board)", on: "board", check: false, file: { name: "publish-temp.sh", text: "#!/bin/bash\n# Publish the CPU temperature in °C every 2 seconds. Ctrl+C stops it.\nwhile true; do\n  milli=$(cat /sys/class/thermal/thermal_zone0/temp)\n  temp=\"$((milli / 1000)).$(( (milli % 1000) / 100 ))\"\n  mosquitto_pub -h dev-pc -t board/temp -m \"$temp\" -r\n  echo \"published $temp\"\n  sleep 2\ndone\n" }, cmd: "./publish-temp.sh", out: "published 46.2\npublished 46.5\npublished 46.7", note: "46250 millidegrees becomes 46.2. On the PC, mosquitto_sub -h dev-pc -t board/temp shows each value as it's published." },
+          { title: "The LED controller (board)", on: "board", check: false, file: { name: "led-control.sh", text: "#!/bin/bash\n# Switch the LED on GPIO 17 when a message arrives on board/led/set.\nLED=/sys/class/gpio/gpio17\n[ -d $LED ] || echo 17 > /sys/class/gpio/export\necho out > $LED/direction\necho \"waiting for commands on board/led/set\"\nwhile true; do\n  cmd=$(mosquitto_sub -h dev-pc -t board/led/set -C 1)\n  case \"$cmd\" in\n    on)  echo 1 > $LED/value ;;\n    off) echo 0 > $LED/value ;;\n    *)   echo \"unknown command: $cmd\"; continue ;;\n  esac\n  mosquitto_pub -h dev-pc -t board/led/state -m \"$cmd\" -r\n  echo \"LED $cmd\"\ndone\n" }, cmd: "./led-control.sh", out: "waiting for commands on board/led/set\nLED on\nLED off", note: "mosquitto_sub -C 1 waits for one command and exits, so the loop handles each command and then waits again. After switching, it publishes the new state, so the PC can confirm it worked." },
+          { title: "Control it from the PC", check: false, cmd: "mosquitto_pub -h dev-pc -t board/led/set -m on\nmosquitto_sub -h dev-pc -t board/led/state -C 1", out: "on", note: "Watch the LED in the panel light up. The second line reads the retained state the board published back." },
+        ],
+      },
+    ],
+    quickRef: [
+      ["Command", "What it does"],
+      ["curl URL", "fetch a URL, print the body"],
+      ["curl -i URL", "also show status and headers"],
+      ["curl -sf URL", "quiet, and fail on HTTP errors (for scripts)"],
+      ["curl -o file URL", "save the body to a file"],
+      ["python3 -m http.server 8000", "serve this folder's files on port 8000"],
+      ["mosquitto_sub -h B -t T -v", "print every message on topic T (with topics)"],
+      ["mosquitto_sub -h B -t 'a/#'", "everything below a/"],
+      ["mosquitto_sub … -C 1", "stop after one message"],
+      ["mosquitto_pub -h B -t T -m M", "publish message M on topic T"],
+      ["mosquitto_pub … -r", "retained: the broker keeps it for later subscribers"],
+    ],
+    troubleshoot: [
+      { error: "curl: (7) Failed to connect … Couldn't connect to server", why: "Nothing listens on that host and port.", fix: "Start the server; check the port with ss -tln on that machine." },
+      { error: "curl: (6) Could not resolve host", why: "Unknown name: typo or missing DNS / /etc/hosts entry.", fix: "Check the spelling or use the IP address." },
+      { error: "HTTP/1.0 404 Not Found", why: "The server works, but that path doesn't exist (python serves files from the folder it was started in).", fix: "Check the path and the folder the server runs in." },
+      { error: "Error: Connection refused (mosquitto)", why: "No broker on that host. Without -h it tries localhost.", fix: "Add -h dev-pc (wherever the broker runs)." },
+      { error: "Subscriber prints nothing", why: "Topic mismatch: topics are case-sensitive and must match exactly, or the wildcard is wrong.", fix: "Subscribe to # with -v to see every topic that is really published." },
+      { error: "OSError: [Errno 98] Address already in use", why: "Another server (maybe an earlier one) already has the port.", fix: "Stop it with Ctrl+C, or use another port." },
+    ],
+    tasks: [
+      { text: "On the board, save the temperature to temp.txt and start a web server on port 8000.", hint: "[board] cat /sys/class/thermal/thermal_zone0/temp > temp.txt   then   [board] python3 -m http.server 8000", done: (sh) => runs(sh.board, /python3\s+-m\s+http\.server/).length > 0 || sh.sys.net.listeners.some((l) => l.prog === "python3") },
+      { text: "From the PC, fetch temp.txt from the board with curl.", hint: "curl http://embedded-lab:8000/temp.txt", done: (sh) => runs(sh, /^curl\b.*embedded-lab:8000/).some((e) => e.status === 0 && /\d/.test(e.out)) },
+      { text: "Stop the web server (Ctrl+C in the board's terminal). On the PC, subscribe to everything under board/.", hint: "mosquitto_sub -h dev-pc -t 'board/#' -v", done: (sh) => runs(sh, /^mosquitto_sub\b/).length > 0 || sh.sys.procs.some((p) => p.cmd.startsWith("mosquitto_sub")) },
+      { text: "From the board, publish a temperature to board/temp and see it arrive on the PC.", hint: "[board] mosquitto_pub -h dev-pc -t board/temp -m 46.2", done: (sh) => sh.sys.net.mqttLog.some((m) => m.from === "embedded-lab" && m.topic === "board/temp") },
+      { text: "Project: run led-control.sh on the board (Try it in the last section), then switch the LED on from the PC.", hint: "Theory tab → Project → The LED controller → Try it   then   mosquitto_pub -h dev-pc -t board/led/set -m on", done: (sh) => sh.sys.net.mqttLog.some((m) => m.topic === "board/led/state" && m.msg === "on") },
+    ],
+    mistakes: [
+      "Leaving out -h, so the client looks for a broker on its own machine.",
+      "Topics that don't match: Board/Temp and board/temp are different topics.",
+      "Using # in the middle of a filter (board/#/temp is not allowed); # only goes at the end.",
+      "Treating an HTTP 404 or 500 as a network failure. The network worked; read the status code.",
+      "Publishing to a public test broker with real device data: anyone can subscribe to it.",
+    ],
+    interview: [
+      { q: "Why is MQTT popular for IoT?", a: "It's small (a 2-byte header), runs over one long-lived TCP connection that the device opens (so it works behind NAT and firewalls), and decouples devices: publishers and subscribers only know the broker and the topic. It has QoS levels, retained messages and a last-will message for when a device drops off." },
+      { q: "What are MQTT QoS 0, 1 and 2?", a: "0: at most once, fire and forget. 1: at least once, the broker acknowledges and the sender retries, so duplicates are possible. 2: exactly once, with a four-step handshake: the slowest, used rarely." },
+      { q: "HTTP or MQTT for a device that sends a reading every second and must take commands?", a: "MQTT: one open connection carries frequent small messages with little overhead, and commands are pushed to the device immediately. With HTTP the device would have to keep polling the server for commands." },
+      { q: "What happens in an HTTP GET, end to end?", a: "The name is resolved to an IP address, a TCP connection is made to port 80 (or 443 with TLS on top), the client sends \"GET /path HTTP/1.1\" with headers, the server replies with a status line, headers and a body, and the connection is closed or kept for more requests." },
     ],
   },
 ];

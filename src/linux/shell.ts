@@ -3,6 +3,7 @@
 
 import { LinuxSystem, modeString, type FileNode, type Proc } from "./system";
 import { decodeElf, describeElf, DEV_COMMANDS, runProgram } from "./devtools";
+import { NET_COMMANDS, NET_HELP } from "./netcmds";
 import { arith, Flow, Incomplete, parse, ScriptSyntaxError, testCmd, type Node } from "./script";
 
 export interface IO {
@@ -268,14 +269,14 @@ export class Shell {
 
   constructor(sys = new LinuxSystem()) {
     this.sys = sys;
-    this.commands = { ...COMMANDS, ...DEV_COMMANDS };
+    this.commands = { ...COMMANDS, ...DEV_COMMANDS, ...NET_COMMANDS };
   }
 
   private boardShell: Shell | null = null;
   /** The board this PC can reach over the network (scp, ssh). Made the first time it is needed. */
   get board(): Shell {
     if (!this.boardShell) {
-      this.boardShell = new Shell(new LinuxSystem("board"));
+      this.boardShell = new Shell(new LinuxSystem("board", this.sys.net));
       this.boardShell.sys.onChange = this.onBoardChange;
     }
     return this.boardShell;
@@ -385,6 +386,16 @@ export class Shell {
             if (e instanceof Flow && e.kind === "break") break;
             if (e instanceof Flow && e.kind === "continue") continue;
             throw e;
+          }
+        }
+      } else if (n.k === "case") {
+        st = 0;
+        const word = (tokenize(await this.substitute(n.word, io), this.sys.env, this.sys.lastStatus) ?? []).join(" ");
+        arms: for (const arm of n.arms) {
+          for (const p of arm.pats) {
+            const pat = (tokenize(await this.substitute(p, io), this.sys.env, this.sys.lastStatus) ?? [""]).join(" ");
+            const re = new RegExp("^" + pat.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
+            if (re.test(word)) { st = await this.execNodes(arm.body, io); break arms; }
           }
         }
       } else if (n.k === "for") {
@@ -660,6 +671,8 @@ export class Shell {
     if (fn) return this.withArgs(name, args, () => this.execNodes(fn, io));
     const c = this.commands[name];
     if (!c) {
+      // "pin = 17" is a variable with spaces, not a typo for ping: say that instead.
+      if (args[0] === "=" || args[0]?.startsWith("=")) { io.err(`${name}: command not found\n(To set a variable, write ${name}=${args.join("").replace(/^=/, "")} with no spaces around =.)\n`); return 127; }
       const near = Object.keys(this.commands).find((k) => lev(k, name) === 1);
       io.err(`${name}: command not found${near ? `. Did you mean '${near}'?` : ""}\n`);
       return 127;
@@ -775,6 +788,7 @@ const lines = (t: string) => (t.endsWith("\n") ? t.slice(0, -1) : t).split("\n")
 const fmtDate = (d: Date) => d.toLocaleString("en-GB", { month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).replace(",", "");
 
 const MAN: Record<string, string> = {
+  sed: "edit text: sed 's/old/new/g' file (-i changes the file)",
   pwd: "print the folder you are in", ls: "list files (-l long, -a hidden)", cd: "change folder (cd .., cd ~, cd /path)",
   cat: "print a file", echo: "print text (echo hi > file writes it)", mkdir: "make a folder (-p makes parents)", touch: "make an empty file",
   rm: "remove files (-r folders)", cp: "copy", mv: "move or rename", head: "first lines (-n N)", tail: "last lines (-n N)", wc: "count lines, words, bytes",
@@ -785,6 +799,7 @@ const MAN: Record<string, string> = {
   find: "search for files (find . -name '*.txt')", sort: "sort lines", uniq: "drop repeated lines", which: "where a command lives", env: "environment variables",
   export: "set an environment variable", sleep: "wait N seconds", date: "the date and time", uptime: "how long the system has run", hostname: "the machine name",
   id: "your user and groups", file: "what kind of file it is", tree: "show folders as a tree", nano: "edit a file in a simple editor (Ctrl+S saves)",
+  ...NET_HELP,
 };
 
 const COMMANDS: Record<string, Cmd> = {
@@ -879,6 +894,64 @@ const COMMANDS: Record<string, Cmd> = {
     for (const line of text.replace(/\n$/, "").split("\n")) {
       if (c) io.out(pick(c, line.length).map((k) => line[k - 1]).join("") + "\n");
       else { const parts = line.split(d); io.out((parts.length === 1 ? line : pick(f!, parts.length).map((k) => parts[k - 1]).join(d)) + "\n"); }
+    }
+    return 0;
+  },
+  sed: (args, stdin, io, sh) => {
+    let inPlace = false, quiet = false; const scripts: string[] = []; const files: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i];
+      if (a === "-i") inPlace = true; else if (a === "-n") quiet = true; else if (a === "-e") scripts.push(args[++i] ?? "");
+      else if (a === "-E" || a === "-r") continue;
+      else if (!scripts.length && !a.startsWith("-")) scripts.push(a); else files.push(a);
+    }
+    if (!scripts.length) { io.err("Usage: sed [-i] [-n] 'script' [file...]\n  sed 's/old/new/' file    replace the first 'old' on each line\n  sed 's/old/new/g' file   replace every one\n  sed -n '3p' file         print only line 3\n  sed '/word/d' file       delete lines that contain word\n"); return 1; }
+    // Basic regular expressions: \( \) group, plain ( ) are literal; & and \1 in the replacement.
+    const re = (src: string, flags: string) => new RegExp(src.replace(/\\\(|\\\)|\\\{|\\\}|\(|\)|\{|\}|\\\||\|/g, (m) => (m.length === 2 ? m[1] : "\\" + m)).replace(/\\\+/g, "+").replace(/\\\?/g, "?"), flags);
+    type Op = { addr?: { line?: number; last?: boolean; re?: RegExp }; cmd: string; s?: { re: RegExp; rep: string; print: boolean } };
+    const ops: Op[] = [];
+    for (const sc of scripts.join(";").split(/;(?![^/]*\/[^/]*$)/)) {
+      let t = sc.trim(); if (!t) continue;
+      const op: Op = { cmd: "" };
+      let m: RegExpExecArray | null;
+      if ((m = /^(\d+)/.exec(t))) { op.addr = { line: Number(m[1]) }; t = t.slice(m[0].length); }
+      else if (t.startsWith("$")) { op.addr = { last: true }; t = t.slice(1); }
+      else if ((m = /^\/((?:[^/\\]|\\.)*)\//.exec(t))) { op.addr = { re: re(m[1], "") }; t = t.slice(m[0].length); }
+      t = t.trim();
+      if (t.startsWith("s") && t.length > 1) {
+        const dl = t[1]; const parts: string[] = []; let cur = "";
+        for (let k = 2; k < t.length; k++) { if (t[k] === "\\" && t[k + 1] === dl) { cur += dl; k++; continue; } if (t[k] === dl) { parts.push(cur); cur = ""; continue; } cur += t[k]; }
+        const fl = cur;
+        if (parts.length < 2) { io.err(`sed: -e expression #1, char ${sc.length}: unterminated \`s' command\n`); return 1; }
+        op.cmd = "s"; op.s = { re: re(parts[0], (fl.includes("g") ? "g" : "") + (fl.includes("I") || fl.includes("i") ? "i" : "")), rep: parts[1].replace(/\$/g, "$$$$").replace(/\\(\d)/g, "$$$1").replace(/(^|[^\\])&/g, "$1$$&").replace(/\\&/g, "&").replace(/\\n/g, "\n"), print: fl.includes("p") };
+      } else if (["d", "p", "q"].includes(t)) op.cmd = t;
+      else { io.err(`sed: -e expression #1, char 1: unknown command: \`${t[0] ?? ""}'\n`); return 1; }
+      ops.push(op);
+    }
+    const run = (text: string) => {
+      const ls = text.replace(/\n$/, "").split("\n"); let out = "";
+      for (let n = 0; n < ls.length; n++) {
+        let line = ls[n]; let del = false; let stop = false;
+        for (const op of ops) {
+          const a = op.addr;
+          if (a && !((a.line && a.line === n + 1) || (a.last && n === ls.length - 1) || (a.re && a.re.test(line)))) continue;
+          if (op.cmd === "d") { del = true; break; }
+          if (op.cmd === "p") out += line + "\n";
+          if (op.cmd === "q") { stop = true; break; }
+          if (op.cmd === "s" && op.s) { const before = line; line = line.replace(op.s.re, op.s.rep); if (op.s.print && line !== before) out += line + "\n"; }
+        }
+        if (!del && !quiet) out += line + "\n";
+        if (stop) break;
+      }
+      return text === "" ? "" : out;
+    };
+    if (!files.length) { if (inPlace) { io.err("sed: no input files\n"); return 1; } io.out(run(stdin)); return 0; }
+    for (const f of files) {
+      const node = sh.sys.find(sh.sys.resolve(f));
+      if (!node || node.kind === "dir") { io.err(`sed: can't read ${f}: ${node ? "Is a directory" : "No such file or directory"}\n`); return 2; }
+      const res = run(node.read ? node.read() : node.content);
+      if (inPlace) { if (!sh.sys.can(node, "w")) { io.err(`sed: couldn't open temporary file ${f}: Permission denied\n`); return 4; } node.content = res; node.mtime = new Date(); }
+      else io.out(res);
     }
     return 0;
   },
@@ -1234,7 +1307,7 @@ const COMMANDS: Record<string, Cmd> = {
     const rel = sh.sys.machine === "pc" ? "6.12.0-generic" : "6.12.0-embedded";
     io.out(a ? `Linux ${sh.sys.hostname} ${rel} #1 SMP PREEMPT ${sh.sys.arch} GNU/Linux\n` : r ? rel + "\n" : m ? sh.sys.arch + "\n" : "Linux\n"); return 0;
   },
-  hostname: (_a, _i, io, sh) => { io.out(sh.sys.hostname + "\n"); return 0; },
+  hostname: (a, _i, io, sh) => { io.out(a.includes("-I") ? `${sh.sys.net.down.has(sh.sys.net.ipFor(sh.sys)) ? "" : sh.sys.net.ipFor(sh.sys) + " "}\n` : sh.sys.hostname + "\n"); return 0; },
   uptime: (_a, _i, io, sh) => { const u = sh.sys.uptime(); io.out(` up ${Math.floor(u / 60)} min,  1 user,  load average: 0.08, 0.05, 0.01\n`); return 0; },
   date: (_a, _i, io) => { io.out(new Date().toString().replace(/ GMT.*/, "") + "\n"); return 0; },
   free: (args, _i, io) => {

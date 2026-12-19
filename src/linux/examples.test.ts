@@ -9,7 +9,8 @@ describe("worked examples", () => {
     lesson.concepts.forEach((c, i) => c.examples?.forEach((ex, k) => {
       if (ex.check === false) return;
       it(`${lesson.slug} ${i + 1}.${k + 1}: ${ex.title}`, async () => {
-        const sh = new Shell(lesson.machine === "pc" ? new LinuxSystem("pc") : undefined);
+        const pc = new Shell(lesson.machine === "pc" ? new LinuxSystem("pc") : undefined);
+        const sh = ex.on === "board" ? pc.board : pc;
         let out = "";
         const io = { out: (t: string) => { out += t; }, err: (t: string) => { out += t; }, cancelled: () => false };
         if (ex.file) sh.sys.writeNew(`${sh.sys.cwd}/${ex.file.name}`, ex.file.text, 0o755, "learner");

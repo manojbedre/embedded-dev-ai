@@ -7,7 +7,8 @@ export type Node =
   | { k: "loop"; until: boolean; cond: Node[]; body: Node[]; input?: { file?: string; cmd?: string } }
   | { k: "cfor"; init: string; cond: string; step: string; body: Node[] }
   | { k: "for"; v: string; items: string; body: Node[] }
-  | { k: "func"; name: string; body: Node[] };
+  | { k: "func"; name: string; body: Node[] }
+  | { k: "case"; word: string; arms: { pats: string[]; body: Node[] }[] };
 
 /** Thrown when the text stops in the middle of an if/while/for: the terminal asks for more lines. */
 export class Incomplete extends Error {}
@@ -54,6 +55,34 @@ export function statements(text: string): string[] {
 
 const first = (s: string) => s.split(/\s+/)[0];
 
+/** Splits a case body at ;; (outside quotes). */
+function splitArms(body: string): string[] {
+  const out: string[] = []; let cur = "", q: string | null = null;
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (q) { cur += c; if (c === q) q = null; continue; }
+    if (c === "'" || c === '"') { q = c; cur += c; continue; }
+    if (c === ";" && body[i + 1] === ";") { out.push(cur); cur = ""; i++; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return out;
+}
+
+/** Where the ) that ends a case pattern is (outside quotes and brackets). */
+function patternEnd(item: string): number {
+  let q: string | null = null, br = 0;
+  for (let i = 0; i < item.length; i++) {
+    const c = item[i];
+    if (q) { if (c === q) q = null; continue; }
+    if (c === "'" || c === '"') { q = c; continue; }
+    if (c === "[") br++; else if (c === "]") br = Math.max(0, br - 1);
+    else if (c === ")" && br === 0) return i;
+    else if (c === "\n") return -1;
+  }
+  return -1;
+}
+
 export function parse(text: string): Node[] {
   const st = statements(text);
   let i = 0;
@@ -97,6 +126,26 @@ export function parse(text: string): Node[] {
         i++;
         const input = piped ? { cmd: piped[1].trim() } : redir ? { file: redir[1] } : undefined;
         nodes.push({ k: "loop", until: kw === "until", cond, body, ...(input ? { input } : {}) });
+      } else if (w === "case") {
+        // Gather everything up to esac, then split it into "pattern) commands ;;" arms.
+        const parts = [s];
+        while (!/(^|\s|;)esac$/.test(parts[parts.length - 1].trim())) {
+          if (i >= st.length) throw new Incomplete();
+          parts.push(st[i++]);
+        }
+        const all = parts.join("\n").replace(/\s*esac$/, "");
+        const head = /^case\s+(.+?)\s+in\b([\s\S]*)$/.exec(all);
+        if (!head) throw new ScriptSyntaxError("syntax error: write it as  case WORD in  pattern) commands ;;  esac");
+        const arms: { pats: string[]; body: Node[] }[] = [];
+        for (const raw of splitArms(head[2])) {
+          const item = raw.trim();
+          if (!item) continue;
+          const close = patternEnd(item);
+          if (close < 0) throw new ScriptSyntaxError(`syntax error near \`${item.split(/\s/)[0]}': a case pattern needs a ) after it`);
+          const pats = item.slice(0, close).replace(/^\(/, "").split("|").map((x) => x.trim()).filter(Boolean);
+          arms.push({ pats, body: parse(item.slice(close + 1).trim()) });
+        }
+        nodes.push({ k: "case", word: head[1].trim(), arms });
       } else if (/^for\s*\(\(/.test(s)) {
         const m = /^for\s*\(\((.*)\)\)\s*$/.exec(s);
         const parts = m ? m[1].split(";") : [];

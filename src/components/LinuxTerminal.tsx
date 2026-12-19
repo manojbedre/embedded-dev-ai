@@ -5,12 +5,16 @@ import { commandGroups, type Shell } from "@/linux/shell";
 type Chunk = { text: string; kind: "out" | "err" | "cmd" };
 
 /** A terminal for the simulated Linux shell: history, Tab completion, Ctrl+C. */
-export function LinuxTerminal({ shell, onRan, typeRef }: {
+export function LinuxTerminal({ shell, onRan, typeRef, label, compact }: {
   shell: Shell;
   /** Called after each command finishes. */
   onRan?: () => void;
   /** Lets the page put a command into the input line ("Type it for me"). */
   typeRef?: React.MutableRefObject<((cmd: string) => void) | null>;
+  /** A heading above the terminal, for lessons with two machines. */
+  label?: string;
+  /** Half height, so two terminals fit on one screen. */
+  compact?: boolean;
 }) {
   const [chunks, setChunks] = useState<Chunk[]>([
     { text: "Welcome to the Embedded Dev AI Linux lab. This is a practice Linux that runs in your browser.\nType help to see the commands, or follow the tasks on the right.\n\n", kind: "out" },
@@ -151,7 +155,8 @@ export function LinuxTerminal({ shell, onRan, typeRef }: {
         </div>
       </div>
     )}
-    <div className="lx-term" ref={screen} onClick={() => { if (!window.getSelection()?.toString()) input.current?.focus(); }}>
+    {label && <div className="lx-term-label">{label}</div>}
+    <div className={compact ? "lx-term compact" : "lx-term"} ref={screen} onClick={() => { if (!window.getSelection()?.toString()) input.current?.focus(); }}>
       {chunks.map((c, i) => <span key={i} className={`lx-${c.kind}`}>{c.text}</span>)}
       <div className="lx-line">
         {!busy && <span className="lx-prompt">{more ? "> " : prompt}</span>}
