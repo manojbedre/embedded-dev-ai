@@ -539,6 +539,8 @@ export class Runner {
         const inIsr = this.isr !== null;
         const wait = inIsr ? this.isrWait : this.mainWait;
         if (wait > this.mcu.now) {
+          // Nothing is pending and main is only sleeping (HAL_Delay): that's not a storm.
+          if (!inIsr) this.stormCount = 0;
           this.mcu.advance(Math.min(wait, target, this.mcu.nextEvent()));
           continue;
         }

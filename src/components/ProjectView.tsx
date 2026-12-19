@@ -1,6 +1,8 @@
 "use client";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { StmExamplesView } from "./StmExamplesView";
+import { PROJECT_EXTRAS } from "@/advanced/projectExamples";
 import { PROJECTS } from "@/advanced/projects";
 import { apiFor, checkConfig, generateInit, type ProjectConfig } from "@/advanced/config";
 import { Runtime, type Runner } from "@/sim/runtime";
@@ -11,7 +13,7 @@ import { Configurator } from "./Configurator";
 import { TheoryView } from "./TheoryView";
 import { THEORY } from "@/content/theory";
 
-type View = "brief" | "configure" | "code";
+type View = "brief" | "examples" | "configure" | "code";
 
 /** Functions the generated code provides, and the setting that provides each. */
 const PROVIDER: Record<string, string> = {
@@ -97,6 +99,14 @@ export function ProjectView({ slug }: { slug: string }) {
     setApp(project.solution);
   };
 
+  const extras = PROJECT_EXTRAS[project.slug];
+  const tryExample = (code: string, what: string) => {
+    if (!window.confirm(`Replace your configuration and app.c with the ${what}? You can restore yours afterwards.`)) return;
+    setSaved({ app: appRef.current, config: configRef.current });
+    setConfig(structuredClone(project.solutionConfig));
+    setApp(code);
+    setView("code");
+  };
   const done = project.checks.every((c) => passed.has(c.id));
   const idx = PROJECTS.indexOf(project);
 
@@ -107,9 +117,9 @@ export function ProjectView({ slug }: { slug: string }) {
         <h1>{project.title}</h1>
         <p className="lead">{project.goal}</p>
         <div className="view-tabs">
-          <button className={view === "brief" ? "tab active" : "tab"} onClick={() => setView("brief")}>1. The brief</button>
-          <button className={view === "configure" ? "tab active" : "tab"} onClick={() => setView("configure")}>2. Configure</button>
-          <button className={view === "code" ? "tab active" : "tab"} onClick={() => setView("code")}>3. Code, build and run</button>
+          {([["brief", "The brief"], ...(extras ? [["examples", "Worked examples"]] : []), ["configure", "Configure"], ["code", "Code, build and run"]] as [View, string][]).map(([id, label], i) => (
+            <button key={id} className={view === id ? "tab active" : "tab"} onClick={() => setView(id)}>{i + 1}. {label}</button>
+          ))}
         </div>
       </div>
 
@@ -137,6 +147,14 @@ export function ProjectView({ slug }: { slug: string }) {
           <p className="small muted">{project.onBoard}</p>
           <button className="primary" onClick={() => setView("configure")}>Start configuring</button>
         </div>
+      )}
+
+      {view === "examples" && extras && (
+        <>
+          <p className="small muted">These run with the project&apos;s finished configuration, so opening one also sets the configuration for you.</p>
+          <StmExamplesView extras={extras} onTry={tryExample} />
+          <button className="primary" onClick={() => setView("configure")}>Next: configure your own</button>
+        </>
       )}
 
       {view === "configure" && (
