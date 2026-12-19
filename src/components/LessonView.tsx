@@ -7,14 +7,17 @@ import { loadProgress, saveLesson } from "@/lib/progress";
 import { CodeEditor, Workbench } from "./Workbench";
 import { HelpPanel, type HelpMode } from "./HelpPanel";
 import { TheoryView } from "./TheoryView";
+import { StmExamplesView } from "./StmExamplesView";
+import { STM_EXTRAS } from "@/content/stmExamples";
 import { THEORY } from "@/content/theory";
 
-type View = "theory" | "learn" | "compare" | "practice";
+type View = "theory" | "examples" | "learn" | "compare" | "practice";
 
 export function LessonView({ slug }: { slug: string }) {
   const lesson = LESSONS.find((l) => l.slug === slug)!;
   const idx = LESSONS.indexOf(lesson);
   const theory = THEORY[slug];
+  const extras = STM_EXTRAS[slug];
   const [view, setView] = useState<View>(theory ? "theory" : "learn");
   const [code, setCodeState] = useState(lesson.starter);
   const [passed, setPassed] = useState<Set<string>>(new Set());
@@ -60,6 +63,13 @@ export function LessonView({ slug }: { slug: string }) {
   }, [lesson, slug]);
 
   const done = lesson.checks.every((c) => passed.has(c.id));
+  const tabs: { id: View; label: string }[] = [
+    ...(theory ? [{ id: "theory" as View, label: "Understand it" }] : []),
+    ...(extras ? [{ id: "examples" as View, label: "Worked examples" }] : []),
+    { id: "learn", label: "Quick steps" },
+    { id: "compare", label: "HAL vs registers" },
+    { id: "practice", label: "Try it on the board" },
+  ];
 
   return (
     <div className="lesson">
@@ -70,16 +80,21 @@ export function LessonView({ slug }: { slug: string }) {
         <h1>{lesson.title}</h1>
         <p className="lead">{lesson.goal}</p>
         <div className="view-tabs">
-          {theory && <button className={view === "theory" ? "tab active" : "tab"} onClick={() => setView("theory")}>1. Understand it</button>}
-          <button className={view === "learn" ? "tab active" : "tab"} onClick={() => setView("learn")}>{theory ? "2" : "1"}. Quick steps</button>
-          <button className={view === "compare" ? "tab active" : "tab"} onClick={() => setView("compare")}>{theory ? "3" : "2"}. HAL vs registers</button>
-          <button className={view === "practice" ? "tab active" : "tab"} onClick={() => setView("practice")}>{theory ? "4" : "3"}. Try it on the board</button>
+          {tabs.map((t, i) => (
+            <button key={t.id} className={view === t.id ? "tab active" : "tab"} onClick={() => setView(t.id)}>{i + 1}. {t.label}</button>
+          ))}
         </div>
       </div>
 
       {view === "theory" && theory && (
         <>
           <TheoryView theory={theory} />
+          <div className="lesson-nav"><button className="primary" onClick={() => setView(extras ? "examples" : "learn")}>{extras ? "Next: worked examples →" : "Next: the quick steps →"}</button></div>
+        </>
+      )}
+      {view === "examples" && extras && (
+        <>
+          <StmExamplesView extras={extras} onTry={(c, what) => { replaceCode(c, what); setView("practice"); }} />
           <div className="lesson-nav"><button className="primary" onClick={() => setView("learn")}>Next: the quick steps →</button></div>
         </>
       )}
