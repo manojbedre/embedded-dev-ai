@@ -198,6 +198,12 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     concepts: [
       {
         title: "Everything hangs from one tree",
+        examples: [
+          {"title": "The top of the tree", "cmd": "ls /", "out": "bin/  boot/  dev/  etc/  home/  lib/  mnt/  opt/  proc/  root/  sbin/  srv/  sys/  tmp/  usr/  var/", "note": "Every path on the board starts somewhere in this list."},
+          {"title": "Look inside a folder without going there", "cmd": "ls /home", "out": "learner/", "note": "Each user gets a folder in /home. Here there is only learner."},
+          {"title": "The settings folder", "cmd": "ls /etc", "out": "fstab  group  hostname  hosts  os-release  passwd  shadow", "note": "Plain text files that set up the system: the hostname, users, network names."},
+          {"title": "See the shape of a folder", "cmd": "tree projects", "out": "projects\n├── blink.sh\n└── sensor.log", "note": "tree draws the folders and files below a folder. It's great for seeing a project at a glance."},
+        ],
         body: [
           "Windows has C:, D: and so on. Linux has a single tree that starts at / (called root). Every file, every USB stick, even hardware, appears somewhere under /.",
           "Folders you will meet on every board: /home (users' files), /etc (settings), /dev (devices), /sys and /proc (live information from the kernel), /boot (the kernel and boot settings).",
@@ -206,6 +212,13 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Absolute and relative paths",
+        examples: [
+          {"title": "Down one level and back up", "cmd": "cd projects\npwd\ncd ..\npwd", "out": "/home/learner/projects\n/home/learner", "note": ".. always means \"the folder above this one\"."},
+          {"title": "Two levels up in one go", "cmd": "cd /home/learner/projects\ncd ../..\npwd", "out": "/home", "note": "../.. is the folder above the folder above."},
+          {"title": "Absolute paths work from anywhere", "cmd": "cd /etc\npwd\ncd /home/learner/projects\npwd", "out": "/etc\n/home/learner/projects", "note": "Because they start at /, it doesn't matter where you were."},
+          {"title": "Going home", "cmd": "cd /var/log\ncd\npwd", "out": "/home/learner", "note": "cd with nothing after it always goes home. cd ~ does the same."},
+          {"title": "A folder that isn't there", "cmd": "cd project", "out": "bash: cd: project: No such file or directory", "note": "One letter wrong is a different name. Use ls to see the exact spelling, or press Tab to complete it."},
+        ],
         body: [
           "An absolute path starts with / and works from anywhere: cd /etc always goes to /etc.",
           "A relative path starts from where you are now: if you are in /home/learner, cd projects goes to /home/learner/projects. cd .. goes up one level.",
@@ -214,6 +227,11 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Hidden files",
+        examples: [
+          {"title": "ls hides dot files", "cmd": "ls\nls -a", "out": "net/  notes.txt  projects/\n.bashrc  net/  notes.txt  projects/", "note": "Same folder, two answers. .bashrc was there all along."},
+          {"title": "Read a hidden settings file", "cmd": "cat .bashrc", "out": "# ~/.bashrc: runs when you open a shell\nexport EDITOR=nano\nalias ll='ls -l'", "note": "bash runs this file every time you log in. People put their shortcuts and settings here."},
+          {"title": "Find every file below a folder", "cmd": "find projects", "out": "projects\nprojects/blink.sh\nprojects/sensor.log", "note": "find lists every file and folder under a path, hidden ones too."},
+        ],
         body: ["A name that starts with a dot, like .bashrc, is hidden. It is not secret; ls just skips it unless you add -a (all). Settings files are usually hidden so they don't clutter your folder."],
         example: { cmd: "ls -a", out: ".bashrc  notes.txt  projects/", note: "-a is an option. Options change how a command behaves and usually start with -." },
       },
@@ -225,6 +243,25 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "Go into the projects folder.", hint: "cd projects", done: (sh) => ran(sh, /^cd\s+(\S*\/)?projects\/?$/) },
       { text: "Jump to /etc using an absolute path, and list it.", hint: "cd /etc", done: (sh) => ran(sh, /^cd\s+\/etc\/?$/) },
       { text: "Come back home in one step.", hint: "cd ~", done: (sh) => ran(sh, /^cd(\s+~\/?)?$/) && sh.sys.cwd === "/home/learner" },
+    ],
+    quickRef: [
+      ["Command", "What it does"],
+      ["pwd", "print the folder you are in"],
+      ["ls", "list this folder"],
+      ["ls -a", "include hidden (dot) files"],
+      ["ls PATH", "list another folder"],
+      ["cd DIR", "go into DIR"],
+      ["cd ..", "up one level"],
+      ["cd  or  cd ~", "go home"],
+      ["cd /etc", "absolute path: from the top"],
+      ["tree DIR", "draw the folders below DIR"],
+      ["find DIR", "list every file below DIR"],
+    ],
+    troubleshoot: [
+      {"error": "bash: cd: project: No such file or directory", "why": "The name is spelled differently (often a missing letter or capital).", "fix": "ls to see the real name, or type the start and press Tab."},
+      {"error": "bash: cd/etc: No such file or directory", "why": "No space between the command and its argument.", "fix": "cd /etc"},
+      {"error": "bash: cd: notes.txt: Not a directory", "why": "cd only goes into folders.", "fix": "Use cat notes.txt to read a file."},
+      {"error": "ls: cannot access 'x': No such file or directory", "why": "There's nothing with that name where you are.", "fix": "pwd to check where you are; use an absolute path if needed."},
     ],
     mistakes: [
       "cd/etc (no space): the shell looks for a command called \"cd/etc\". Commands and their arguments are always separated by spaces.",
@@ -246,6 +283,12 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     concepts: [
       {
         title: "Writing a file without an editor",
+        examples: [
+          {"title": "> replaces, >> adds", "cmd": "echo one > t.txt\necho two > t.txt\ncat t.txt\necho three >> t.txt\ncat t.txt", "out": "two\ntwo\nthree", "note": "After the second > only \"two\" is left. >> kept it and added a line."},
+          {"title": "An empty file with touch", "cmd": "touch empty.txt\nwc -c empty.txt", "out": "0 empty.txt", "note": "wc -c counts bytes: zero. Handy for creating a file a program expects to exist."},
+          {"title": "Several lines at once", "cmd": "printf 'ssid=lab\\nchannel=6\\n' > wifi.conf\ncat wifi.conf", "out": "ssid=lab\nchannel=6", "note": "printf understands \\n as \"new line\", so one command writes a whole small config."},
+          {"title": "A folder inside a folder inside a folder", "cmd": "mkdir -p lab/logs/old\ntree lab", "out": "lab\n└── logs/\n    └── old/", "note": "-p makes every missing folder on the way. Without it, mkdir fails if lab doesn't exist yet."},
+        ],
         body: [
           "echo prints text. Add > file and the text goes into the file instead of the screen. This is how scripts and setup instructions write config files.",
           "Careful: > replaces the whole file. Use >> when you want to add a line.",
@@ -254,6 +297,12 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Copy, move and rename",
+        examples: [
+          {"title": "Back up before you edit", "cmd": "echo led=on > config.txt\ncp config.txt config.txt.bak\ncat config.txt.bak", "out": "led=on", "note": "If your change goes wrong, cp config.txt.bak config.txt puts the old one back."},
+          {"title": "Rename a file", "cmd": "mkdir lab\ntouch lab/a.txt\nmv lab/a.txt lab/b.txt\nls lab", "out": "b.txt", "note": "mv to a new name in the same folder is a rename."},
+          {"title": "Move a file into a folder", "cmd": "mkdir -p lab/backup\ntouch lab/x.txt\nmv lab/x.txt lab/backup/\nls lab/backup", "out": "x.txt", "note": "When the target is a folder, mv puts the file inside it and keeps its name."},
+          {"title": "Copying a folder needs -r", "cmd": "cp projects copy\ncp -r projects copy\nls copy", "out": "cp: -r not specified; omitting directory 'projects'\nblink.sh  sensor.log", "note": "-r (recursive) copies the folder and everything in it."},
+        ],
         body: [
           "cp source destination makes a copy. A common habit before editing a config: cp config.txt config.txt.bak.",
           "mv does two jobs: mv a.txt b.txt renames, and mv a.txt backup/ moves it into a folder.",
@@ -261,6 +310,12 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Deleting is permanent",
+        examples: [
+          {"title": "Delete a file", "cmd": "touch old.log\nrm old.log\nls old.log", "out": "ls: cannot access 'old.log': No such file or directory", "note": "No question, no undo. ls proves it's gone."},
+          {"title": "rm won't delete a folder by itself", "cmd": "mkdir lab\nrm lab", "out": "rm: cannot remove 'lab': Is a directory (use rm -r for folders)", "note": "A safety net: you must say -r to delete a folder."},
+          {"title": "rmdir only removes empty folders", "cmd": "mkdir -p lab/inside\nrmdir lab\nrmdir lab/inside\nrmdir lab\nls lab", "out": "rmdir: failed to remove 'lab': Directory not empty\nls: cannot access 'lab': No such file or directory", "note": "rmdir is the safe way to tidy up: it refuses if anything is still inside."},
+          {"title": "Delete a folder and everything in it", "cmd": "mkdir -p lab/logs\ntouch lab/logs/a.log lab/logs/b.log\nrm -r lab\nls lab", "out": "ls: cannot access 'lab': No such file or directory", "note": "rm -r is powerful. Read the path twice before pressing Enter."},
+        ],
         body: ["There is no recycle bin in the terminal. rm file deletes a file, rm -r folder deletes a folder and everything in it. Check with ls before you press Enter."],
       },
     ],
@@ -271,6 +326,28 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "Make a backup copy called lab/config.bak.", hint: "cp lab/config.txt lab/config.bak", done: (sh) => /speed=50/.test(read(sh, "/home/learner/lab/config.bak")) },
       { text: "Rename lab/config.bak to lab/old.txt.", hint: "mv lab/config.bak lab/old.txt", done: (sh) => exists(sh, "/home/learner/lab/old.txt") && !exists(sh, "/home/learner/lab/config.bak") },
       { text: "Delete lab/old.txt.", hint: "rm lab/old.txt", done: (sh) => ran(sh, /^rm\s/) && !exists(sh, "/home/learner/lab/old.txt") && exists(sh, "/home/learner/lab/config.txt") },
+    ],
+    quickRef: [
+      ["Command", "What it does"],
+      ["mkdir DIR", "make a folder"],
+      ["mkdir -p a/b/c", "make a folder and its parents"],
+      ["touch F", "make an empty file"],
+      ["echo text > F", "write F (replaces it)"],
+      ["echo text >> F", "add a line to F"],
+      ["cat F", "print F"],
+      ["cp A B", "copy"],
+      ["cp -r DIR NEW", "copy a folder"],
+      ["mv A B", "rename or move"],
+      ["rm F", "delete a file"],
+      ["rm -r DIR", "delete a folder and its contents"],
+      ["rmdir DIR", "delete an empty folder"],
+    ],
+    troubleshoot: [
+      {"error": "rm: cannot remove 'lab': Is a directory", "why": "rm deletes files; folders need -r.", "fix": "rm -r lab (after checking what's inside with ls lab)."},
+      {"error": "cp: -r not specified; omitting directory 'projects'", "why": "Copying a folder needs -r.", "fix": "cp -r projects copy"},
+      {"error": "rmdir: failed to remove 'lab': Directory not empty", "why": "rmdir only removes empty folders.", "fix": "Empty it first, or rm -r lab."},
+      {"error": "mkdir: cannot create directory 'a/b': No such file or directory", "why": "The parent folder a doesn't exist.", "fix": "mkdir -p a/b"},
+      {"error": "My file lost its old lines", "why": "> replaces the file.", "fix": "Use >> to add. Make a .bak copy before changing important files."},
     ],
     mistakes: [
       "Using > when you meant >>: the file is replaced and the old lines are gone.",
@@ -293,16 +370,35 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     concepts: [
       {
         title: "Only the part you need",
+        examples: [
+          {"title": "The first lines", "cmd": "head -n 3 projects/sensor.log", "out": "2026-12-17 08:00 temp=21.0C\n2026-12-17 08:15 temp=22.0C\n2026-12-17 08:30 temp=22.9C", "note": "Logs start with the oldest lines, so head shows when it started."},
+          {"title": "The newest lines", "cmd": "tail -n 2 projects/sensor.log", "out": "2026-12-17 13:30 temp=23.6C\n2026-12-17 13:45 temp=23.9C", "note": "Logs grow at the bottom, so tail shows what happened last."},
+          {"title": "Lines from the middle", "cmd": "head -n 19 projects/sensor.log | tail -n 3", "out": "2026-12-17 12:00 temp=18.6C\n2026-12-17 12:15 temp=33.3C WARNING overheat\n2026-12-17 12:30 temp=20.2C", "note": "Take the first 19 lines, then keep the last 3 of those: lines 17 to 19."},
+          {"title": "How big is it?", "cmd": "wc -l projects/sensor.log\nwc -w notes.txt", "out": "24 projects/sensor.log\n18 notes.txt", "note": "-l counts lines, -w counts words. Check before you cat a file."},
+        ],
         body: ["A log can be thousands of lines. tail shows the newest lines (logs grow at the bottom), head shows the start."],
         example: { cmd: "tail -n 3 projects/sensor.log", out: "2026-12-17 13:15 temp=23.0C\n2026-12-17 13:30 temp=23.6C\n2026-12-17 13:45 temp=23.9C", note: "-n 3 means three lines." },
       },
       {
         title: "grep finds the needle",
+        examples: [
+          {"title": "Find a word, with the line number", "cmd": "grep -n WARNING projects/sensor.log", "out": "18:2026-12-17 12:15 temp=33.3C WARNING overheat", "note": "Now you know to look around line 18."},
+          {"title": "Ignore upper and lower case", "cmd": "grep warning projects/sensor.log\ngrep -i warning projects/sensor.log", "out": "2026-12-17 12:15 temp=33.3C WARNING overheat", "note": "The first finds nothing because the log says WARNING. -i matches any case."},
+          {"title": "Count matches", "cmd": "grep -c temp= projects/sensor.log", "out": "24", "note": "-c prints how many lines match instead of the lines themselves."},
+          {"title": "Everything that does NOT match", "cmd": "grep -v '^-' notes.txt", "out": "Things to learn:", "note": "-v flips it: keep the lines that don't match. ^ means \"at the start of the line\"."},
+          {"title": "Search a whole folder", "cmd": "grep -rn sleep projects", "out": "projects/blink.sh:7:  sleep 1\nprojects/blink.sh:9:  sleep 1", "note": "-r looks in every file under the folder and shows which file each match is in."},
+        ],
         body: ["grep WORD file prints only the lines containing WORD. Add -n to see which line number it is on, so you can look around it."],
         example: { cmd: "grep -n WARNING projects/sensor.log", out: "18:2026-12-17 12:15 temp=33.3C WARNING overheat", note: "Line 18 is the one you care about." },
       },
       {
         title: "Pipes build tools out of small parts",
+        examples: [
+          {"title": "Count the readings", "cmd": "cat projects/sensor.log | wc -l", "out": "24", "note": "cat sends the file into wc instead of the screen."},
+          {"title": "The last reading at noon", "cmd": "grep ' 12:' projects/sensor.log | tail -n 1", "out": "2026-12-17 12:45 temp=21.2C", "note": "First keep only the 12 o'clock lines, then the last of those."},
+          {"title": "The highest temperature", "cmd": "cut -d' ' -f3 projects/sensor.log | sort | tail -n 1", "out": "temp=33.3C", "note": "cut keeps the 3rd space-separated column, sort puts them in order, tail takes the biggest."},
+          {"title": "What did the kernel say about GPIO?", "cmd": "dmesg | grep -i gpio", "out": "[    0.512301] gpiochip0: registered GPIOs 0 to 53 on pinctrl", "note": "This is how you check that a driver loaded on a real board."},
+        ],
         body: [
           "Each command does one small job. The pipe | connects them: the output of the left side becomes the input of the right side.",
           "dmesg | grep -i usb means: take all kernel messages, keep only the ones about USB. This is how you check if the board saw your device.",
@@ -316,6 +412,25 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "Find the warning, with its line number.", hint: "grep -n WARNING projects/sensor.log", done: (sh) => ran(sh, /grep\s+(-\w*n\w*\s+)?.*(warning|overheat)/i) && ran(sh, /grep.*-\w*n/) },
       { text: "Count the lines in the log using a pipe.", hint: "cat projects/sensor.log | wc -l", done: (sh) => ran(sh, /\|\s*wc\s+-l/) },
       { text: "Find the GPIO messages in the kernel log.", hint: "dmesg | grep -i gpio", done: (sh) => ran(sh, /^dmesg\s*\|\s*grep\s+.*gpio/i) },
+    ],
+    quickRef: [
+      ["Command", "What it does"],
+      ["head -n N F", "first N lines"],
+      ["tail -n N F", "last N lines"],
+      ["wc -l F", "count lines"],
+      ["grep WORD F", "lines containing WORD"],
+      ["grep -i / -n / -c / -v", "ignore case / line numbers / count / not matching"],
+      ["grep -r WORD DIR", "search every file in a folder"],
+      ["cut -d' ' -f3", "keep the 3rd column"],
+      ["sort", "put lines in order"],
+      ["A | B", "send A's output into B"],
+      ["dmesg | grep -i usb", "kernel messages about USB"],
+    ],
+    troubleshoot: [
+      {"error": "grep prints nothing", "why": "No line matches exactly; grep is case sensitive.", "fix": "Add -i, or check the spelling in the file with head."},
+      {"error": "grep: WARNING: No such file or directory", "why": "The word and the file are in the wrong order.", "fix": "grep WORD file"},
+      {"error": "The screen floods with text", "why": "cat on a huge file.", "fix": "Press Ctrl+C, then use head, tail or grep."},
+      {"error": "cut prints the whole line", "why": "The separator after -d isn't in the line (for example a tab instead of a space).", "fix": "Check the line with head -n 1 and use the right -d."},
     ],
     mistakes: [
       "grep warning finds nothing because the log says WARNING: grep is case sensitive unless you add -i.",
@@ -339,6 +454,11 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     concepts: [
       {
         title: "Reading -rwxr-xr--",
+        examples: [
+          {"title": "A folder starts with d", "cmd": "ls -ld projects | cut -d' ' -f1", "out": "drwxr-xr-x", "note": "-d shows the folder itself instead of what's in it. rwx on a folder means list, change and enter it."},
+          {"title": "A file only root can read", "cmd": "ls -l /etc/shadow | cut -d' ' -f1,3", "out": "-rw------- root", "note": "rw for the owner (root), nothing for anyone else. That's why cat /etc/shadow fails for you."},
+          {"title": "Who am I, and which groups am I in?", "cmd": "id", "out": "uid=1000(learner) gid=1000(learner) groups=1000(learner),997(gpio)", "note": "The group list matters: on many boards you must be in the gpio or dialout group to use pins or serial ports."},
+        ],
         body: [
           "ls -l shows ten characters at the start of each line. The first says what it is (- file, d folder). Then come three groups of three: owner, group, others.",
           "-rwxr-xr-- means: the owner can read, write and run it; the group can read and run it; others can only read it.",
@@ -347,6 +467,12 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "The numbers in chmod 755",
+        examples: [
+          {"title": "755: the usual for scripts", "cmd": "touch t.sh\nchmod 755 t.sh\nls -l t.sh | cut -d' ' -f1", "out": "-rwxr-xr-x", "note": "7 = rwx for you, 5 = r-x for the group, 5 = r-x for others."},
+          {"title": "644: the usual for normal files", "cmd": "touch notes.md\nchmod 644 notes.md\nls -l notes.md | cut -d' ' -f1", "out": "-rw-r--r--", "note": "6 = rw- for you, 4 = r-- for everyone else."},
+          {"title": "700: only you", "cmd": "touch secret.txt\nchmod 700 secret.txt\nls -l secret.txt | cut -d' ' -f1", "out": "-rwx------", "note": "Nobody else can even read it."},
+          {"title": "+x adds run permission, -w takes write away", "cmd": "touch t.sh\nchmod +x t.sh\nls -l t.sh | cut -d' ' -f1\nchmod -w t.sh\nls -l t.sh | cut -d' ' -f1", "out": "-rwxr-xr-x\n-r-xr-xr-x", "note": "Letters change only what you name and leave the rest as it was."},
+        ],
         body: [
           "Each group is a number from 0 to 7, made by adding r=4, w=2, x=1. So rwx = 4+2+1 = 7, r-x = 4+1 = 5, r-- = 4.",
           "chmod 755 file gives rwxr-xr-x (the usual for scripts), chmod 644 gives rw-r--r-- (the usual for normal files). chmod +x just adds x for everyone.",
@@ -354,6 +480,12 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Running a script",
+        examples: [
+          {"title": "No x, no run", "cmd": "echo 'echo hi from the script' > hi.sh\n./hi.sh\nchmod +x hi.sh\n./hi.sh", "out": "bash: ./hi.sh: Permission denied\n(Hint: a script needs the execute permission. Try: chmod +x ./hi.sh)\nhi from the script", "note": "The same file runs once it has the x permission."},
+          {"title": "The ./ matters", "cmd": "echo 'echo hi' > hi.sh\nchmod +x hi.sh\nhi.sh", "out": "hi.sh: command not found", "note": "Without ./ the shell only looks in the system folders (PATH)."},
+          {"title": "Run it with sh instead", "cmd": "echo 'echo hi' > hi.sh\nsh hi.sh", "out": "hi", "note": "sh reads the file itself, so the file doesn't need x. Useful for a quick test."},
+          {"title": "A proper script with a #! line", "cmd": "printf '#!/bin/sh\\necho \"Board: $(hostname)\"\\n' > who.sh\nchmod +x who.sh\n./who.sh", "out": "Board: embedded-lab", "note": "#!/bin/sh on the first line tells Linux which program runs the file."},
+        ],
         body: [
           "A script is a text file full of commands. The first line, #!/bin/sh, says which program should run it.",
           "Linux will only run it if it has the x permission. Then you start it with its path: ./projects/blink.sh.",
@@ -361,6 +493,12 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "sudo, carefully",
+        examples: [
+          {"title": "Same command, different user", "cmd": "whoami\nsudo whoami", "out": "learner\nroot", "note": "sudo runs just that one command as root."},
+          {"title": "Permission denied, then sudo", "cmd": "cat /etc/shadow\nsudo head -n 1 /etc/shadow", "out": "cat: /etc/shadow: Permission denied\nroot:*:19000:0:99999:7:::", "note": "The file belongs to root and has no r for others, so only root can read it."},
+          {"title": "sudo and > don't mix the way you expect", "cmd": "sudo echo 1 > /etc/test.txt", "out": "bash: /etc/test.txt: Permission denied", "note": "sudo runs echo as root, but the > is done by your own shell, which isn't root. The fix comes in the troubleshooting table."},
+          {"title": "The fix: tee", "cmd": "echo 1 | sudo tee /etc/test.txt\ncat /etc/test.txt", "out": "1\n1", "note": "tee runs as root and writes the file. It also prints what it wrote."},
+        ],
         body: ["Some files belong to root, like /etc/shadow (the password hashes). sudo runs one command as root. It is powerful: a wrong sudo rm can break the system, so use it only when a command fails with Permission denied and you know why it needs root."],
         example: { cmd: "whoami\nsudo whoami", out: "learner\nroot", note: "Same command, different user." },
       },
@@ -375,6 +513,27 @@ export const LINUX_LESSONS: LinuxLesson[] = [
         return from >= 0 && sh.log.slice(from + 1).some((e) => /^(\.\/|sh\s|bash\s)?\S*blink\.sh/.test(e.line) && e.status !== 126);
       } },
       { text: "Try to read /etc/shadow, then read it with sudo.", hint: "sudo cat /etc/shadow", done: (sh) => ran(sh, /^sudo\s+cat\s+\/etc\/shadow/) },
+    ],
+    quickRef: [
+      ["Write", "Meaning"],
+      ["ls -l F", "show permissions, owner and size"],
+      ["r=4 w=2 x=1", "add them up per group"],
+      ["chmod 755 F", "rwxr-xr-x (scripts)"],
+      ["chmod 644 F", "rw-r--r-- (normal files)"],
+      ["chmod +x F", "let it run"],
+      ["chmod -w F", "take write away"],
+      ["./script.sh", "run a script in this folder"],
+      ["sh script.sh", "run it without needing x"],
+      ["sudo CMD", "run one command as root"],
+      ["echo x | sudo tee F", "write a root-owned file"],
+      ["id", "your user and groups"],
+    ],
+    troubleshoot: [
+      {"error": "bash: ./hi.sh: Permission denied", "why": "The file has no x permission.", "fix": "chmod +x hi.sh"},
+      {"error": "hi.sh: command not found", "why": "The shell only searches PATH, not the folder you're in.", "fix": "./hi.sh"},
+      {"error": "cat: /etc/shadow: Permission denied", "why": "Only root may read it.", "fix": "sudo cat /etc/shadow, only if you really need it."},
+      {"error": "sudo echo 1 > F says Permission denied", "why": "The > is done by your shell, not by sudo.", "fix": "echo 1 | sudo tee F"},
+      {"error": "/dev/ttyUSB0: Permission denied", "why": "Serial ports belong to the dialout group.", "fix": "sudo usermod -aG dialout $USER, then log out and back in."},
     ],
     mistakes: [
       "Typing blink.sh without ./: the shell only looks in the system folders (PATH), not in the folder you are in.",
@@ -398,6 +557,13 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     concepts: [
       {
         title: "Find it, then stop it",
+        examples: [
+          {"title": "Find a program by name", "cmd": "ps aux | grep sensor_logger", "out": "learner    882 12.5  3.2 R    python3 sensor_logger.py", "note": "The second column (882) is the PID you need for kill. R in the state column means it is running right now."},
+          {"title": "How many processes are running?", "cmd": "ps aux | wc -l", "out": "13", "note": "One of those lines is the header."},
+          {"title": "Stop it, then check", "cmd": "kill 882\nps aux | grep sensor_logger\necho \"grep exit code: $?\"", "out": "grep exit code: 1", "note": "No line matched, so grep's exit code is 1: the logger is gone."},
+          {"title": "You can't stop someone else's process", "cmd": "kill 1", "out": "bash: kill: (1) - Operation not permitted", "note": "PID 1 belongs to root. Even with sudo, never kill it: it is the parent of everything."},
+          {"title": "A PID that doesn't exist", "cmd": "kill 4242", "out": "bash: kill: (4242) - No such process", "note": "Check the PID again with ps. It changes every time a program starts."},
+        ],
         body: [
           "ps aux shows everything. Combine it with grep to find your program: ps aux | grep sensor.",
           "Then kill with the PID from the second column. Only your own processes can be killed without sudo, and PID 1 (init) must never be killed: it is the parent of everything.",
@@ -406,6 +572,13 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Know your board",
+        examples: [
+          {"title": "The CPU type", "cmd": "uname -m", "out": "aarch64", "note": "aarch64 is 64-bit ARM. A PC says x86_64. Programs must be built for the right one."},
+          {"title": "The kernel version", "cmd": "uname -r", "out": "6.12.0-embedded", "note": "Drivers and kernel modules must match this version."},
+          {"title": "Memory", "cmd": "free -h", "out": "               total        used        free      shared  buff/cache   available\nMem:           925Mi       142Mi       596Mi       2.1Mi       185Mi       763Mi\nSwap:          100Mi          0B       100Mi", "note": "Look at available: that's what new programs can still use."},
+          {"title": "Disk space", "cmd": "df -h", "out": "Filesystem      Size  Used Avail Use% Mounted on\n/dev/root        15G  2.6G   12G  19% /\n/dev/mmcblk0p1  510M   62M  449M  13% /boot\ntmpfs           463M     0  463M   0% /tmp", "note": "Use% near 100% means logs or files are filling the disk."},
+          {"title": "How many CPU cores?", "cmd": "grep -c processor /proc/cpuinfo", "out": "2", "note": "Each core shows up as a processor line in /proc/cpuinfo."},
+        ],
         body: [
           "uname -a: the kernel version and CPU architecture (aarch64 means 64-bit ARM). You need this to pick the right compiler and drivers.",
           "free -h: memory. df -h: disk space. cat /proc/cpuinfo: CPU details. -h means human-readable (M, G instead of raw bytes).",
@@ -419,6 +592,25 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { text: "Check the kernel and architecture.", hint: "uname -a", done: (sh) => ran(sh, /^uname\s+-a/) },
       { text: "Check memory and disk space.", hint: "free -h   then   df -h", done: (sh) => ran(sh, /^free\b/) && ran(sh, /^df\b/) },
       { text: "Read the CPU details from /proc.", hint: "cat /proc/cpuinfo", done: (sh) => ran(sh, /^(cat|head|less|more)\s+\/proc\/cpuinfo/) },
+    ],
+    quickRef: [
+      ["Command", "What it does"],
+      ["ps aux", "every process"],
+      ["ps aux | grep NAME", "find one"],
+      ["kill PID", "ask it to stop (SIGTERM)"],
+      ["kill -9 PID", "force it (SIGKILL)"],
+      ["top", "live CPU and memory use (q quits)"],
+      ["uname -a / -m / -r", "kernel info / CPU type / kernel version"],
+      ["free -h", "memory"],
+      ["df -h", "disk space"],
+      ["cat /proc/cpuinfo", "CPU details"],
+      ["uptime", "how long since boot, and load"],
+    ],
+    troubleshoot: [
+      {"error": "bash: kill: (1) - Operation not permitted", "why": "The process belongs to another user (here root).", "fix": "Only stop your own processes, and never PID 1."},
+      {"error": "bash: kill: (4242) - No such process", "why": "Wrong PID, or it has already stopped.", "fix": "Look it up again with ps aux | grep NAME."},
+      {"error": "The program is still running after kill", "why": "It ignored or is still handling SIGTERM.", "fix": "Wait a moment, then kill -9 PID."},
+      {"error": "No space left on device", "why": "The disk is full, often from logs.", "fix": "df -h to confirm, then find big files with du -sh * and remove old logs."},
     ],
     mistakes: [
       "Killing the grep line: ps aux | grep sensor also lists the grep itself. Pick the line with the real program.",
@@ -440,6 +632,12 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     concepts: [
       {
         title: "The same steps as on the STM32",
+        examples: [
+          {"title": "Before and after export", "cmd": "ls /sys/class/gpio\necho 17 > /sys/class/gpio/export\nls /sys/class/gpio", "out": "export  unexport\nexport  gpio17/  unexport", "note": "The gpio17 folder appears only after the kernel gives you the pin."},
+          {"title": "What's inside a pin's folder", "cmd": "echo 17 > /sys/class/gpio/export\nls /sys/class/gpio/gpio17", "out": "direction  value", "note": "direction and value are the two you'll use most."},
+          {"title": "LED on, and read it back", "cmd": "echo 17 > /sys/class/gpio/export\necho out > /sys/class/gpio/gpio17/direction\necho 1 > /sys/class/gpio/gpio17/value\ncat /sys/class/gpio/gpio17/value", "out": "1", "note": "Reading an output pin tells you what you last wrote, like reading ODR."},
+          {"title": "Give the pin back", "cmd": "echo 17 > /sys/class/gpio/export\necho 17 > /sys/class/gpio/unexport\nls /sys/class/gpio", "out": "export  unexport", "note": "unexport removes the folder. Do it when your program finishes."},
+        ],
         body: [
           "On the STM32 you enabled the clock, set MODER, then wrote ODR. On Linux the kernel driver does the register work; you just ask for it through files:",
           "1) Export the pin.  2) Set its direction.  3) Write or read its value.  The LED here is on GPIO 17, the button on GPIO 27.",
@@ -452,6 +650,10 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Reading a button",
+        examples: [
+          {"title": "A new pin starts as an input", "cmd": "echo 27 > /sys/class/gpio/export\ncat /sys/class/gpio/gpio27/direction\ncat /sys/class/gpio/gpio27/value", "out": "in\n1", "note": "1 means released (the pull-up holds it high)."},
+          {"title": "Name your pins", "cmd": "BTN=/sys/class/gpio/gpio27\necho 27 > /sys/class/gpio/export\necho \"Button reads $(cat $BTN/value)\"", "out": "Button reads 1", "note": "A variable for the folder makes scripts shorter and easier to read."},
+        ],
         body: [
           "Export 27, leave its direction as in, and cat its value. The button has a pull-up resistor, so it reads 1 when released and 0 while pressed (active low), just like many STM32 buttons.",
         ],
@@ -459,6 +661,10 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       },
       {
         title: "Why this matters",
+        examples: [
+          {"title": "Blink three times from the shell", "cmd": "echo 17 > /sys/class/gpio/export\necho out > /sys/class/gpio/gpio17/direction\nfor i in 1 2 3; do echo 1 > /sys/class/gpio/gpio17/value; sleep 0.2; echo 0 > /sys/class/gpio/gpio17/value; sleep 0.2; echo \"blink $i\"; done", "out": "blink 1\nblink 2\nblink 3", "note": "Watch the LED in the panel. This is all blink.sh does."},
+          {"title": "A tiny function for the LED", "cmd": "echo 17 > /sys/class/gpio/export\necho out > /sys/class/gpio/gpio17/direction\nled() { echo $1 > /sys/class/gpio/gpio17/value; }\nled 1\ncat /sys/class/gpio/gpio17/value\nled 0\ncat /sys/class/gpio/gpio17/value", "out": "1\n0", "note": "led 1 and led 0 read like the HAL calls you wrote on the STM32."},
+        ],
         body: ["Because hardware is a file, any language can drive it: a shell script, Python, C. Your blink.sh from lesson 4 was doing exactly this in a loop."],
       },
     ],
@@ -475,6 +681,22 @@ export const LINUX_LESSONS: LinuxLesson[] = [
         "On the Orin Nano the lessons' GPIO 17 is line 144 and GPIO 27 is line 85 on the tegra234-gpio chip (usually gpiochip0). Check with gpioinfo, because NVIDIA's numbers can change between JetPack versions."],
       cmds: "sudo apt install gpiod\nsudo gpioset --mode=wait gpiochip0 144=1   # LED on until you press Enter\nsudo gpioget gpiochip0 85                  # 1 = released, 0 = pressed",
     },
+    quickRef: [
+      ["Write", "Meaning"],
+      ["echo N > /sys/class/gpio/export", "claim pin N"],
+      ["echo out > …/gpioN/direction", "make it an output (like MODER)"],
+      ["echo 1 > …/gpioN/value", "drive it high (like ODR)"],
+      ["cat …/gpioN/value", "read it (like IDR)"],
+      ["echo N > /sys/class/gpio/unexport", "give it back"],
+      ["gpioset / gpioget", "the newer libgpiod tools"],
+    ],
+    troubleshoot: [
+      {"error": "write error: Device or resource busy", "why": "The pin is already exported (or a driver owns it).", "fix": "Carry on, or check first: [ -d /sys/class/gpio/gpio17 ] || echo 17 > /sys/class/gpio/export"},
+      {"error": "No such file or directory: /sys/class/gpio/gpio17/value", "why": "The pin isn't exported yet.", "fix": "echo 17 > /sys/class/gpio/export first."},
+      {"error": "write error: Operation not permitted (writing value)", "why": "The pin is still an input.", "fix": "echo out > /sys/class/gpio/gpio17/direction"},
+      {"error": "Permission denied on /sys/class/gpio/export", "why": "On real boards only root or the gpio group may use it.", "fix": "sudo, or add your user to the gpio group."},
+      {"error": "/sys/class/gpio doesn't exist", "why": "Newer kernels (and the Jetson's JetPack 6) turn the old interface off.", "fix": "Use gpioset and gpioget from libgpiod."},
+    ],
     mistakes: [
       "Writing to value before setting direction out: the pin is still an input, so nothing lights.",
       "export twice: the second time says Device or resource busy. The pin is already yours; just carry on.",

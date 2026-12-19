@@ -808,7 +808,7 @@ const MAN: Record<string, string> = {
   pwd: "print the folder you are in", ls: "list files (-l long, -a hidden)", cd: "change folder (cd .., cd ~, cd /path)",
   cat: "print a file", echo: "print text (echo hi > file writes it)", mkdir: "make a folder (-p makes parents)", touch: "make an empty file",
   rm: "remove files (-r folders)", cp: "copy", mv: "move or rename", head: "first lines (-n N)", tail: "last lines (-n N)", wc: "count lines, words, bytes",
-  grep: "find lines that match (-i ignore case, -n line numbers, -c count)", chmod: "change permissions (chmod +x file, chmod 644 file)",
+  grep: "find lines that match (-i ignore case, -n line numbers, -c count, -v not matching, -r a whole folder)", tee: "copy input to a file and the screen (echo 1 | sudo tee FILE)", chmod: "change permissions (chmod +x file, chmod 644 file)",
   whoami: "your user name", sudo: "run one command as root", ps: "list processes (ps aux)", kill: "send a signal to a process (kill -l lists them)", uname: "kernel and machine (-a)",
   top: "busiest processes (one snapshot)", pstree: "processes as a family tree", trap: "run a command when a signal arrives (in scripts)", seq: "count: seq 1 5", test: "check files, text and numbers ([ ] is the same)", nice: "start a command with lower priority", renice: "change a running process's nice value", chrt: "show or set real-time scheduling",
   free: "memory use (-h)", df: "disk space (-h)", dmesg: "kernel messages", history: "commands you ran", clear: "clear the screen", man: "a short manual",
@@ -847,12 +847,13 @@ const COMMANDS: Record<string, Cmd> = {
     for (const t of targets) {
       const n = s.find(s.resolve(t));
       if (!n) { io.err(`ls: cannot access '${t}': No such file or directory\n`); st = 2; continue; }
-      if (n.kind === "dir" && !s.can(n, "r")) { io.err(`ls: cannot open directory '${t}': Permission denied\n`); st = 2; continue; }
-      const items: FileNode[] = n.kind === "dir" ? [...n.children.values()].filter((c) => f.has("a") || !c.name.startsWith(".")).sort((x, y) => x.name.localeCompare(y.name)) : [n];
-      if (targets.length > 1 && n.kind === "dir") io.out(`${t}:\n`);
-      const show = (c: FileNode) => (n.kind === "dir" ? c.name : t);
+      if (n.kind === "dir" && !f.has("d") && !s.can(n, "r")) { io.err(`ls: cannot open directory '${t}': Permission denied\n`); st = 2; continue; }
+      const asDir = n.kind === "dir" && !f.has("d");
+      const items: FileNode[] = asDir ? [...n.children.values()].filter((c) => f.has("a") || !c.name.startsWith(".")).sort((x, y) => x.name.localeCompare(y.name)) : [n];
+      if (targets.length > 1 && asDir) io.out(`${t}:\n`);
+      const show = (c: FileNode) => (asDir ? c.name : t);
       if (f.has("l")) {
-        if (n.kind === "dir") io.out(`total ${items.length * 4}\n`);
+        if (asDir) io.out(`total ${items.length * 4}\n`);
         for (const c of items) {
           const size = c.read ? 4096 : c.kind === "dir" ? 4096 : c.content.length;
           io.out(`${modeString(c)} 1 ${c.owner.padEnd(7)} ${(c.owner === "learner" ? "learner" : c.name.startsWith("gpio") ? "gpio" : "root").padEnd(7)} ${String(size).padStart(5)} ${fmtDate(c.mtime)} ${show(c)}${c.kind === "dir" ? "/" : ""}${c.link ? ` -> ${c.link}` : ""}\n`);
@@ -1019,6 +1020,16 @@ const COMMANDS: Record<string, Cmd> = {
     }
     return 0;
   },
+  tee: (args, stdin, io, sh) => {
+    const { f, rest } = flags(args);
+    let st = 0;
+    for (const p of rest) {
+      const e = sh.writeFile(p, stdin, f.has("a"));
+      if (e) { io.err(`tee: ${p}: ${e}\n`); st = 1; }
+    }
+    io.out(stdin);
+    return st;
+  },
   touch: (args, _i, io, sh) => {
     const s = sh.sys;
     if (!args.length) { io.err("touch: missing file operand\n"); return 1; }
@@ -1116,7 +1127,22 @@ const COMMANDS: Record<string, Cmd> = {
       });
     };
     if (!files.length) scan(stdin, null);
-    else for (const file of files) { const t = readNode(sh, file, io, "grep"); if (t === null) return 2; scan(t, files.length > 1 ? file : null); }
+    else for (const file of files) {
+      const node = sh.sys.find(sh.sys.resolve(file));
+      if (node?.kind === "dir" && (f.has("r") || f.has("R"))) {
+        // Search every readable file below the folder, labelling each match with its path.
+        const walk = (d: FileNode, path: string) => {
+          for (const c of [...d.children.values()].sort((x, y) => x.name.localeCompare(y.name))) {
+            const cp = `${path.replace(/\/$/, "")}/${c.name}`;
+            if (c.kind === "dir") { if (sh.sys.can(c, "r")) walk(c, cp); }
+            else if (!c.read && sh.sys.can(c, "r")) scan(c.content, cp);
+          }
+        };
+        walk(node, file);
+        continue;
+      }
+      const t = readNode(sh, file, io, "grep"); if (t === null) return 2; scan(t, files.length > 1 ? file : null);
+    }
     if (f.has("c")) io.out(`${found}\n`);
     return found ? 0 : 1;
   },
