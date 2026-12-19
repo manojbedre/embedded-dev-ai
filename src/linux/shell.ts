@@ -423,15 +423,18 @@ export class Shell {
     const errFn = errFile ? (t: string) => { errText += t; } : errToOut ? outFn : io.err;
     const runIO: IO = { out: outFn, err: errFn, cancelled: io.cancelled };
     const status = await this.exec(words, stdin, runIO);
+    let st = status;
     if (redirect && this.sys.resolve(redirect.file) !== "/dev/null") {
       const err = this.writeFile(redirect.file, captured, redirect.append);
-      if (err) { io.err(`bash: ${redirect.file}: ${err}\n`); return 1; }
+      // A device refusing the data is the command's own error (echo: write error), so it follows 2>.
+      if (err && err.startsWith("write error")) { errFn(`bash: ${words[0]}: ${err}\n`); st = 1; }
+      else if (err) { io.err(`bash: ${redirect.file}: ${err}\n`); return 1; }
     }
     if (errFile && errFile !== redirect?.file && this.sys.resolve(errFile) !== "/dev/null") {
       const err = this.writeFile(errFile, errText, false);
       if (err) { io.err(`bash: ${errFile}: ${err}\n`); return 1; }
     }
-    return status;
+    return st;
   }
 
   /** Write (or append to) a file, as a redirection would. Returns an error, or null. */
