@@ -17,6 +17,31 @@ type Cmd = (args: string[], stdin: string, io: IO, sh: Shell) => Promise<Result>
 
 const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Split a command line at ; && || that are outside quotes, $( ), backticks and [[ ]]. */
+function splitTop(line: string): { text: string; how: ";" | "&&" | "||" }[] {
+  const out: { text: string; how: ";" | "&&" | "||" }[] = [];
+  let cur = "", how: ";" | "&&" | "||" = ";", q: string | null = null, depth = 0, tick = false, dbl = 0;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { cur += c; if (c === "\\" && q === '"') { cur += line[++i] ?? ""; continue; } if (c === q) q = null; continue; }
+    if (c === "'" || c === '"') { q = c; cur += c; continue; }
+    if (c === "\\") { cur += c + (line[++i] ?? ""); continue; }
+    if (c === "`") { tick = !tick; cur += c; continue; }
+    if (c === "(") depth++;
+    if (c === ")") depth = Math.max(0, depth - 1);
+    if (line.startsWith("[[", i) && /^\s*$|[\s;&|]$/.test(cur.slice(-1) || " ")) dbl++;
+    if (line.startsWith("]]", i) && dbl) dbl--;
+    if (!tick && depth === 0 && dbl === 0) {
+      const two = line.slice(i, i + 2);
+      if (two === "&&" || two === "||") { out.push({ text: cur, how }); how = two; cur = ""; i++; continue; }
+      if (c === ";" && line[i + 1] !== ";") { out.push({ text: cur, how }); how = ";"; cur = ""; continue; }
+    }
+    cur += c;
+  }
+  out.push({ text: cur, how });
+  return out.filter((p) => p.text.trim());
+}
+
 /** Split a line into words, keeping quotes together. Returns null when a quote is left open. */
 export function tokenize(line: string, env: Record<string, string>, status: number): string[] | null {
   const out: string[] = [];
@@ -203,6 +228,25 @@ export class Shell {
 
   /** One command line: $(( )) and $( ) first, then the usual ; && || | handling. */
   async runCmd(line: string, io: IO): Promise<number> {
+    const ar = /^\s*(!\s+)?\(\((.*)\)\)\s*$/s.exec(line);
+    if (ar) {
+      let v: number;
+      try { v = arith(ar[2], this.sys.env); } catch (e) { io.err(`bash: ((: ${(e as Error).message}\n`); return 1; }
+      const st = v !== 0 ? 0 : 1;
+      return ar[1] ? 1 - st : st;
+    }
+    // Split on ; && || first, so $( ) in a later part sees what earlier parts did (cd dir && echo $(pwd)).
+    const parts = splitTop(line);
+    if (parts.length > 1) {
+      let st = this.sys.lastStatus;
+      for (const { text, how } of parts) {
+        if (how === "&&" && st !== 0) continue;
+        if (how === "||" && st === 0) continue;
+        st = await this.runCmd(text, io);
+        this.sys.lastStatus = st;
+      }
+      return st;
+    }
     let l: string;
     try { l = await this.substitute(line, io); } catch (e) {
       if (e instanceof Flow) throw e;
@@ -279,10 +323,14 @@ export class Shell {
       if (!seg.length) return;
       if (mode === "&&" && status !== 0) { seg = []; return; }
       if (mode === "||" && status === 0) { seg = []; return; }
-      status = await this.pipeline(seg, io);
+      const neg = seg[0] === "!" && seg.length > 1;
+      status = await this.pipeline(neg ? seg.slice(1) : seg, io);
+      if (neg) status = status === 0 ? 1 : 0;
       seg = [];
     };
     for (const t of toks) {
+      const inBrackets = seg.includes("[[") && !seg.includes("]]");
+      if (inBrackets && isOp(t) && (op(t) === "&&" || op(t) === "||")) { seg.push(op(t)); continue; }
       if (isOp(t) && [";", "&&", "||", "&"].includes(op(t))) { await flush(); mode = op(t) === "&" ? ";" : op(t); continue; }
       seg.push(t);
     }
@@ -1008,14 +1056,42 @@ const COMMANDS: Record<string, Cmd> = {
   return: (a, _i, io, sh) => { if (sh.depth === 0) { io.err("bash: return: can only be used in a function or script\n"); return 1; } throw new Flow("return", Number(a[0] ?? sh.sys.lastStatus) || 0); },
   break: () => { throw new Flow("break"); },
   continue: () => { throw new Flow("continue"); },
-  test: (a, _i, io, sh) => testCmd(a, (p) => { const n = sh.sys.find(sh.sys.resolve(p)); return n ? n.kind : null; }, io.err),
+  test: (a, _i, io, sh) => {
+    const args = a[0] === "!" ? a.slice(1) : a;
+    if (args.length === 2 && ["-r", "-w", "-x", "-s"].includes(args[0])) {
+      const n = sh.sys.find(sh.sys.resolve(args[1]));
+      const yes = !!n && (args[0] === "-s" ? (n.content.length > 0 || !!n.read) : sh.sys.can(n, args[0][1] as "r" | "w" | "x"));
+      return (yes !== (a[0] === "!")) ? 0 : 1;
+    }
+    return testCmd(a, (p) => { const n = sh.sys.find(sh.sys.resolve(p)); return n ? n.kind : null; }, io.err);
+  },
   "[": (a, i, io, sh) => {
     if (a[a.length - 1] !== "]") { io.err("[: missing `]' (it needs a space before it, like [ $x -gt 3 ])\n"); return 2; }
     return COMMANDS.test(a.slice(0, -1), i, io, sh);
   },
-  "[[": (a, i, io, sh) => {
+  "[[": async (a, i, io, sh) => {
     if (a[a.length - 1] !== "]]") { io.err("[[: missing `]]'\n"); return 2; }
-    return COMMANDS.test(a.slice(0, -1).map((x) => (x === "&&" ? "-a" : x === "||" ? "-o" : x)), i, io, sh);
+    const inner = a.slice(0, -1);
+    const pat = (x: string, y: string) => new RegExp("^" + y.replace(/[.+^${}()|\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".") + "$").test(x);
+    const one = async (w: string[]): Promise<number> => {
+      if (w[0] === "!") return (await one(w.slice(1))) === 0 ? 1 : 0;
+      if (w.length === 3 && (w[1] === "==" || w[1] === "=" || w[1] === "!=") && /[*?]/.test(w[2])) return pat(w[0], w[2]) === (w[1] !== "!=") ? 0 : 1;
+      if (w.length === 3 && w[1] === "=~") { try { return new RegExp(w[2]).test(w[0]) ? 0 : 1; } catch { io.err("[[: bad regular expression\n"); return 2; } }
+      return COMMANDS.test(w, i, io, sh);
+    };
+    // && binds tighter than ||, as in bash.
+    const groups: string[][][] = [[[]]];
+    for (const w of inner) {
+      if (w === "||") groups.push([[]]);
+      else if (w === "&&") groups[groups.length - 1].push([]);
+      else { const g = groups[groups.length - 1]; g[g.length - 1].push(w); }
+    }
+    for (const g of groups) {
+      let ok = true;
+      for (const atom of g) if ((await one(atom)) !== 0) { ok = false; break; }
+      if (ok) return 0;
+    }
+    return 1;
   },
   seq: (a, _i, io) => {
     const n = a.map(Number);

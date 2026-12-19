@@ -497,3 +497,11 @@ button.danger { background: var(--err); color: #fff; border-color: var(--err); }
 .acct-synced .small { color: var(--ok, #22c55e); }
 .acct-error .small, .acct-err { color: var(--err, #ef4444); }
 .acct-menu { position: absolute; right: 0; top: 110%; z-index: 60; width: 280px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; box-shadow: 0 8px 24px rgba(0,0,0,.35); }
+
+.lx-wex { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 8px; padding: 10px 14px; margin: 12px 0; }
+.lx-wex h3 { margin: 0 0 6px; font-size: 1rem; }
+.lx-wex pre { margin: 4px 0 10px; padding: 8px 10px; border-radius: 6px; background: #05080f; white-space: pre-wrap; }
+.lx-quickref td { vertical-align: top; }
+.lx-trouble > div { border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; }
+.lx-trouble pre { margin: 0 0 6px; padding: 6px 10px; border-radius: 6px; background: #05080f; color: #fca5a5; white-space: pre-wrap; }
+.lx-trouble p { margin: 4px 0; }

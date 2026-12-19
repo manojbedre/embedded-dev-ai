@@ -14,6 +14,21 @@ export interface LinuxTask {
   done: (sh: Shell) => boolean;
 }
 
+/** A complete worked example: an optional script file, what you type, and exactly what you see. */
+export interface WorkedExample {
+  title: string;
+  /** A script saved in the home folder (made executable) before the commands run. */
+  file?: { name: string; text: string };
+  /** The command lines typed, one per line. */
+  cmd: string;
+  /** The output, exactly as the terminal prints it (checked by the tests). */
+  out: string;
+  /** Why it works, in a sentence or two. */
+  note: string;
+  /** false: don't check this one in the simulated terminal (for example, it needs a real board). */
+  check?: false;
+}
+
 export interface LinuxConcept {
   title: string;
   /** Paragraphs of plain explanation. */
@@ -24,6 +39,8 @@ export interface LinuxConcept {
   table?: string[][];
   /** Which layer of the diagram this section is about. */
   layer?: "hardware" | "kernel" | "syscall" | "user" | "boot";
+  /** Several complete worked examples for this section. */
+  examples?: WorkedExample[];
   /** An interactive simulator shown in this section. */
   sim?: "scheduler" | "race";
 }
@@ -46,6 +63,10 @@ export interface LinuxLesson {
   hardware?: boolean;
   /** Show the Linux layer diagram at the top of the theory. */
   diagram?: "layers";
+  /** A cheat sheet: the first row is the header. */
+  quickRef?: string[][];
+  /** Error messages learners will meet, and how to fix each. */
+  troubleshoot?: { error: string; why: string; fix: string }[];
   /** How to do this lesson on a real Jetson Orin Nano: paragraphs, then commands. */
   jetson?: { notes: string[]; cmds?: string };
   /** Interview questions with model answers. */
@@ -536,35 +557,141 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     ],
     concepts: [
       {
-        title: "Every command says if it worked",
+        title: "Every command says whether it worked",
         body: [
-          "In C, main() returns 0 on success. Linux commands do the same, and the shell keeps the number in $?. This is the foundation for every decision in a script.",
+          "In C, main() returns 0 on success. Linux commands do the same: each one leaves an exit code, and the shell keeps the last one in $?. 0 means success; 1 to 255 mean some kind of failure.",
+          "This matters because bash's if doesn't compare values itself. It runs a command and checks whether that command succeeded. Everything else in this lesson is built on that.",
         ],
-        example: { cmd: "ls notes.txt\necho $?\nls nothing.txt\necho $?", out: "notes.txt\n0\nls: cannot access 'nothing.txt': No such file or directory\n2", note: "0 = it worked. 2 = ls's code for \"couldn't find it\"." },
+        examples: [
+          { title: "Reading exit codes with $?", cmd: "ls notes.txt\necho $?\nls nothing.txt\necho $?", out: "notes.txt\n0\nls: cannot access 'nothing.txt': No such file or directory\n2", note: "0 means ls found the file. 2 is ls's code for \"couldn't access it\". Each command has its own codes, but 0 is always success." },
+          { title: "true and false are commands too", cmd: "true\necho $?\nfalse\necho $?", out: "0\n1", note: "true does nothing and succeeds; false does nothing and fails. Handy for testing conditions and for endless loops (while true)." },
+        ],
       },
       {
-        title: "if runs a command and looks at its exit code",
+        title: "if: run something only when a test passes",
         body: [
-          "if is not like C's if (x > 3). It runs a command and checks whether it succeeded. Most of the time that command is [ ], which compares things.",
-          "So [ $t -gt 70 ] means \"is t greater than 70?\". Use -gt for numbers; > inside [ ] would mean \"redirect output to a file\".",
+          "The shape is: if COMMAND; then … fi. Most of the time the command is [ ], also called test, which compares values and exits 0 (true) or 1 (false).",
+          "[ is a real command, so it needs spaces around it and around every part inside it: [ \"$temp\" -gt 70 ]. Use -gt, -lt and friends for numbers. Put quotes around variables so an empty one doesn't break the test.",
         ],
-        example: {
-          cmd: "t=75\nif [ $t -gt 70 ]; then echo HOT; else echo OK; fi",
-          out: "HOT",
-          note: "On one line, ; separates the parts. In a script you can put then, else and fi on their own lines.",
-        },
+        examples: [
+          {
+            title: "A single if",
+            file: { name: "check.sh", text: "#!/bin/bash\ntemp=$1\nif [ \"$temp\" -gt 70 ]; then\n  echo \"Too hot: $temp C\"\nfi\necho \"Check done\"" },
+            cmd: "./check.sh 85\n./check.sh 30",
+            out: "Too hot: 85 C\nCheck done\nCheck done",
+            note: "85 > 70, so the line inside the if runs. With 30 the test fails and the script skips straight to after fi.",
+          },
+          {
+            title: "if … else",
+            file: { name: "fan.sh", text: "#!/bin/bash\ntemp=$1\nif [ \"$temp\" -gt 70 ]; then\n  echo \"Fan ON ($temp C)\"\nelse\n  echo \"Fan off ($temp C)\"\nfi" },
+            cmd: "./fan.sh 75\n./fan.sh 40",
+            out: "Fan ON (75 C)\nFan off (40 C)",
+            note: "else runs when the test fails. Exactly one of the two blocks runs, never both.",
+          },
+          {
+            title: "if … elif … else: more than two choices",
+            file: { name: "level.sh", text: "#!/bin/bash\ntemp=$1\nif [ \"$temp\" -gt 70 ]; then\n  echo \"HOT\"\nelif [ \"$temp\" -gt 40 ]; then\n  echo \"WARM\"\nelif [ \"$temp\" -gt 10 ]; then\n  echo \"OK\"\nelse\n  echo \"COLD\"\nfi" },
+            cmd: "./level.sh 80\n./level.sh 55\n./level.sh 25\n./level.sh 5",
+            out: "HOT\nWARM\nOK\nCOLD",
+            note: "Checks run top to bottom and stop at the first one that passes. That's why 80 says HOT and not WARM, even though 80 > 40 too. Order the checks from most to least specific.",
+          },
+          {
+            title: "Nested if: the largest of three numbers",
+            file: { name: "largest.sh", text: "#!/bin/bash\na=$1; b=$2; c=$3\nif [ \"$a\" -ge \"$b\" ]; then\n  if [ \"$a\" -ge \"$c\" ]; then\n    echo \"Largest: $a\"\n  else\n    echo \"Largest: $c\"\n  fi\nelse\n  if [ \"$b\" -ge \"$c\" ]; then\n    echo \"Largest: $b\"\n  else\n    echo \"Largest: $c\"\n  fi\nfi" },
+            cmd: "./largest.sh 4 9 2\n./largest.sh 7 3 5\n./largest.sh 1 2 8",
+            out: "Largest: 9\nLargest: 7\nLargest: 8",
+            note: "An if can sit inside another. Each one needs its own fi. Indenting shows which fi closes which if. The next section shows a shorter way with &&.",
+          },
+        ],
       },
       {
-        title: "Several choices with elif, and stopping with exit",
+        title: "Several conditions at once: && and ||",
         body: [
-          "elif adds another check. exit 1 stops a script early with an error code, so whoever ran it (you, or another script) knows something went wrong.",
-          "A good habit: check the arguments first. If $# is 0, print how to use the script and exit 1.",
+          "Join tests with && (and: both must pass) or || (or: at least one must pass). Each side is its own [ ] test.",
+          "Inside [[ ]] (bash's improved test) you can write them in one bracket: [[ $t -ge 20 && $t -le 40 ]].",
         ],
-        example: {
-          cmd: "cat temp.sh",
-          out: "#!/bin/bash\nif [ $# -lt 1 ]; then\n  echo \"usage: $0 TEMPERATURE\"\n  exit 1\nfi\nif [ $1 -gt 70 ]; then\n  echo \"HOT: $1\"\nelif [ $1 -gt 40 ]; then\n  echo \"WARM: $1\"\nelse\n  echo \"OK: $1\"\nfi",
-          note: "Indenting the inside of each block is optional, but it makes scripts much easier to read.",
-        },
+        examples: [
+          {
+            title: "A range check with &&",
+            file: { name: "range.sh", text: "#!/bin/bash\nv=$1\nif [ \"$v\" -ge 20 ] && [ \"$v\" -le 40 ]; then\n  echo \"$v is in range (20-40)\"\nelse\n  echo \"$v is OUT of range\"\nfi" },
+            cmd: "./range.sh 30\n./range.sh 55",
+            out: "30 is in range (20-40)\n55 is OUT of range",
+            note: "Both tests must pass. With 55 the second test (≤ 40) fails, so the whole condition fails.",
+          },
+          {
+            title: "Accepting y or Y with ||",
+            file: { name: "confirm.sh", text: "#!/bin/bash\nanswer=$1\nif [ \"$answer\" = \"y\" ] || [ \"$answer\" = \"Y\" ]; then\n  echo \"Flashing the board...\"\nelse\n  echo \"Cancelled\"\nfi" },
+            cmd: "./confirm.sh Y\n./confirm.sh n",
+            out: "Flashing the board...\nCancelled",
+            note: "One passing test is enough with ||. = compares text; use -eq only for numbers.",
+          },
+          {
+            title: "The largest of three, shorter",
+            file: { name: "largest2.sh", text: "#!/bin/bash\na=$1; b=$2; c=$3\nif [ \"$a\" -ge \"$b\" ] && [ \"$a\" -ge \"$c\" ]; then\n  echo \"Largest: $a\"\nelif [ \"$b\" -ge \"$a\" ] && [ \"$b\" -ge \"$c\" ]; then\n  echo \"Largest: $b\"\nelse\n  echo \"Largest: $c\"\nfi" },
+            cmd: "./largest2.sh 4 9 2",
+            out: "Largest: 9",
+            note: "Same result as the nested version, in fewer lines. Pick whichever reads more clearly.",
+          },
+          {
+            title: "Both in one [[ ]]",
+            cmd: "t=35\nif [[ $t -ge 20 && $t -le 40 ]]; then echo \"normal\"; fi",
+            out: "normal",
+            note: "[[ ]] understands && and || inside it, and doesn't need quotes around variables. It's bash-only; on tiny boards whose /bin/sh is BusyBox, stick to [ ].",
+          },
+        ],
+      },
+      {
+        title: "Any command can be the condition",
+        body: [
+          "Because if just checks an exit code, you can put any command there, not only [ ]. grep -q (quiet) succeeds when it finds a match; ls succeeds when the file exists.",
+          "! in front flips the result: if ! command means \"if the command fails\". To hide a command's messages, send them to /dev/null: > /dev/null 2>&1.",
+        ],
+        examples: [
+          { title: "Is this user on the system?", cmd: "if grep -q \"^learner:\" /etc/passwd; then echo \"user exists\"; fi", out: "user exists", note: "grep -q prints nothing; it only sets the exit code, which is exactly what if needs." },
+          { title: "Is the I2C device there?", cmd: "if ls /dev/i2c-1 > /dev/null 2>&1; then echo \"I2C bus found\"; else echo \"no I2C bus\"; fi", out: "I2C bus found", note: "A real board start-up script does exactly this before starting a sensor program. > /dev/null 2>&1 throws away ls's normal output and its errors." },
+          { title: "Create a folder only if it's missing", cmd: "if ! [ -d backup ]; then mkdir backup; echo \"created backup/\"; fi\nif ! [ -d backup ]; then mkdir backup; echo \"created backup/\"; fi", out: "created backup/", note: "The second time, backup already exists, so ! [ -d backup ] is false and nothing happens. (mkdir -p does this too, but the pattern works for anything.)" },
+        ],
+      },
+      {
+        title: "The test operators you'll use",
+        body: ["The table below has the most common ones. The examples show one of each kind: text, files and numbers with (( ))."],
+        table: [
+          ["Kind", "Operator", "True when"],
+          ["Text", "-z \"$s\" / -n \"$s\"", "s is empty / not empty"],
+          ["Text", "\"$a\" = \"$b\" / \"$a\" != \"$b\"", "the texts are equal / different"],
+          ["Numbers", "-eq -ne -gt -ge -lt -le", "=, ≠, >, ≥, <, ≤"],
+          ["Files", "-e / -f / -d", "exists / is a regular file / is a folder"],
+          ["Files", "-r / -w / -x / -s", "readable / writable / executable / not empty"],
+          ["Files", "-c", "is a character device (like /dev/ttyS0)"],
+          ["Logic", "!  &&  ||", "not / and / or"],
+          ["Arithmetic", "(( a > b ))", "maths comparison with normal symbols"],
+          ["Pattern", "[[ $s == sensor* ]]", "s matches a wildcard pattern"],
+        ],
+        examples: [
+          {
+            title: "Did the user give an argument? (-z)",
+            file: { name: "greet.sh", text: "#!/bin/bash\nif [ -z \"$1\" ]; then\n  echo \"usage: $0 NAME\"\n  exit 1\nfi\necho \"Hello, $1\"" },
+            cmd: "./greet.sh\n./greet.sh Manoj",
+            out: "usage: ./greet.sh NAME\nHello, Manoj",
+            note: "-z is true for empty text. exit 1 stops the script and reports failure, so a calling script can notice.",
+          },
+          { title: "Text comparison", cmd: "mode=auto\nif [ \"$mode\" = \"auto\" ]; then echo \"automatic mode\"; else echo \"manual mode\"; fi", out: "automatic mode", note: "Use = (or ==) for text. The quotes keep the test working even if mode is empty." },
+          { title: "File checks", cmd: "if [ -f /etc/hostname ]; then echo \"hostname file exists\"; fi\nif [ -x projects/blink.sh ]; then echo \"can run it\"; else echo \"not executable yet\"; fi", out: "hostname file exists\nnot executable yet", note: "blink.sh exists but has no x permission, so -x is false. chmod +x would change that (lesson 4)." },
+          { title: "Numbers with (( ))", cmd: "count=12\nif (( count > 10 )); then echo \"more than ten\"; fi\nif (( count % 2 == 0 )); then echo \"even\"; fi", out: "more than ten\neven", note: "Inside (( )) you can use >, <, ==, %, + and so on, and no $ is needed. It's bash-only and works with whole numbers." },
+          { title: "Wildcard match with [[ ]]", cmd: "dev=sensor3\nif [[ $dev == sensor* ]]; then echo \"$dev is a sensor\"; fi", out: "sensor3 is a sensor", note: "In [[ ]], == with * or ? matches a pattern. In [ ] the * would be taken literally." },
+        ],
+      },
+      {
+        title: "One-line forms and short-circuits",
+        body: [
+          "At the prompt it's handy to write a whole if on one line: put ; before then, else and fi.",
+          "For a single action, cmd1 && cmd2 runs cmd2 only if cmd1 succeeded, and cmd1 || cmd2 only if it failed. This is short and very common in scripts.",
+        ],
+        examples: [
+          { title: "A one-line if … else", cmd: "t=75; if [ $t -gt 70 ]; then echo HOT; else echo OK; fi", out: "HOT", note: "Exactly the same as the multi-line version. The ; marks where each part ends." },
+          { title: "&& and ||", cmd: "[ -f notes.txt ] && echo \"notes found\"\n[ -f nothing.txt ] || echo \"nothing.txt is missing\"", out: "notes found\nnothing.txt is missing", note: "&& means \"and then, if that worked\". || means \"otherwise\"." },
+          { title: "Stop early when something is missing", cmd: "cd /sys/class/gpio && echo \"in $(pwd)\"\ncd /no/such/dir 2> /dev/null || echo \"cd failed, stopping here\"", out: "in /sys/class/gpio\ncd failed, stopping here", note: "cd dir && next_command is a safe habit: if cd fails, the next command doesn't run in the wrong folder." },
+        ],
       },
     ],
     tasks: [
@@ -587,6 +714,32 @@ export const LINUX_LESSONS: LinuxLesson[] = [
         },
       },
       { text: "Run it with no number and check it stops with exit code 1.", hint: "./temp.sh   then   echo $?", done: (sh) => runs(sh, /^(\.\/|bash\s+|sh\s+)temp\.sh$/).some((e) => e.status === 1) },
+    ],
+    quickRef: [
+      ["Write", "Meaning"],
+      ["if CMD; then …; fi", "run … when CMD succeeds (exit code 0)"],
+      ["if CMD; then …; else …; fi", "one block or the other"],
+      ["if A; then …; elif B; then …; else …; fi", "first passing check wins"],
+      ["[ \"$x\" -gt 5 ]", "number test (also -eq -ne -ge -lt -le)"],
+      ["[ \"$s\" = \"text\" ]", "text equal (!= for different)"],
+      ["[ -z \"$s\" ]  [ -n \"$s\" ]", "empty / not empty"],
+      ["[ -f F ]  [ -d D ]  [ -e P ]", "file / folder / anything exists"],
+      ["[ A ] && [ B ]   [ A ] || [ B ]", "and / or"],
+      ["[[ $a > 1 && $s == x* ]]", "bash's test: && || and patterns inside"],
+      ["(( n > 10 ))", "arithmetic comparison"],
+      ["! CMD", "true when CMD fails"],
+      ["CMD1 && CMD2   CMD1 || CMD2", "run CMD2 if CMD1 worked / failed"],
+      ["echo $?", "exit code of the last command"],
+      ["exit 1", "stop the script and report failure"],
+    ],
+    troubleshoot: [
+      { error: "bash: syntax error near unexpected token `fi'", why: "Usually a missing ; before then on a one-line if (if [ $t -gt 70 ] then …), or a then/fi in the wrong place.", fix: "Write if [ … ]; then …; fi, or put then on its own line." },
+      { error: "[: missing `]'", why: "[ is a command, so the closing ] must be a separate word: [ $t -gt 70] runs [ with \"70]\" as its last word.", fix: "Spaces everywhere: [ $t -gt 70 ]." },
+      { error: "[30: command not found", why: "No space after [ , so bash looks for a command called [30.", fix: "[ $t -gt 70 ] with a space after [." },
+      { error: "[: -gt: unary operator expected", why: "The variable was empty and unquoted, so the test became [ -gt 70 ].", fix: "Quote variables: [ \"$t\" -gt 70 ], and check arguments with -z first." },
+      { error: "[: abc: integer expression expected", why: "-gt, -lt and -eq only work with whole numbers, and the value was text (or a decimal like 21.5).", fix: "Check the input, use = for text, or use awk or bc for decimals." },
+      { error: "a file called 70 appears in your folder", why: "[ $t > 70 ] treats > as \"write output to a file\".", fix: "Use -gt inside [ ], or (( t > 70 ))." },
+      { error: "[[: not found", why: "The script ran with sh (dash or BusyBox), which doesn't have bash's [[ ]].", fix: "Start the script with #!/bin/bash and run it as ./script.sh, or use [ ] for portable scripts." },
     ],
     mistakes: [
       "[$t -gt 70] without spaces: [ is a command, so it needs spaces around it just like any other command.",

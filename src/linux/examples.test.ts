@@ -1,0 +1,21 @@
+import { describe, expect, it } from "vitest";
+import { Shell } from "./shell";
+import { LinuxSystem } from "./system";
+import { LINUX_LESSONS } from "./lessons";
+
+/** Every worked example prints exactly what the lesson says it prints. */
+describe("worked examples", () => {
+  for (const lesson of LINUX_LESSONS) {
+    lesson.concepts.forEach((c, i) => c.examples?.forEach((ex, k) => {
+      if (ex.check === false) return;
+      it(`${lesson.slug} ${i + 1}.${k + 1}: ${ex.title}`, async () => {
+        const sh = new Shell(lesson.machine === "pc" ? new LinuxSystem("pc") : undefined);
+        let out = "";
+        const io = { out: (t: string) => { out += t; }, err: (t: string) => { out += t; }, cancelled: () => false };
+        if (ex.file) sh.sys.writeNew(`${sh.sys.cwd}/${ex.file.name}`, ex.file.text, 0o755, "learner");
+        for (const line of ex.cmd.split("\n")) await sh.run(line, io);
+        expect(out.trimEnd()).toBe(ex.out.trimEnd());
+      }, 20000);
+    }));
+  }
+});

@@ -91,6 +91,17 @@ export function LinuxLessonView({ slug }: { slug: string }) {
     return () => { shell.sys.onChange = null; shell.onBoardChange = null; if (lesson.machine === "pc") shell.board.sys.onChange = null; };
   }, [shell, lesson.machine]);
 
+  const [pending, setPending] = useState<string | null>(null);
+  const tryExample = (ex: { file?: { name: string; text: string }; cmd: string }) => {
+    if (ex.file) shell.sys.writeNew(`${shell.sys.cwd}/${ex.file.name}`, ex.file.text, 0o755, shell.sys.user);
+    setView("practice");
+    setPending(ex.cmd.split("\n")[0]);
+  };
+  useEffect(() => {
+    if (view !== "practice" || pending === null) return;
+    const t = setTimeout(() => { typeRef.current?.(pending); setPending(null); }, 50);
+    return () => clearTimeout(t);
+  }, [view, pending]);
   const mark = (e: string) => { shell.events.add(e); setTick((t) => t + 1); };
   const simTasks = lesson.concepts.some((c) => c.sim);
   const status = lesson.tasks.map((t) => t.done(shell));
@@ -139,6 +150,18 @@ export function LinuxLessonView({ slug }: { slug: string }) {
               )}
               {c.sim === "scheduler" && <SchedulerSim onEvent={mark} />}
               {c.sim === "race" && <RaceSim onEvent={mark} />}
+              {c.examples?.map((ex, k) => (
+                <div key={k} className="lx-wex">
+                  <h3>Example {i + 1}.{k + 1}: {ex.title}</h3>
+                  {ex.file && <><div className="small muted mono">{ex.file.name}</div><CodeSample code={ex.file.text} /></>}
+                  <div className="small muted">{ex.file ? "Run it" : "You type"}</div>
+                  <pre className="lx-ex-cmd">{ex.cmd.split("\n").map((l) => "$ " + l).join("\n")}</pre>
+                  <div className="small muted">Output</div>
+                  <pre className="lx-ex-out">{ex.out || "(nothing is printed)"}</pre>
+                  <p className="small">{ex.note}</p>
+                  {ex.check !== false && <button className="link" onClick={() => tryExample(ex)}>Try it in the terminal →</button>}
+                </div>
+              ))}
               {c.example && (
                 <div className="lx-example">
                   <div className="small muted">You type</div>
@@ -157,6 +180,25 @@ export function LinuxLessonView({ slug }: { slug: string }) {
                 <div key={i} className={status[i] ? "check ok" : "check"}><span>{status[i] ? "✓" : "○"}</span> <div>{t.text}</div></div>
               ))}
             </div>
+          )}
+          {lesson.quickRef && (
+            <>
+              <h2>Quick reference</h2>
+              <table className="lx-table lx-quickref">
+                <thead><tr>{lesson.quickRef[0].map((h, j) => <th key={j}>{h}</th>)}</tr></thead>
+                <tbody>{lesson.quickRef.slice(1).map((r, j) => <tr key={j}>{r.map((v, k) => <td key={k} className={k === 0 ? "mono" : undefined}>{v}</td>)}</tr>)}</tbody>
+              </table>
+            </>
+          )}
+          {lesson.troubleshoot && (
+            <>
+              <h2>Troubleshooting</h2>
+              <div className="lx-trouble">
+                {lesson.troubleshoot.map((t, j) => (
+                  <div key={j}><pre className="lx-ex-out">{t.error}</pre><p><b>Why:</b> {t.why}</p><p><b>Fix:</b> {t.fix}</p></div>
+                ))}
+              </div>
+            </>
           )}
           <h2>Common mistakes</h2>
           <ul className="lx-mistakes">{lesson.mistakes.map((m, i) => <li key={i}>{m}</li>)}</ul>
