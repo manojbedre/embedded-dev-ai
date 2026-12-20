@@ -28,6 +28,8 @@ export interface StmExtras {
   examples: StmExample[];
   quickRef: string[][];
   troubleshoot: { error: string; why: string; fix: string }[];
+  /** Interview questions with model answers. */
+  interview?: { q: string; a: string }[];
 }
 
 export function makeTester(r: Runner): ExampleTester {

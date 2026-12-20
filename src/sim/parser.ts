@@ -117,6 +117,8 @@ export type Expr =
   | { k: "call"; name: string; args: Expr[]; line: number }
   | { k: "unary"; op: string; e: Expr; line: number }
   | { k: "addr"; e: Expr; line: number }
+  /** A load or store through a pointer: *(volatile uint32_t *)0x40020414 or *p. */
+  | { k: "deref"; addr: Expr; width: 8 | 16 | 32; line: number }
   | { k: "incdec"; op: "++" | "--"; prefix: boolean; e: Expr; line: number }
   | { k: "bin"; op: string; a: Expr; b: Expr; line: number }
   | { k: "assign"; op: string; target: Expr; value: Expr; line: number }
@@ -168,6 +170,8 @@ const TYPE_WORDS = new Set([
 
 export class Parser {
   private p = 0;
+  /** Element size of each pointer variable seen so far, so *p loads the right width. */
+  private ptrWidth = new Map<string, 8 | 16 | 32>();
   constructor(private toks: Token[], private isPeripheral: (name: string) => boolean) {}
 
   private peek(o = 0) { return this.toks[this.p + o]; }
@@ -226,6 +230,7 @@ export class Parser {
           params.push(pn.value);
           while (this.is("[")) { this.next(); this.eat("]"); pt.ptr = true; }
           paramTypes.push(pt);
+          if (pt.ptr) this.ptrWidth.set(pn.value, (pt.width * 8) as 8 | 16 | 32);
           if (this.is(",")) this.next();
         }
         this.eat(")");
@@ -256,6 +261,7 @@ export class Parser {
       let init: Expr | undefined;
       if (this.is("=")) { this.next(); init = this.is("{") ? this.initList() : this.assign(); }
       out.push({ k: "decl", name: nameTok.value, init, isArray, size, line: nameTok.line, type });
+      if (type.ptr) this.ptrWidth.set(nameTok.value, (type.width * 8) as 8 | 16 | 32);
       if (this.is(",")) {
         this.next();
         type = { width: base.width, ptr: false };
@@ -364,7 +370,7 @@ export class Parser {
     const t = this.peek();
     if (t.kind === "op" && ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].includes(t.value)) {
       this.next();
-      if (!["id", "reg", "member", "index"].includes(lhs.k)) throw new CompileError(t.line, "The left side of an assignment must be a variable or register");
+      if (!["id", "reg", "member", "index", "deref"].includes(lhs.k)) throw new CompileError(t.line, "The left side of an assignment must be a variable or register");
       return { k: "assign", op: t.value, target: lhs, value: this.assign(), line: t.line };
     }
     return lhs;
@@ -413,17 +419,23 @@ export class Parser {
           let width: 8 | 16 | undefined;
           while (!(this.peek().kind === "op" && this.peek().value === ")") && this.peek().kind !== "eof") {
             const w = this.next().value;
-            if (w === "uint8_t" || w === "char") width = 8;
-            else if (w === "uint16_t" || w === "short") width = 16;
+            if (["uint8_t", "int8_t", "char"].includes(w)) width = 8;
+            else if (["uint16_t", "int16_t", "short"].includes(w)) width = 16;
           }
           this.eat(")");
           if (this.is("&")) {
+            // *(volatile uint8_t *)&SPI1->DR: a narrow access to a register, which sends one byte instead of two.
             this.next();
             const e = this.unary();
             if (e.k === "reg") return { ...e, width };
+            return { k: "deref", addr: { k: "addr", e, line: t.line }, width: width ?? 32, line: t.line };
           }
+          return { k: "deref", addr: this.unary(), width: width ?? 32, line: t.line };
         }
-        throw new CompileError(t.line, "Pointer dereference (*p) is not supported yet, except *(volatile uint8_t *)&PERIPH->REG. Use array indexing p[i] instead.");
+        this.next();
+        const e = this.unary();
+        const width = e.k === "id" ? this.ptrWidth.get(e.name) ?? 32 : 32;
+        return { k: "deref", addr: e, width, line: t.line };
       }
       if (t.value === "(" && this.isTypeStart(1)) {
         // cast: (uint32_t)x or (uint8_t*)msg

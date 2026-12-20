@@ -27,6 +27,19 @@ export function StmExamplesView({ extras, onTry }: { extras: StmExtras; onTry: (
           <div key={j}><pre className="lx-ex-out">{t.error}</pre><p><b>Why:</b> {t.why}</p><p><b>Fix:</b> {t.fix}</p></div>
         ))}
       </div>
+      {extras.interview && (
+        <>
+          <h2>Interview questions</h2>
+          <div className="lx-interview">
+            {extras.interview.map((q, i) => (
+              <details key={i}>
+                <summary>{q.q}</summary>
+                <p>{q.a}</p>
+              </details>
+            ))}
+          </div>
+        </>
+      )}
     </div>
   );
 }

@@ -160,6 +160,11 @@ class Compiler {
         else a.imm(0, v!.addr);
         return 4;
       }
+      case "deref": {
+        // *(volatile uint32_t *)0x40020414: the address is just a number in r0.
+        this.expr(e.addr);
+        return (e.width / 8) as Width;
+      }
       case "reg": {
         const p = PERIPHERAL_BY_NAME[e.periph];
         const r = p?.registers.find((x) => x.name === e.reg);
@@ -207,7 +212,7 @@ class Compiler {
         if (!v.isArray) a.ldr(0, 0);
         return;
       }
-      case "reg": case "index": {
+      case "reg": case "index": case "deref": {
         if (this.knobHook && !this.inMonitor && e.k === "reg" && e.periph === "ADC1" && e.reg === "DR") {
           // Virtual knob: the website may stand in for the pin's voltage.
           a.bl("__eda_adc_dr", e.line);

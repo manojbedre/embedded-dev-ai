@@ -12,7 +12,9 @@ import {
   TIMER_PINS,
   ADC_PINS,
   type PeripheralDef,
+  type RegisterDef,
 } from "./registers";
+import { FaultSignal, hex32 } from "./fault";
 
 export const HSI_HZ = 16_000_000;
 export const TERMINAL_BAUD = 115200;
@@ -173,6 +175,7 @@ export class Mcu {
     this.txBusyUntil = 0;
     this.rxQueue = [];
     this.mem = [];
+    this.ram.clear();
     this.nextAddr = 0x20020000;
     this.rxNext = 0;
     this.traces = {};
@@ -224,6 +227,118 @@ export class Mcu {
     this.mem.push({ base, arr });
     return base;
   }
+
+  /** Bytes written through pointers to RAM that no program array owns (little-endian). */
+  private ram = new Map<number, number>();
+  private regMap: Map<number, { p: PeripheralDef; r: RegisterDef; index?: number }> | null = null;
+
+  /** Which register lives at a bus address (word aligned), if the simulator models it. */
+  regAt(addr: number) {
+    if (!this.regMap) {
+      this.regMap = new Map();
+      for (const p of PERIPHERALS) for (const r of p.registers) {
+        if (r.count) for (let i = 0; i < r.count; i++) this.regMap.set((p.base + r.offset + i * 4) >>> 0, { p, r, index: i });
+        else this.regMap.set((p.base + r.offset) >>> 0, { p, r });
+      }
+    }
+    return this.regMap.get((addr & ~3) >>> 0);
+  }
+
+  /** The memory region an address falls in, as on the STM32F767 memory map (RM0410 2.2). */
+  static region(addr: number): "itcm" | "flash" | "sysmem" | "sram" | "periph" | "ppb" | "none" {
+    addr >>>= 0;
+    if (addr < 0x4000) return "itcm";
+    if ((addr >= 0x00200000 && addr < 0x00400000) || (addr >= 0x08000000 && addr < 0x08200000)) return "flash";
+    if (addr >= 0x1ff00000 && addr < 0x1ff10000) return "sysmem";
+    if (addr >= 0x20000000 && addr < 0x20080000) return "sram";
+    if (addr >= 0x40000000 && addr < 0x60000000) return "periph";
+    if (addr >= 0xe0000000 && addr < 0xe0100000) return "ppb";
+    return "none";
+  }
+
+  private ramByte(addr: number) {
+    const at = this.memAt(addr);
+    if (at) return at.arr.a[at.i] & 0xff;
+    return this.ram.get(addr) ?? 0;
+  }
+
+  /** A load through a pointer: *(volatile uint32_t *)addr. Throws FaultSignal where the chip would fault. */
+  busRead(addr: number, width: 8 | 16 | 32): number {
+    addr >>>= 0;
+    const size = width / 8;
+    if (addr % size && size > 1 && (this.raw("SCB", "CCR") & (1 << 3))) {
+      throw new FaultSignal("UNALIGNED", `Unaligned ${width}-bit read at ${hex32(addr)} with SCB->CCR UNALIGN_TRP set`);
+    }
+    const region = Mcu.region(addr);
+    if (region === "periph" || region === "ppb") {
+      const hit = this.regAt(addr);
+      if (!hit) {
+        this.note(`unmodelled-${addr & ~0x3ff}`, "info", `Nothing at ${hex32(addr)} is modelled in this simulator, so the read returned 0. On the chip this may be a peripheral the lessons don't use.`);
+        return 0;
+      }
+      const v = this.read(hit.p.name, hit.r.name, hit.index, width === 32 ? undefined : width);
+      const shift = (addr & 3) * 8;
+      return width === 32 ? v >>> 0 : (v >>> shift) & (width === 8 ? 0xff : 0xffff);
+    }
+    if (region === "itcm" || region === "sram") {
+      const at = this.memAt(addr);
+      if (at && size === (at.arr.w ?? 1)) return at.arr.a[at.i] >>> 0;
+      let v = 0;
+      for (let i = size - 1; i >= 0; i--) v = (v << 8) | this.ramByte(addr + i);
+      return v >>> 0;
+    }
+    if (region === "flash") {
+      // The vector table: initial stack pointer, then the reset handler (Thumb bit set). The rest reads as erased flash.
+      const off = addr & 0x1fffff;
+      const word = off < 4 ? 0x20080000 : off < 8 ? 0x08000199 : 0xffffffff;
+      return width === 32 ? word >>> 0 : (word >>> ((addr & 3) * 8)) & (width === 8 ? 0xff : 0xffff);
+    }
+    if (region === "sysmem") {
+      if ((addr & ~1) === 0x1ff0f442) return 2048; // flash size in KB
+      return 0;
+    }
+    throw new FaultSignal("PRECISERR", `Read from ${hex32(addr)}: nothing on the bus answers at this address`, addr);
+  }
+
+  /** A store through a pointer. Writes to flash or to nowhere fault like on the chip (imprecise BusFault). */
+  busWrite(addr: number, value: number, width: 8 | 16 | 32) {
+    addr >>>= 0;
+    value >>>= 0;
+    const size = width / 8;
+    if (addr % size && size > 1 && (this.raw("SCB", "CCR") & (1 << 3))) {
+      throw new FaultSignal("UNALIGNED", `Unaligned ${width}-bit write at ${hex32(addr)} with SCB->CCR UNALIGN_TRP set`);
+    }
+    const region = Mcu.region(addr);
+    if (region === "periph" || region === "ppb") {
+      const hit = this.regAt(addr);
+      if (!hit) {
+        this.note(`unmodelled-${addr & ~0x3ff}`, "info", `Nothing at ${hex32(addr)} is modelled in this simulator, so the write was ignored.`);
+        return;
+      }
+      const shift = (addr & 3) * 8;
+      this.write(hit.p.name, hit.r.name, width === 32 ? value : value << shift, hit.index, width === 32 ? undefined : width);
+      return;
+    }
+    if (region === "itcm" || region === "sram") {
+      const at = this.memAt(addr);
+      if (at && size === (at.arr.w ?? 1)) { at.arr.a[at.i] = width === 32 ? value : value & ((1 << width) - 1); return; }
+      for (let i = 0; i < size; i++) {
+        const b = (value >>> (8 * i)) & 0xff;
+        const el = this.memAt(addr + i);
+        if (el) el.arr.a[el.i] = b; else this.ram.set(addr + i, b);
+      }
+      if (addr < 8) this.note("null-write", "warn", `Wrote to address ${hex32(addr)} (a NULL pointer). On the STM32F7 that is ITCM RAM, so nothing crashed: the bug just silently corrupts memory.`);
+      return;
+    }
+    if (region === "flash") {
+      throw new FaultSignal("IMPRECISERR", `Write to flash at ${hex32(addr)}: flash is read-only until it is unlocked and programmed through the FLASH registers`, addr);
+    }
+    throw new FaultSignal("IMPRECISERR", `Write to ${hex32(addr)}: nothing on the bus answers at this address`, addr);
+  }
+
+  /** Raw SCB register value, for the fault logic. */
+  scb(reg: string) { return this.raw("SCB", reg); }
+  setScb(reg: string, value: number) { this.setRaw("SCB", reg, value); }
 
   /** The array element at a RAM address, or null if no array lives there. */
   private memAt(addr: number): { arr: ArrVal; i: number } | null {
@@ -668,6 +783,10 @@ export class Mcu {
       this.setRaw("PWR", "CSR1", next);
       this.setRaw(periph, reg, value);
       this.log(key, before, value);
+    } else if (p.kind === "SCB" && (reg === "CFSR" || reg === "HFSR")) {
+      // Fault status bits are sticky: writing 1 clears them.
+      this.setRaw(periph, reg, before & ~value);
+      this.log(key, before, before & ~value);
     } else if (p.kind === "USART" && reg === "ICR") {
       if (value & (1 << 6)) this.isr &= ~(1 << 6);
       if (value & (1 << 3)) this.isr &= ~(1 << 3);

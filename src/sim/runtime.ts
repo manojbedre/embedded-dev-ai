@@ -6,6 +6,7 @@ import { CMSIS_MACROS, IRQN, IRQ_HANDLER, PERIPHERAL_BY_NAME } from "./registers
 import { CompileError, parseProgram, type Expr, type FuncDef, type Program, type Stmt } from "./parser";
 import { HAL_CONSTANTS, halBuiltin } from "./hal";
 import { RTOS_CONSTANTS, RtosKernel, type RtosTask, type Wait } from "./rtos";
+import { CFSR_BFARVALID, CFSR_BIT, FaultSignal, HFSR_FORCED, SHCSR_ENABLE, faultGroup, type FaultInfo } from "./fault";
 
 export type Val = number | ArrVal | ObjVal | PeriphVal;
 /** w: element size in bytes (1 for char/uint8_t arrays and strings), used for DMA addresses. */
@@ -13,7 +14,22 @@ export interface ArrVal { t: "arr"; a: number[]; w?: 1 | 2 | 4 }
 export interface ObjVal { t: "obj"; f: Record<string, Val> }
 export interface PeriphVal { t: "periph"; name: string }
 
-export type Yield = { delay: number } | { block: Wait } | { start: true } | { yieldTask: true } | null;
+export type Yield = { delay: number } | { block: Wait } | { start: true } | { yieldTask: true } | { brk: number } | null;
+
+/** One function call on the simulated stack, for the debugger's call stack view. */
+export interface Frame { fn: string; line: number; scopes: Map<string, { v: Val }>[] }
+
+/** Breakpoints and stepping. mode says when to stop next; fromLine/fromDepth is where the last stop was. */
+export interface DebugCtl {
+  bps: Set<number>;
+  mode: "run" | "into" | "over" | "out";
+  fromLine: number;
+  fromDepth: number;
+  lastLine: number;
+}
+
+/** About how deep calls can nest before the 0x20080000 stack runs into the variables below it. */
+export const MAX_CALL_DEPTH = 120;
 export type Gen<T> = Generator<Yield, T, void>;
 type Completion = "n" | "b" | "c" | { r: Val };
 
@@ -38,6 +54,31 @@ export class Runtime {
   globals = new Map<string, { v: Val }>();
   scopes: Map<string, { v: Val }>[] = [];
   line = 0;
+  /** The call stack of whatever is running now (main, an interrupt on top of it, or the current task). */
+  frames: Frame[] = [];
+  dbg: DebugCtl = { bps: new Set(), mode: "run", fromLine: 0, fromDepth: 0, lastLine: 0 };
+
+  /** Decide whether the debugger should stop before running a statement on this line. */
+  shouldStop(line: number): boolean {
+    const d = this.dbg;
+    const depth = this.frames.length;
+    let stop = false;
+    if (d.mode === "into") stop = line !== d.fromLine || depth !== d.fromDepth;
+    else if (d.mode === "over") stop = depth < d.fromDepth || (depth === d.fromDepth && line !== d.fromLine);
+    else if (d.mode === "out") stop = depth < d.fromDepth;
+    if (!stop && d.bps.size && d.bps.has(line) && line !== d.lastLine) stop = true;
+    d.lastLine = line;
+    return stop;
+  }
+
+  /** Fill in where a fault happened before the stack unwinds. */
+  annotate(f: FaultSignal): FaultSignal {
+    if (!f.line) {
+      f.line = this.line;
+      f.frames = this.frames.map((x) => ({ fn: x.fn, line: x.line })).reverse();
+    }
+    return f;
+  }
   irqEnabled = true;
   inIsr = false;
   rtos = new RtosKernel();
@@ -74,6 +115,11 @@ export class Runtime {
 
   *exec(s: Stmt): Gen<Completion> {
     this.line = s.line;
+    if (s.k !== "block" && s.k !== "empty") {
+      const f = this.frames[this.frames.length - 1];
+      if (f) f.line = s.line;
+      if (this.shouldStop(s.line)) yield { brk: s.line };
+    }
     this.mcu.source = this.inIsr ? `line ${s.line} (interrupt)` : `line ${s.line}`;
     switch (s.k) {
       case "empty":
@@ -98,9 +144,10 @@ export class Runtime {
         return "n";
       }
       case "while":
-        for (;;) {
+        for (let iter = 0; ; iter++) {
           yield null;
           this.line = s.line;
+          if (iter && this.shouldStop(s.line)) yield { brk: s.line };
           if (!num(yield* this.eval(s.c), s.line)) return "n";
           const c = yield* this.exec(s.body);
           if (c === "b") return "n";
@@ -119,9 +166,10 @@ export class Runtime {
         this.scopes.push(new Map());
         try {
           if (s.init) yield* this.exec(s.init);
-          for (;;) {
+          for (let iter = 0; ; iter++) {
             yield null;
             this.line = s.line;
+            if (iter && this.shouldStop(s.line)) yield { brk: s.line };
             if (s.c && !num(yield* this.eval(s.c), s.line)) return "n";
             const c = yield* this.exec(s.body);
             if (c === "b") return "n";
@@ -167,16 +215,21 @@ export class Runtime {
   // ---------- calls ----------
 
   *call(fn: FuncDef, args: Val[]): Gen<Val> {
-    if (this.scopes.length > 200) throw new RuntimeError(this.line, "Too many nested calls (is a function calling itself?)");
+    if (this.frames.length >= MAX_CALL_DEPTH) {
+      throw this.annotate(new FaultSignal("STKERR",
+        `Stack overflow: ${this.frames.length} calls are nested (the deepest is ${fn.name}()), so the stack ran past the end of its RAM. Usually a function that calls itself with no way to stop.`));
+    }
     const saved = this.scopes;
     const frame = new Map<string, { v: Val }>();
     fn.params.forEach((p, i) => frame.set(p, { v: args[i] ?? 0 }));
     this.scopes = [frame];
+    this.frames.push({ fn: fn.name, line: fn.line, scopes: this.scopes });
     try {
       const c = yield* this.exec(fn.body);
       return typeof c === "object" ? c.r : 0;
     } finally {
       this.scopes = saved;
+      this.frames.pop();
     }
   }
 
@@ -252,6 +305,11 @@ export class Runtime {
       }
       case "call":
         return yield* this.evalCall(e);
+      case "deref": {
+        const a = yield* this.eval(e.addr);
+        if (!isNum(a) && a.t === "arr") return a.a[0] ?? 0;
+        return this.bus(() => this.mcu.busRead(num(a, e.line), e.width), e.line);
+      }
       case "unary": {
         const v = num(yield* this.eval(e.e), e.line);
         if (e.op === "!") return v ? 0 : 1;
@@ -275,13 +333,13 @@ export class Runtime {
         if ((e.op === "==" || e.op === "!=") && !isNum(av) && !isNum(bv) && av.t === "periph" && bv.t === "periph") {
           return (av.name === bv.name) === (e.op === "==") ? 1 : 0;
         }
-        return binop(e.op, num(av, e.line), num(bv, e.line), e.line);
+        return binop(e.op, num(av, e.line), num(bv, e.line), e.line, this);
       }
       case "assign": {
         let v = yield* this.eval(e.value);
         if (e.op !== "=") {
           const old = num(yield* this.eval(e.target), e.line);
-          v = binop(e.op.slice(0, -1), old, num(v, e.line), e.line);
+          v = binop(e.op.slice(0, -1), old, num(v, e.line), e.line, this);
         }
         yield* this.store(e.target, v);
         return v;
@@ -320,6 +378,13 @@ export class Runtime {
         arr.a[i] = num(v, target.line);
         return;
       }
+      case "deref": {
+        const a = yield* this.eval(target.addr);
+        if (!isNum(a) && a.t === "arr") { if (a.a.length) a.a[0] = num(v, target.line); return; }
+        const val = !isNum(v) && v.t === "arr" ? this.mcu.addressOf(v) : num(v, target.line);
+        this.bus(() => this.mcu.busWrite(num(a, target.line), val, target.width), target.line);
+        return;
+      }
       default:
         throw new RuntimeError(target.line, "Cannot assign to this expression");
     }
@@ -342,6 +407,16 @@ export class Runtime {
       return child;
     }
     throw new RuntimeError(e.line, "Expected a struct variable");
+  }
+
+  /** Run a pointer access, turning simulator errors into line-numbered errors and keeping faults as faults. */
+  private bus<T>(f: () => T, line: number): T {
+    try {
+      return f();
+    } catch (err) {
+      if (err instanceof FaultSignal) throw this.annotate(err);
+      throw new RuntimeError(line, (err as Error).message);
+    }
   }
 
   regRead(periph: string, reg: string, idx: number | undefined, line: number, width?: 8 | 16): number {
@@ -625,16 +700,27 @@ export class Runtime {
   }
 }
 
-function binop(op: string, a: number, b: number, line: number): number {
+/** Integer divide by zero on a Cortex-M7: 0 unless SCB->CCR DIV_0_TRP is set, then a UsageFault. */
+function divZero(op: string, a: number, line: number, rt?: Runtime): number {
+  if (!rt) throw new RuntimeError(line, "Division by zero");
+  if (rt.mcu.scb("CCR") & (1 << 4)) {
+    throw rt.annotate(new FaultSignal("DIVBYZERO", `Divide by zero on line ${line} with SCB->CCR DIV_0_TRP set`));
+  }
+  rt.mcu.note(`div0-${line}`, "warn",
+    `Line ${line} divided by zero. A Cortex-M7 doesn't stop: the result is ${op === "/" ? 0 : "the left number"} and the program carries on, which hides the bug. Add SCB->CCR |= SCB_CCR_DIV_0_TRP_Msk; at the start of main() to turn it into a fault you can catch.`);
+  return op === "/" ? 0 : a;
+}
+
+function binop(op: string, a: number, b: number, line: number, rt?: Runtime): number {
   switch (op) {
     case "+": return a + b;
     case "-": return a - b;
     case "*": return a * b;
     case "/":
-      if (b === 0) throw new RuntimeError(line, "Division by zero");
+      if (b === 0) return divZero(op, a, line, rt);
       return Math.trunc(a / b);
     case "%":
-      if (b === 0) throw new RuntimeError(line, "Division by zero");
+      if (b === 0) return divZero(op, a, line, rt);
       return a % b;
     case "&": return u32(a & b);
     case "|": return u32(a | b);
@@ -653,7 +739,7 @@ function binop(op: string, a: number, b: number, line: number): number {
 
 // ---------- the scheduler ----------
 
-export type RunState = "idle" | "running" | "done" | "error";
+export type RunState = "idle" | "running" | "paused" | "done" | "error";
 
 export const OP_MS = 0.001; // each simulated step costs about 1 microsecond
 
@@ -671,7 +757,102 @@ export class Runner {
   isrCount = 0;
   /** True once main() has called vTaskStartScheduler(). */
   rtosMode = false;
-  private ctxs = new Map<RtosTask, { gen: Gen<Val>; scopes: Map<string, { v: Val }>[]; busyUntil: number }>();
+  private ctxs = new Map<RtosTask, { gen: Gen<Val>; scopes: Map<string, { v: Val }>[]; frames: Frame[]; busyUntil: number }>();
+  /** Lines with a breakpoint. Shared with the runtime, so they can change while the program runs. */
+  breakpoints = new Set<number>();
+  /** Where the debugger stopped (a breakpoint or the end of a step). */
+  pausedAt = 0;
+  /** Set when the program faulted; the fault handler may still be running. */
+  fault: FaultInfo | null = null;
+  /** After a fault: everything but the fault handler is frozen. */
+  private faultGen: Gen<Val> | null = null;
+  private halted = false;
+
+  /** Stop at the next statement, like the pause button in a debugger. */
+  pause() {
+    if (this.state !== "running" || !this.rt) return;
+    const d = this.rt.dbg;
+    d.mode = "into";
+    d.fromLine = -1;
+    d.fromDepth = -1;
+  }
+
+  /** Carry on from a breakpoint. */
+  resume() { this.go("run"); }
+  stepInto() { this.go("into"); }
+  stepOver() { this.go("over"); }
+  stepOut() { this.go("out"); }
+
+  private go(mode: DebugCtl["mode"]) {
+    if (this.state !== "paused" || !this.rt) return;
+    const d = this.rt.dbg;
+    d.mode = mode;
+    d.fromLine = this.pausedAt;
+    d.fromDepth = this.rt.frames.length;
+    this.state = "running";
+  }
+
+  private hitBreak(line: number) {
+    const rt = this.rt!;
+    this.state = "paused";
+    this.pausedAt = line;
+    rt.dbg.mode = "run";
+  }
+
+  /** The call stack, innermost first, with each frame's variables. */
+  callStack(): { fn: string; line: number; locals: [string, Val][] }[] {
+    const rt = this.rt;
+    if (!rt) return [];
+    return [...rt.frames].reverse().map((f) => {
+      const vars = new Map<string, Val>();
+      for (const sc of f.scopes) for (const [k, v] of sc) vars.set(k, v.v);
+      return { fn: f.fn, line: f.line, locals: [...vars] };
+    });
+  }
+
+  globals(): [string, Val][] {
+    return this.rt ? [...this.rt.globals].map(([k, v]) => [k, v.v]) : [];
+  }
+
+  /** What the chip does on a fault: record why in SCB, then run HardFault_Handler (or the specific handler if it is on). */
+  private raiseFault(f: FaultSignal) {
+    const rt = this.rt!;
+    const mcu = this.mcu;
+    rt.annotate(f);
+    const group = faultGroup(f.cause);
+    const enabled = (mcu.scb("SHCSR") >>> SHCSR_ENABLE[group]) & 1;
+    const specific = `${group}_Handler`;
+    const useSpecific = !!enabled && rt.program.funcs.has(specific);
+    const handler = useSpecific ? specific : "HardFault_Handler";
+    const forced = handler === "HardFault_Handler";
+    let cfsr = mcu.scb("CFSR") | (1 << CFSR_BIT[f.cause]);
+    if (f.cause === "PRECISERR" && f.addr !== undefined) { cfsr |= 1 << CFSR_BFARVALID; mcu.setScb("BFAR", f.addr); }
+    mcu.setScb("CFSR", cfsr);
+    if (forced) mcu.setScb("HFSR", mcu.scb("HFSR") | (1 << HFSR_FORCED));
+    const fn = rt.program.funcs.get(handler);
+    this.fault = {
+      cause: f.cause, group, handler, forced, handled: !!fn,
+      cfsr: mcu.scb("CFSR"), hfsr: mcu.scb("HFSR"), bfar: f.cause === "PRECISERR" ? f.addr : undefined,
+      line: f.line, frames: f.frames, message: f.message,
+    };
+    const kind = forced ? (group === "BusFault" || group === "UsageFault" || group === "MemManage" ? `HardFault (a ${group} escalated)` : "HardFault") : group;
+    if (!fn) {
+      this.state = "error";
+      this.error = `${kind} on line ${f.line}: ${f.message}. There is no ${handler}() in your code, so on the real chip the CPU now sits in the startup file's Default_Handler loop forever. Open the Debug tab to read the fault registers.`;
+      this.errorLine = f.line;
+      return;
+    }
+    this.halted = true;
+    this.isr = null;
+    mcu.note("fault", "error", `${kind} on line ${f.line}: ${f.message}. The CPU jumped to ${handler}(). The Debug tab decodes the fault registers.`);
+    rt.frames = [];
+    rt.scopes = [];
+    this.faultGen = (function* () {
+      rt.inIsr = true;
+      return yield* rt.call(fn, []);
+    })();
+    mcu.source = handler;
+  }
 
   /** Run one step of whichever FreeRTOS task should have the CPU now. Returns the ops used. */
   private stepTask(target: number): number {
@@ -696,7 +877,7 @@ export class Runner {
       rt.scopes = [];
       const gen: Gen<Val> = (function* () { return yield* rt.call(fn, [t.param]); })();
       rt.scopes = saved;
-      c = { gen, scopes: [], busyUntil: 0 };
+      c = { gen, scopes: [], frames: [], busyUntil: 0 };
       this.ctxs.set(t, c);
     }
     if (c.busyUntil > now) {
@@ -708,8 +889,10 @@ export class Runner {
       return 0;
     }
     rt.scopes = c.scopes;
+    rt.frames = c.frames;
     const r = c.gen.next();
     c.scopes = rt.scopes;
+    c.frames = rt.frames;
     this.mcu.advance(this.mcu.now + OP_MS);
     t.cpuMs += OP_MS;
     k.mark(t.name, this.mcu.now);
@@ -718,6 +901,7 @@ export class Runner {
       throw new RuntimeError(fn.line, `Task "${t.name}" returned from ${t.fn}(). A FreeRTOS task must never return: loop forever with for (;;) or while (1), or end it with vTaskDelete(NULL).`);
     }
     const v = r.value;
+    if (v && "brk" in v) { this.hitBreak(v.brk); return 1; }
     if (v && "block" in v) { t.wait = v.block; t.state = "blocked"; }
     else if (v && "yieldTask" in v) k.expireSlice();
     else if (v && "delay" in v) {
@@ -738,11 +922,16 @@ export class Runner {
     this.ctxs.clear();
     this.error = null;
     this.errorLine = 0;
+    this.fault = null;
+    this.faultGen = null;
+    this.halted = false;
+    this.pausedAt = 0;
     try {
       const program = Runtime.compile(src);
       const mainFn = program.funcs.get("main");
       if (!mainFn) throw new CompileError(1, "No main() function found");
       const rt = new Runtime(program, this.mcu);
+      rt.dbg.bps = this.breakpoints;
       this.rt = rt;
       this.main = (function* () {
         yield* rt.init();
@@ -757,6 +946,7 @@ export class Runner {
   }
 
   private fail(err: unknown) {
+    if (err instanceof FaultSignal && this.rt && !this.halted) { this.raiseFault(err); return; }
     this.state = "error";
     const e = err as Error & { line?: number };
     this.error = e.message;
@@ -767,6 +957,21 @@ export class Runner {
     return this.rt?.line ?? 0;
   }
 
+  /** After a fault the handler runs alone, like the real CPU. */
+  private stepFault(target: number): number {
+    if (!this.faultGen) { this.mcu.advance(target); return 0; }
+    const r = this.faultGen.next();
+    this.mcu.advance(this.mcu.now + OP_MS);
+    if (r.done) {
+      this.faultGen = null;
+      const h = this.fault?.handler ?? "HardFault_Handler";
+      throw new RuntimeError(this.fault?.line ?? 0, `${h}() returned. On the real chip the CPU goes back to the instruction that faulted and faults again, over and over. End a fault handler with while (1) { } (or a reset) instead.`);
+    }
+    if (r.value && "brk" in r.value) this.hitBreak(r.value.brk);
+    else if (r.value && "delay" in r.value) this.mcu.advance(Math.min(target, this.mcu.now + r.value.delay));
+    return 1;
+  }
+
   /** Run until simulated time has moved forward by `ms`. */
   step(ms: number, maxOps = 60000) {
     if (this.state !== "running" || !this.main || !this.rt) return;
@@ -775,6 +980,7 @@ export class Runner {
     let ops = 0;
     try {
       while (this.state === "running" && this.mcu.now < target && ops < maxOps) {
+        if (this.halted) { ops += this.stepFault(target); continue; }
         if (!this.isr && rt.irqEnabled) {
           const irq = this.mcu.pendingIrq();
           if (irq >= 0) {
@@ -806,6 +1012,7 @@ export class Runner {
           if (this.rtosMode) rt.rtos.mark("ISR", this.mcu.now);
           const r = this.isr.next();
           ops++;
+          if (!r.done && r.value && "brk" in r.value) { this.hitBreak(r.value.brk); break; }
           this.mcu.advance(this.mcu.now + OP_MS);
           if (this.rtosMode) rt.rtos.mark("ISR", this.mcu.now);
           if (r.done) this.isr = null;
@@ -824,6 +1031,7 @@ export class Runner {
         }
         const r = this.main.next();
         ops++;
+        if (!r.done && r.value && "brk" in r.value) { this.hitBreak(r.value.brk); break; }
         this.mcu.advance(this.mcu.now + OP_MS);
         this.stormCount = 0;
         if (r.done) {

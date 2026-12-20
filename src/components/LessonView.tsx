@@ -12,17 +12,19 @@ import { STM_EXTRAS } from "@/content/stmExamples";
 import { THEORY } from "@/content/theory";
 import { RTOS_EXTRAS, RTOS_LESSONS, RTOS_THEORY } from "@/content/rtosLessons";
 import { RtosPanel } from "./RtosPanel";
+import { DEBUG_EXTRAS, DEBUG_LESSONS, DEBUG_THEORY } from "@/content/debugLessons";
 
 type View = "theory" | "examples" | "learn" | "compare" | "practice";
 
 export function LessonView({ slug }: { slug: string }) {
   const isRtos = RTOS_LESSONS.some((l) => l.slug === slug);
-  const list = isRtos ? RTOS_LESSONS : LESSONS;
-  const base = isRtos ? "/rtos/" : "/learn/";
+  const isDebug = DEBUG_LESSONS.some((l) => l.slug === slug);
+  const list = isRtos ? RTOS_LESSONS : isDebug ? DEBUG_LESSONS : LESSONS;
+  const base = isRtos ? "/rtos/" : isDebug ? "/debug/" : "/learn/";
   const lesson = list.find((l) => l.slug === slug)!;
   const idx = list.indexOf(lesson);
-  const theory = isRtos ? RTOS_THEORY[slug] : THEORY[slug];
-  const extras = isRtos ? RTOS_EXTRAS[slug] : STM_EXTRAS[slug];
+  const theory = isRtos ? RTOS_THEORY[slug] : isDebug ? DEBUG_THEORY[slug] : THEORY[slug];
+  const extras = isRtos ? RTOS_EXTRAS[slug] : isDebug ? DEBUG_EXTRAS[slug] : STM_EXTRAS[slug];
   const [view, setView] = useState<View>(theory ? "theory" : "learn");
   const [code, setCodeState] = useState(lesson.starter);
   const [passed, setPassed] = useState<Set<string>>(new Set());
@@ -72,7 +74,7 @@ export function LessonView({ slug }: { slug: string }) {
     ...(theory ? [{ id: "theory" as View, label: "Understand it" }] : []),
     ...(extras ? [{ id: "examples" as View, label: "Worked examples" }] : []),
     { id: "learn", label: "Quick steps" },
-    { id: "compare", label: isRtos ? "FreeRTOS vs CubeIDE" : "HAL vs registers" },
+    { id: "compare", label: isRtos ? "FreeRTOS vs CubeIDE" : isDebug ? "In STM32CubeIDE and gdb" : "HAL vs registers" },
     { id: "practice", label: "Try it on the board" },
   ];
 
@@ -80,7 +82,7 @@ export function LessonView({ slug }: { slug: string }) {
     <div className="lesson">
       <div className="lesson-head">
         <div className="crumbs small muted">
-          <Link href={base}>{isRtos ? "FreeRTOS" : "Learn"}</Link> / {lesson.level} / {lesson.track}
+          <Link href={base}>{isRtos ? "FreeRTOS" : isDebug ? "Debugging" : "Learn"}</Link> / {lesson.level} / {lesson.track}
         </div>
         <h1>{lesson.title}</h1>
         <p className="lead">{lesson.goal}</p>
@@ -104,7 +106,7 @@ export function LessonView({ slug }: { slug: string }) {
         </>
       )}
       {view === "learn" && <Steps lesson={lesson} onPractice={() => setView("practice")} />}
-      {view === "compare" && <Compare lesson={lesson} rtos={isRtos} />}
+      {view === "compare" && <Compare lesson={lesson} rtos={isRtos} debug={isDebug} />}
       {view === "practice" && (
         <Workbench
           flashName={lesson.slug}
@@ -180,14 +182,16 @@ function Steps({ lesson, onPractice }: { lesson: Lesson; onPractice: () => void 
   );
 }
 
-function Compare({ lesson, rtos }: { lesson: Lesson; rtos?: boolean }) {
+function Compare({ lesson, rtos, debug }: { lesson: Lesson; rtos?: boolean; debug?: boolean }) {
   return (
     <div className="compare">
       <p className="muted">{rtos
         ? "STM32CubeIDE wraps FreeRTOS in CMSIS-RTOS v2 (the osXxx functions). Same kernel underneath: here is how the names map, so you can use either on your board."
-        : "Each HAL call is a few register writes. Load the HAL version in “Try it” and open the Registers tab to watch them happen."}</p>
+        : debug
+          ? "Everything here works the same way on your real NUCLEO-F767ZI with STM32CubeIDE or gdb, over the ST-LINK's SWD link. This is how the buttons and registers map."
+          : "Each HAL call is a few register writes. Load the HAL version in “Try it” and open the Registers tab to watch them happen."}</p>
       <table className="map">
-        <thead><tr><th>{rtos ? "CMSIS-RTOS v2 (CubeIDE)" : "HAL"}</th><th>{rtos ? "FreeRTOS" : "What it does to the registers"}</th></tr></thead>
+        <thead><tr><th>{rtos ? "CMSIS-RTOS v2 (CubeIDE)" : debug ? "STM32CubeIDE / gdb / register" : "HAL"}</th><th>{rtos ? "FreeRTOS" : debug ? "Here and what it means" : "What it does to the registers"}</th></tr></thead>
         <tbody>
           {lesson.mapping.map((m, i) => (
             <tr key={i}><td><pre className="mono">{m.hal}</pre></td><td><pre className="mono">{m.registers}</pre></td></tr>
@@ -196,11 +200,11 @@ function Compare({ lesson, rtos }: { lesson: Lesson; rtos?: boolean }) {
       </table>
       <div className="side-by-side">
         <div>
-          <h3>{rtos ? "CubeIDE (CMSIS-RTOS v2) version" : "HAL version"}</h3>
+          <h3>{rtos ? "CubeIDE (CMSIS-RTOS v2) version" : debug ? "On the real board (CubeIDE / gdb)" : "HAL version"}</h3>
           <CodeEditor value={lesson.hal} readOnly />
         </div>
         <div>
-          <h3>{rtos ? "FreeRTOS version" : "Register version"}</h3>
+          <h3>{rtos ? "FreeRTOS version" : debug ? "This lesson's solution" : "Register version"}</h3>
           <CodeEditor value={lesson.solution} readOnly />
         </div>
       </div>

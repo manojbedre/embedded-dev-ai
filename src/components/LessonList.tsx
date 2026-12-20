@@ -2,11 +2,12 @@
 import Link from "next/link";
 import { LESSONS } from "@/content/lessons";
 import { RTOS_LESSONS } from "@/content/rtosLessons";
+import { DEBUG_LESSONS } from "@/content/debugLessons";
 import { useProgress } from "@/lib/progress";
 
-export function LessonList({ track = "beginner" }: { track?: "beginner" | "rtos" }) {
-  const lessons = track === "rtos" ? RTOS_LESSONS : LESSONS;
-  const base = track === "rtos" ? "/rtos/" : "/learn/";
+export function LessonList({ track = "beginner" }: { track?: "beginner" | "rtos" | "debug" }) {
+  const lessons = track === "rtos" ? RTOS_LESSONS : track === "debug" ? DEBUG_LESSONS : LESSONS;
+  const base = track === "rtos" ? "/rtos/" : track === "debug" ? "/debug/" : "/learn/";
   const progress = useProgress();
   const done = lessons.filter((l) => progress[l.slug]?.done).length;
   return (

@@ -13,12 +13,15 @@ import { registerAt } from "@/sim/reference";
 import { RegisterRef } from "./RegisterRef";
 import { HelperChat } from "./HelperChat";
 import { FlashBar } from "./FlashBar";
+import { DebugPanel } from "./DebugPanel";
 import type { HelperContext } from "@/lib/helper";
 
 export function CodeEditor({
-  value, onChange, activeLine, errorLine, readOnly, onCaret,
+  value, onChange, activeLine, errorLine, readOnly, onCaret, breakpoints, onToggleBreak, pausedLine,
 }: {
   value: string; onChange?: (v: string) => void; activeLine?: number; errorLine?: number; readOnly?: boolean;
+  /** Lines (in this editor) with a breakpoint, and the line the debugger stopped on. */
+  breakpoints?: Set<number>; onToggleBreak?: (line: number) => void; pausedLine?: number;
   /** Called with the caret's line text and column when the learner clicks or moves in the code. */
   onCaret?: (line: string, col: number) => void;
 }) {
@@ -33,10 +36,15 @@ export function CodeEditor({
   const lines = value.split("\n").length;
   return (
     <div className="editor">
-      <div className="gutter mono" ref={gutter} aria-hidden>
-        {Array.from({ length: lines }, (_, i) => (
-          <div key={i} className={i + 1 === errorLine ? "err" : i + 1 === activeLine ? "act" : ""}>{i + 1}</div>
-        ))}
+      <div className={onToggleBreak ? "gutter mono clickable" : "gutter mono"} ref={gutter}>
+        {Array.from({ length: lines }, (_, i) => {
+          const n = i + 1;
+          const cls = [n === errorLine ? "err" : n === pausedLine ? "brk" : n === activeLine ? "act" : "", breakpoints?.has(n) ? "bp" : ""].join(" ").trim();
+          return (
+            <div key={i} className={cls} onClick={onToggleBreak ? () => onToggleBreak(n) : undefined}
+              title={onToggleBreak ? (breakpoints?.has(n) ? "Remove breakpoint" : "Set a breakpoint on this line") : undefined}>{n}</div>
+          );
+        })}
       </div>
       <textarea
         className="mono"
@@ -67,7 +75,7 @@ function codeAdcChannels(src: string): number[] {
   return [...src.matchAll(/(?:SQR3\s*\|?=\s*\(?\s*|knob_read\()(\d+)/g)].map((m) => Number(m[1]));
 }
 
-type Tab = "registers" | "clocks" | "analyzer" | "terminal" | "messages";
+type Tab = "registers" | "debug" | "clocks" | "analyzer" | "terminal" | "messages";
 
 export function Workbench({
   code, setCode, onFrame, side, toolbarExtra, prelude, runRef, helper, flashName, readOnly, aboveBoard, runLabel,
@@ -119,6 +127,14 @@ export function Workbench({
     onFrame?.(r);
   });
   const [tab, setTab] = useState<Tab>("registers");
+  const [, setBpTick] = useState(0);
+  // Open the Debug tab the moment the program stops at a breakpoint or faults.
+  const lastStop = useRef("");
+  const stopKey = runner.state === "paused" ? `p${runner.pausedAt}` : runner.fault ? `f${runner.fault.line}` : "";
+  useEffect(() => {
+    if (stopKey && stopKey !== lastStop.current) setTab("debug");
+    lastStop.current = stopKey;
+  }, [stopKey]);
 
   // A flashed program is running on the board: the picture, LEDs, B1 and pin table follow the real pins.
   const [, setMirrorTick] = useState(0);
@@ -174,6 +190,17 @@ export function Workbench({
   const toInit = (line: number) => (prelude && line > 0 && line <= preludeLines ? line : undefined);
   const errInInit = runner.state === "error" && toInit(runner.errorLine) !== undefined;
   const running = runner.state === "running";
+  const dbgPaused = runner.state === "paused";
+  const live = running || dbgPaused;
+  // Breakpoints live in the runner as lines of the whole program (init.c first, then app.c).
+  const toggleBreak = (programLine: number) => {
+    const b = runner.breakpoints;
+    if (b.has(programLine)) b.delete(programLine); else b.add(programLine);
+    setBpTick((n) => n + 1);
+  };
+  const appBps = new Set([...runner.breakpoints].map((l) => (prelude ? toApp(l) : l)).filter((l): l is number => l !== undefined));
+  const initBps = new Set([...runner.breakpoints].map((l) => toInit(l)).filter((l): l is number => l !== undefined));
+  const mapLine = (l: number) => (prelude ? (l <= preludeLines ? `init.c line ${l}` : `app.c line ${l - preludeLines}`) : `line ${l}`);
   const noteCount = runner.mcu.notes.length + (runner.error ? 1 : 0);
 
   return (
@@ -182,8 +209,17 @@ export function Workbench({
       <div className="wb-left">
         <div className="toolbar">
           <button className="primary" onClick={() => run(code)}>{running ? "Restart" : "Build and run"}</button>
-          <button onClick={stop} disabled={!running}>Stop</button>
-          <button onClick={() => setPaused(!paused)} disabled={!running}>{paused ? "Resume" : "Pause"}</button>
+          <button onClick={stop} disabled={!live}>Stop</button>
+          {dbgPaused ? (
+            <span className="dbg-buttons">
+              <button onClick={() => runner.resume()} title="Run until the next breakpoint">▶ Continue</button>
+              <button onClick={() => runner.stepOver()} title="Run this line, including any function it calls">Step over</button>
+              <button onClick={() => runner.stepInto()} title="Go inside the function this line calls">Step into</button>
+              <button onClick={() => runner.stepOut()} title="Finish this function and stop in the caller">Step out</button>
+            </span>
+          ) : (
+            <button onClick={() => { if (paused) setPaused(false); runner.pause(); }} disabled={!running} title="Stop at the next line and show the variables">Pause</button>
+          )}
           <label className="small">
             Speed{" "}
             <select value={speed} disabled={onBoard} onChange={(e) => setSpeed(Number(e.target.value))}>
@@ -195,7 +231,7 @@ export function Workbench({
           </label>
           {toolbarExtra}
           <span className={`status ${runner.state}`}>
-            {runner.state === "running" ? (paused ? "paused" : "running") : runner.state}
+            {runner.state === "paused" ? `paused at ${mapLine(runner.pausedAt)}` : runner.state === "running" && runner.fault ? "in fault handler" : runner.state}
             {" · "}
             {runner.mcu.now.toFixed(0)} ms
           </span>
@@ -235,6 +271,9 @@ export function Workbench({
             onCaret={onCaret}
             activeLine={running ? toInit(runner.currentLine) : undefined}
             errorLine={runner.state === "error" ? toInit(runner.errorLine) : undefined}
+            breakpoints={initBps}
+            onToggleBreak={(l) => toggleBreak(l)}
+            pausedLine={dbgPaused ? toInit(runner.pausedAt) : undefined}
           />
         ) : (
           <CodeEditor
@@ -244,6 +283,9 @@ export function Workbench({
             onCaret={onCaret}
             activeLine={running ? (prelude ? toApp(runner.currentLine) : runner.currentLine) : undefined}
             errorLine={runner.state === "error" ? (prelude ? toApp(runner.errorLine) : runner.errorLine) : undefined}
+            breakpoints={appBps}
+            onToggleBreak={(l) => toggleBreak(l + preludeLines)}
+            pausedLine={dbgPaused ? (prelude ? toApp(runner.pausedAt) : runner.pausedAt) : undefined}
           />
         )}
         {runner.state === "error" && (
@@ -265,14 +307,15 @@ export function Workbench({
         )}
         <BoardView runner={runner} onReset={() => run(code)} realBoard={onBoard || watching} knobChannels={watching ? codeAdcChannels(`${prelude ?? ""}\n${code}`) : undefined} />
         <div className="tabs">
-          {(["registers", "clocks", "analyzer", "terminal", "messages"] as Tab[]).map((t) => (
+          {(["registers", "debug", "clocks", "analyzer", "terminal", "messages"] as Tab[]).map((t) => (
             <button key={t} className={tab === t ? "tab active" : "tab"} onClick={() => setTab(t)}>
-              {t === "registers" ? "Registers" : t === "clocks" ? "Clocks" : t === "analyzer" ? "Logic analyser" : t === "terminal" ? "Serial terminal" : `Messages${noteCount ? ` (${noteCount})` : ""}`}
+              {t === "registers" ? "Registers" : t === "debug" ? `Debug${runner.fault ? " ⚠" : dbgPaused ? " ⏸" : ""}` : t === "clocks" ? "Clocks" : t === "analyzer" ? "Logic analyser" : t === "terminal" ? "Serial terminal" : `Messages${noteCount ? ` (${noteCount})` : ""}`}
             </button>
           ))}
         </div>
         <div className="tab-body">
           {tab === "registers" && <RegisterViewer runner={runner} />}
+          {tab === "debug" && <DebugPanel runner={runner} mapLine={mapLine} />}
           {tab === "clocks" && <ClockTree runner={runner} />}
           {tab === "analyzer" && <LogicAnalyzer runner={runner} />}
           {tab === "terminal" && <Terminal runner={runner} />}

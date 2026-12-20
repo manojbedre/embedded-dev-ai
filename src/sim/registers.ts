@@ -24,7 +24,7 @@ export interface RegisterDef {
 export interface PeripheralDef {
   name: string;
   base: number;
-  kind: "RCC" | "GPIO" | "SYSCFG" | "EXTI" | "NVIC" | "USART" | "TIM" | "ADC" | "I2C" | "SPI" | "PWR" | "FLASH" | "DMA" | "DMASTREAM";
+  kind: "RCC" | "GPIO" | "SYSCFG" | "EXTI" | "NVIC" | "USART" | "TIM" | "ADC" | "I2C" | "SPI" | "PWR" | "FLASH" | "DMA" | "DMASTREAM" | "SCB";
   /** Which RCC enable register and bit gate this peripheral's clock. */
   clock?: { reg: "AHB1ENR" | "APB1ENR" | "APB2ENR"; bit: number };
   registers: RegisterDef[];
@@ -361,6 +361,42 @@ export const PERIPHERALS: PeripheralDef[] = [
       { name: "ICER", offset: 0x80, reset: 0, access: "rw", count: 8, desc: "Interrupt clear-enable: write 1 to disable IRQ", fields: bitFields("CLRENA", 32, 1, (i) => `IRQ ${i} (+32 per index) disable`) },
     ],
   },
+  {
+    // System Control Block (ARMv7-M): CPU identity, configuration and the fault status registers.
+    name: "SCB", base: 0xe000ed00, kind: "SCB",
+    registers: [
+      { name: "CPUID", offset: 0x00, reset: 0x411fc270, access: "r", desc: "CPU identity: 0x411FC270 is an Arm Cortex-M7 r1p0", fields: [
+        { name: "IMPLEMENTER", hi: 31, lo: 24, desc: "0x41 = Arm" }, { name: "VARIANT", hi: 23, lo: 20, desc: "Major revision (r1)" },
+        { name: "PARTNO", hi: 15, lo: 4, desc: "0xC27 = Cortex-M7" }, { name: "REVISION", hi: 3, lo: 0, desc: "Minor revision (p0)" }] },
+      { name: "ICSR", offset: 0x04, reset: 0, access: "rw", desc: "Interrupt control and state: which exception is active and pending", fields: [
+        { name: "VECTACTIVE", hi: 8, lo: 0, desc: "Number of the exception running now (0 = thread mode, 3 = HardFault)" },
+        { name: "PENDSVSET", hi: 28, lo: 28, desc: "Write 1 to make PendSV pending (RTOS context switch)" }] },
+      { name: "VTOR", offset: 0x08, reset: 0x08000000, access: "rw", desc: "Vector table offset: where the CPU looks up handler addresses", fields: [{ name: "TBLOFF", hi: 31, lo: 7, desc: "Vector table address" }] },
+      { name: "AIRCR", offset: 0x0c, reset: 0xfa050000, access: "rw", desc: "Application interrupt and reset control. Write 0x05FA0004 to reset the chip", fields: [
+        { name: "VECTKEY", hi: 31, lo: 16, desc: "Must be 0x05FA on writes" }, { name: "PRIGROUP", hi: 10, lo: 8, desc: "Priority grouping" },
+        { name: "SYSRESETREQ", hi: 2, lo: 2, desc: "Request a system reset" }] },
+      { name: "SCR", offset: 0x10, reset: 0, access: "rw", desc: "System control: sleep behaviour", fields: [
+        { name: "SLEEPONEXIT", hi: 1, lo: 1, desc: "Sleep again after each interrupt returns" }, { name: "SLEEPDEEP", hi: 2, lo: 2, desc: "Use deep sleep (Stop mode)" }] },
+      { name: "CCR", offset: 0x14, reset: 0x00000200, access: "rw", desc: "Configuration and control: choose which mistakes trap as a UsageFault", fields: [
+        { name: "UNALIGN_TRP", hi: 3, lo: 3, desc: "1 = an unaligned word or halfword access causes a UsageFault" },
+        { name: "DIV_0_TRP", hi: 4, lo: 4, desc: "1 = integer divide by zero causes a UsageFault (0 = the result is silently 0)" },
+        { name: "STKALIGN", hi: 9, lo: 9, desc: "Stack aligned to 8 bytes on exception entry" },
+        { name: "DC", hi: 16, lo: 16, desc: "Data cache enable" }, { name: "IC", hi: 17, lo: 17, desc: "Instruction cache enable" }] },
+      { name: "SHCSR", offset: 0x24, reset: 0, access: "rw", desc: "System handler control: turn on the separate MemManage, BusFault and UsageFault handlers", fields: [
+        { name: "MEMFAULTENA", hi: 16, lo: 16, desc: "1 = MemManage faults go to MemManage_Handler instead of HardFault" },
+        { name: "BUSFAULTENA", hi: 17, lo: 17, desc: "1 = BusFaults go to BusFault_Handler instead of HardFault" },
+        { name: "USGFAULTENA", hi: 18, lo: 18, desc: "1 = UsageFaults go to UsageFault_Handler instead of HardFault" }] },
+      { name: "CFSR", offset: 0x28, reset: 0, access: "rc_w1", desc: "Configurable fault status: WHY the fault happened. Bits stay set until you write 1 to them", fields: [
+        { name: "MMFSR", hi: 7, lo: 0, desc: "MemManage fault status (IACCVIOL 0, DACCVIOL 1, MMARVALID 7)" },
+        { name: "BFSR", hi: 15, lo: 8, desc: "BusFault status (IBUSERR 8, PRECISERR 9, IMPRECISERR 10, STKERR 12, BFARVALID 15)" },
+        { name: "UFSR", hi: 31, lo: 16, desc: "UsageFault status (UNDEFINSTR 16, INVSTATE 17, UNALIGNED 24, DIVBYZERO 25)" }] },
+      { name: "HFSR", offset: 0x2c, reset: 0, access: "rc_w1", desc: "HardFault status: FORCED means a configurable fault was escalated to HardFault", fields: [
+        { name: "VECTTBL", hi: 1, lo: 1, desc: "Bus error while reading the vector table" },
+        { name: "FORCED", hi: 30, lo: 30, desc: "A MemManage, BusFault or UsageFault became a HardFault because its handler is off" }] },
+      { name: "MMFAR", offset: 0x34, reset: 0, access: "rw", desc: "MemManage fault address (valid when CFSR MMARVALID is 1)", fields: [{ name: "ADDRESS", hi: 31, lo: 0, desc: "Faulting address" }] },
+      { name: "BFAR", offset: 0x38, reset: 0, access: "rw", desc: "BusFault address (valid when CFSR BFARVALID is 1)", fields: [{ name: "ADDRESS", hi: 31, lo: 0, desc: "Faulting address" }] },
+    ],
+  },
   ...(["TIM2", "TIM3", "TIM4"] as const).map((name, i): PeripheralDef => ({
     name, base: 0x40000000 + i * 0x400, kind: "TIM",
     clock: { reg: "APB1ENR", bit: i },
@@ -626,6 +662,19 @@ export function extiIrqForLine(line: number): number {
 
 /** A few CMSIS bit-mask macros learners see in real code. */
 export const CMSIS_MACROS: Record<string, number> = {
+  SCB_CCR_UNALIGN_TRP_Msk: 1 << 3,
+  SCB_CCR_DIV_0_TRP_Msk: 1 << 4,
+  SCB_SHCSR_MEMFAULTENA_Msk: 1 << 16,
+  SCB_SHCSR_BUSFAULTENA_Msk: 1 << 17,
+  SCB_SHCSR_USGFAULTENA_Msk: 1 << 18,
+  SCB_CFSR_PRECISERR_Msk: 1 << 9,
+  SCB_CFSR_IMPRECISERR_Msk: 1 << 10,
+  SCB_CFSR_STKERR_Msk: 1 << 12,
+  SCB_CFSR_BFARVALID_Msk: 1 << 15,
+  SCB_CFSR_UNDEFINSTR_Msk: 1 << 16,
+  SCB_CFSR_UNALIGNED_Msk: 1 << 24,
+  SCB_CFSR_DIVBYZERO_Msk: 1 << 25,
+  SCB_HFSR_FORCED_Msk: 1 << 30,
   ...Object.fromEntries(ports.map((p, i) => [`RCC_AHB1ENR_GPIO${p}EN`, 1 << i])),
   RCC_APB1ENR_USART3EN: 1 << 18,
   RCC_APB1ENR_PWREN: 1 << 28,
