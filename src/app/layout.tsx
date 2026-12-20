@@ -19,6 +19,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <Link href="/learn/">Beginner</Link>
             <Link href="/advanced/">Advanced</Link>
             <Link href="/pro/">Pro</Link>
+            <Link href="/rtos/">RTOS</Link>
             <Link href="/linux/">Linux</Link>
             <Link href="/playground/">Playground</Link>
             <Link href="/board/">Real board</Link>

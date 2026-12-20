@@ -1,21 +1,24 @@
 "use client";
 import Link from "next/link";
 import { LESSONS } from "@/content/lessons";
+import { RTOS_LESSONS } from "@/content/rtosLessons";
 import { useProgress } from "@/lib/progress";
 
-export function LessonList() {
+export function LessonList({ track = "beginner" }: { track?: "beginner" | "rtos" }) {
+  const lessons = track === "rtos" ? RTOS_LESSONS : LESSONS;
+  const base = track === "rtos" ? "/rtos/" : "/learn/";
   const progress = useProgress();
-  const done = LESSONS.filter((l) => progress[l.slug]?.done).length;
+  const done = lessons.filter((l) => progress[l.slug]?.done).length;
   return (
     <>
-      <div className="progress-bar"><div style={{ width: `${(done / LESSONS.length) * 100}%` }} /></div>
-      <p className="small muted">{done} of {LESSONS.length} lessons complete. Progress is saved in this browser.</p>
+      <div className="progress-bar"><div style={{ width: `${(done / lessons.length) * 100}%` }} /></div>
+      <p className="small muted">{done} of {lessons.length} lessons complete. Progress is saved in this browser.</p>
       <ol className="lesson-list">
-        {LESSONS.map((l) => {
+        {lessons.map((l) => {
           const p = progress[l.slug];
           return (
             <li key={l.slug} className={p?.done ? "done" : ""}>
-              <Link href={`/learn/${l.slug}/`}>
+              <Link href={`${base}${l.slug}/`}>
                 <div className="ll-top">
                   <span className="badge">{l.track}</span>
                   <span className="small muted">{l.minutes} min</span>

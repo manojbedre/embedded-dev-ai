@@ -24,6 +24,10 @@ export function FlashBar({ source, name, mapLine, runLabel }: {
 
   const build = () => {
     try {
+      if (/\b(xTaskCreate|vTaskStartScheduler)\s*\(/.test(source())) {
+        setMsg({ kind: "err", text: "FreeRTOS programs run in the simulator here. To run one on your board, create an STM32CubeIDE project for the NUCLEO-F767ZI, turn on FREERTOS (CMSIS_V2) in the .ioc file, and paste your tasks in; the \"FreeRTOS vs CubeIDE\" tab shows the matching names." });
+        return null;
+      }
       const img = compileForFlash(source());
       monitorRef = img.monitor;
       return img.bin;

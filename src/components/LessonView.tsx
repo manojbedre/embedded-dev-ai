@@ -10,14 +10,19 @@ import { TheoryView } from "./TheoryView";
 import { StmExamplesView } from "./StmExamplesView";
 import { STM_EXTRAS } from "@/content/stmExamples";
 import { THEORY } from "@/content/theory";
+import { RTOS_EXTRAS, RTOS_LESSONS, RTOS_THEORY } from "@/content/rtosLessons";
+import { RtosPanel } from "./RtosPanel";
 
 type View = "theory" | "examples" | "learn" | "compare" | "practice";
 
 export function LessonView({ slug }: { slug: string }) {
-  const lesson = LESSONS.find((l) => l.slug === slug)!;
-  const idx = LESSONS.indexOf(lesson);
-  const theory = THEORY[slug];
-  const extras = STM_EXTRAS[slug];
+  const isRtos = RTOS_LESSONS.some((l) => l.slug === slug);
+  const list = isRtos ? RTOS_LESSONS : LESSONS;
+  const base = isRtos ? "/rtos/" : "/learn/";
+  const lesson = list.find((l) => l.slug === slug)!;
+  const idx = list.indexOf(lesson);
+  const theory = isRtos ? RTOS_THEORY[slug] : THEORY[slug];
+  const extras = isRtos ? RTOS_EXTRAS[slug] : STM_EXTRAS[slug];
   const [view, setView] = useState<View>(theory ? "theory" : "learn");
   const [code, setCodeState] = useState(lesson.starter);
   const [passed, setPassed] = useState<Set<string>>(new Set());
@@ -67,7 +72,7 @@ export function LessonView({ slug }: { slug: string }) {
     ...(theory ? [{ id: "theory" as View, label: "Understand it" }] : []),
     ...(extras ? [{ id: "examples" as View, label: "Worked examples" }] : []),
     { id: "learn", label: "Quick steps" },
-    { id: "compare", label: "HAL vs registers" },
+    { id: "compare", label: isRtos ? "FreeRTOS vs CubeIDE" : "HAL vs registers" },
     { id: "practice", label: "Try it on the board" },
   ];
 
@@ -75,7 +80,7 @@ export function LessonView({ slug }: { slug: string }) {
     <div className="lesson">
       <div className="lesson-head">
         <div className="crumbs small muted">
-          <Link href="/learn/">Learn</Link> / {lesson.level} / {lesson.track}
+          <Link href={base}>{isRtos ? "FreeRTOS" : "Learn"}</Link> / {lesson.level} / {lesson.track}
         </div>
         <h1>{lesson.title}</h1>
         <p className="lead">{lesson.goal}</p>
@@ -99,7 +104,7 @@ export function LessonView({ slug }: { slug: string }) {
         </>
       )}
       {view === "learn" && <Steps lesson={lesson} onPractice={() => setView("practice")} />}
-      {view === "compare" && <Compare lesson={lesson} />}
+      {view === "compare" && <Compare lesson={lesson} rtos={isRtos} />}
       {view === "practice" && (
         <Workbench
           flashName={lesson.slug}
@@ -111,7 +116,7 @@ export function LessonView({ slug }: { slug: string }) {
             <>
               <button onClick={() => setHelp(help === "hint" ? null : "hint")}>Hint</button>
               <button onClick={() => setHelp(help === "compare" ? null : "compare")}>Compare with solution</button>
-              <button onClick={() => replaceCode(lesson.hal, "HAL version")}>Load HAL version</button>
+              {!isRtos && <button onClick={() => replaceCode(lesson.hal, "HAL version")}>Load HAL version</button>}
               <button onClick={() => replaceCode(lesson.starter, "starter code")}>Start over</button>
               {saved !== null && (
                 <button onClick={() => { setCode(saved); setSaved(null); }}>Restore my code</button>
@@ -120,6 +125,7 @@ export function LessonView({ slug }: { slug: string }) {
           }
           side={
             <>
+              {isRtos && <RtosPanel runner={() => runnerRef.current} />}
               <HelpPanel
                 lesson={lesson}
                 code={code}
@@ -142,8 +148,8 @@ export function LessonView({ slug }: { slug: string }) {
       )}
 
       <div className="lesson-nav">
-        {idx > 0 ? <Link href={`/learn/${LESSONS[idx - 1].slug}/`}>← {LESSONS[idx - 1].title}</Link> : <span />}
-        {idx < LESSONS.length - 1 && <Link href={`/learn/${LESSONS[idx + 1].slug}/`}>{LESSONS[idx + 1].title} →</Link>}
+        {idx > 0 ? <Link href={`${base}${list[idx - 1].slug}/`}>← {list[idx - 1].title}</Link> : <span />}
+        {idx < list.length - 1 && <Link href={`${base}${list[idx + 1].slug}/`}>{list[idx + 1].title} →</Link>}
       </div>
     </div>
   );
@@ -174,12 +180,14 @@ function Steps({ lesson, onPractice }: { lesson: Lesson; onPractice: () => void 
   );
 }
 
-function Compare({ lesson }: { lesson: Lesson }) {
+function Compare({ lesson, rtos }: { lesson: Lesson; rtos?: boolean }) {
   return (
     <div className="compare">
-      <p className="muted">Each HAL call is a few register writes. Load the HAL version in “Try it” and open the Registers tab to watch them happen.</p>
+      <p className="muted">{rtos
+        ? "STM32CubeIDE wraps FreeRTOS in CMSIS-RTOS v2 (the osXxx functions). Same kernel underneath: here is how the names map, so you can use either on your board."
+        : "Each HAL call is a few register writes. Load the HAL version in “Try it” and open the Registers tab to watch them happen."}</p>
       <table className="map">
-        <thead><tr><th>HAL</th><th>What it does to the registers</th></tr></thead>
+        <thead><tr><th>{rtos ? "CMSIS-RTOS v2 (CubeIDE)" : "HAL"}</th><th>{rtos ? "FreeRTOS" : "What it does to the registers"}</th></tr></thead>
         <tbody>
           {lesson.mapping.map((m, i) => (
             <tr key={i}><td><pre className="mono">{m.hal}</pre></td><td><pre className="mono">{m.registers}</pre></td></tr>
@@ -188,11 +196,11 @@ function Compare({ lesson }: { lesson: Lesson }) {
       </table>
       <div className="side-by-side">
         <div>
-          <h3>HAL version</h3>
+          <h3>{rtos ? "CubeIDE (CMSIS-RTOS v2) version" : "HAL version"}</h3>
           <CodeEditor value={lesson.hal} readOnly />
         </div>
         <div>
-          <h3>Register version</h3>
+          <h3>{rtos ? "FreeRTOS version" : "Register version"}</h3>
           <CodeEditor value={lesson.solution} readOnly />
         </div>
       </div>

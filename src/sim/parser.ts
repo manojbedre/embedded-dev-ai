@@ -162,6 +162,8 @@ const TYPE_WORDS = new Set([
   "GPIO_InitTypeDef", "UART_HandleTypeDef", "GPIO_TypeDef", "USART_TypeDef", "HAL_StatusTypeDef", "GPIO_PinState",
   "TIM_HandleTypeDef", "TIM_OC_InitTypeDef", "TIM_TypeDef", "ADC_HandleTypeDef", "ADC_ChannelConfTypeDef", "ADC_TypeDef",
   "I2C_HandleTypeDef", "I2C_TypeDef", "SPI_HandleTypeDef", "SPI_TypeDef",
+  // FreeRTOS
+  "TaskHandle_t", "QueueHandle_t", "SemaphoreHandle_t", "BaseType_t", "UBaseType_t", "TickType_t", "TimerHandle_t",
 ]);
 
 export class Parser {
@@ -432,7 +434,17 @@ export class Parser {
       }
     }
     if (t.kind === "id" && t.value === "sizeof") {
-      throw new CompileError(t.line, "sizeof is not supported yet. Use strlen() for strings.");
+      // sizeof(type) becomes a number; sizeof(variable) is worked out when it runs.
+      this.next();
+      if (this.is("(") && this.isTypeStart(1)) {
+        this.next();
+        this.skipType();
+        const size = this.lastType.ptr ? 4 : this.lastType.width;
+        this.eat(")");
+        return { k: "num", v: size, line: t.line };
+      }
+      const e = this.unary();
+      return { k: "call", name: "__sizeof", args: [e], line: t.line };
     }
     return this.postfix();
   }

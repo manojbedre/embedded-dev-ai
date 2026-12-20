@@ -522,3 +522,14 @@ button.danger { background: var(--err); color: #fff; border-color: var(--err); }
 .tu-lost { fill: #f87171; font-size: 16px; font-weight: 700; }
 .tu-result { margin-top: 6px; }
 .lx-on-board { margin-right: 6px; background: #164e63; color: #cffafe; }
+
+/* FreeRTOS live panel */
+.rtos-panel { border: 1px solid var(--line, #1e293b); border-radius: 8px; padding: 10px; margin-bottom: 12px; }
+.rtos-panel h3 { margin: 0 0 6px; }
+.rtos-tasks { width: 100%; border-collapse: collapse; }
+.rtos-tasks th, .rtos-tasks td { text-align: left; padding: 2px 4px; }
+.rtos-dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; }
+.rtos-running { color: #34d399; }
+.rtos-blocked { color: #94a3b8; }
+.rtos-suspended, .rtos-deleted { color: #f87171; }
+.rtos-timeline { width: 100%; margin-top: 4px; }
