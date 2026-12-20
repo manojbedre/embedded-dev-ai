@@ -3,6 +3,8 @@
 
 import { LinuxSystem, modeString, type FileNode, type Proc } from "./system";
 import { decodeElf, describeElf, DEV_COMMANDS, runProgram } from "./devtools";
+import { KMOD_COMMANDS, KMOD_HELP } from "./kmod";
+import { describeDtb, isDtb } from "./dt";
 import { NET_COMMANDS, NET_HELP } from "./netcmds";
 import { GIT_COMMANDS } from "./git";
 import { arith, Flow, Incomplete, parse, ScriptSyntaxError, testCmd, type Node } from "./script";
@@ -270,7 +272,7 @@ export class Shell {
 
   constructor(sys = new LinuxSystem()) {
     this.sys = sys;
-    this.commands = { ...COMMANDS, ...DEV_COMMANDS, ...NET_COMMANDS, ...GIT_COMMANDS };
+    this.commands = { ...COMMANDS, ...DEV_COMMANDS, ...NET_COMMANDS, ...GIT_COMMANDS, ...KMOD_COMMANDS };
   }
 
   private boardShell: Shell | null = null;
@@ -811,11 +813,12 @@ const MAN: Record<string, string> = {
   grep: "find lines that match (-i ignore case, -n line numbers, -c count, -v not matching, -r a whole folder)", tee: "copy input to a file and the screen (echo 1 | sudo tee FILE)", chmod: "change permissions (chmod +x file, chmod 644 file)",
   whoami: "your user name", sudo: "run one command as root", ps: "list processes (ps aux)", kill: "send a signal to a process (kill -l lists them)", uname: "kernel and machine (-a)",
   top: "busiest processes (one snapshot)", pstree: "processes as a family tree", trap: "run a command when a signal arrives (in scripts)", seq: "count: seq 1 5", test: "check files, text and numbers ([ ] is the same)", nice: "start a command with lower priority", renice: "change a running process's nice value", chrt: "show or set real-time scheduling",
-  free: "memory use (-h)", df: "disk space (-h)", dmesg: "kernel messages", history: "commands you ran", clear: "clear the screen", man: "a short manual",
+  free: "memory use (-h)", df: "disk space (-h)", dmesg: "kernel messages (-t without times, sudo dmesg -C clears)", history: "commands you ran", clear: "clear the screen", man: "a short manual",
   find: "search for files (find . -name '*.txt')", sort: "sort lines", uniq: "drop repeated lines", which: "where a command lives", env: "environment variables",
   export: "set an environment variable", sleep: "wait N seconds", date: "the date and time", uptime: "how long the system has run", hostname: "the machine name",
   id: "your user and groups", file: "what kind of file it is", tree: "show folders as a tree", nano: "edit a file in a simple editor (Ctrl+S saves)",
   ...NET_HELP,
+  ...KMOD_HELP,
 };
 
 const COMMANDS: Record<string, Cmd> = {
@@ -855,11 +858,11 @@ const COMMANDS: Record<string, Cmd> = {
       if (f.has("l")) {
         if (asDir) io.out(`total ${items.length * 4}\n`);
         for (const c of items) {
-          const size = c.read ? 4096 : c.kind === "dir" ? 4096 : c.content.length;
+          const size = c.dev ?? (c.read ? 4096 : c.kind === "dir" ? 4096 : c.content.length);
           io.out(`${modeString(c)} 1 ${c.owner.padEnd(7)} ${(c.owner === "learner" ? "learner" : c.name.startsWith("gpio") ? "gpio" : "root").padEnd(7)} ${String(size).padStart(5)} ${fmtDate(c.mtime)} ${show(c)}${c.kind === "dir" ? "/" : ""}${c.link ? ` -> ${c.link}` : ""}\n`);
         }
       } else if (items.length && io.piped) io.out(items.map((c) => show(c) + "\n").join(""));
-      else if (items.length) io.out(items.map((c) => show(c) + (c.kind === "dir" ? "/" : (c.mode & 0o111) ? "*" : "")).join("  ") + "\n");
+      else if (items.length) io.out(items.map((c) => show(c) + (c.link ? "@" : c.kind === "dir" ? "/" : (c.mode & 0o111) ? "*" : "")).join("  ") + "\n");
     }
     return st;
   },
@@ -1379,7 +1382,12 @@ const COMMANDS: Record<string, Cmd> = {
     io.out(h ? "Filesystem      Size  Used Avail Use% Mounted on\n/dev/root        15G  2.6G   12G  19% /\n/dev/mmcblk0p1  510M   62M  449M  13% /boot\ntmpfs           463M     0  463M   0% /tmp\n" : "Filesystem     1K-blocks    Used Available Use% Mounted on\n/dev/root       15282688 2711324  11921872  19% /\n/dev/mmcblk0p1    522224   63216    459008  13% /boot\n");
     return 0;
   },
-  dmesg: (_a, _i, io, sh) => { io.out(sh.sys.dmesg.join("\n") + "\n"); return 0; },
+  dmesg: (a, _i, io, sh) => {
+    if (a.includes("-C") || a.includes("--clear")) { if (!sh.sys.isRoot()) { io.err("dmesg: klogctl failed: Operation not permitted\n"); return 1; } sh.sys.dmesg.length = 0; return 0; }
+    const t = a.includes("-t") || a.includes("--notime");
+    if (sh.sys.dmesg.length) io.out(sh.sys.dmesg.map((l) => (t ? l.replace(/^\[[^\]]*\] /, "") : l)).join("\n") + "\n");
+    return 0;
+  },
   history: (_a, _i, io, sh) => { sh.sys.history.forEach((h, i) => io.out(`${String(i + 1).padStart(5)}  ${h}\n`)); return 0; },
   clear: (_a, _i, io) => { io.out("\u001bc"); return 0; },
   which: (args, _i, io, sh) => { let st = 0; for (const a of args) { if (sh.commands[a]) io.out(`/usr/bin/${a}\n`); else st = 1; } return st; },
@@ -1397,7 +1405,7 @@ const COMMANDS: Record<string, Cmd> = {
     for (const p of args) {
       const n = sh.sys.find(sh.sys.resolve(p));
       if (!n) { io.err(`${p}: cannot open (No such file or directory)\n`); return 1; }
-      const kind = n.kind === "file" && n.content.startsWith("\u007fELF") ? describeElf(n.content) : n.kind === "dir" ? "directory" : n.kind === "dev" ? "character special (device)" : n.content.startsWith("#!") ? "POSIX shell script, ASCII text executable" : n.content ? "ASCII text" : n.read ? "a kernel file (made up when you read it)" : "empty";
+      const kind = n.kind === "file" && isDtb(n.content) ? describeDtb(n.content) : n.kind === "file" && n.content.startsWith("\u007fELF") ? describeElf(n.content) : n.kind === "dir" ? "directory" : n.kind === "dev" ? "character special (device)" : n.content.startsWith("#!") ? "POSIX shell script, ASCII text executable" : n.content ? "ASCII text" : n.read ? "a kernel file (made up when you read it)" : "empty";
       io.out(`${p}: ${kind}\n`);
     }
     return 0;

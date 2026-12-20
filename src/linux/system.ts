@@ -4,6 +4,7 @@
 // so every lesson can check what the learner did.
 
 import { Net } from "./net";
+import { initKernel } from "./kmod";
 import { TCP_CLIENT_C, TCP_SERVER_C, UDP_CLIENT_C, UDP_SERVER_C } from "./netsrc";
 
 export interface FileNode {
@@ -18,6 +19,8 @@ export interface FileNode {
   read?: () => string;
   /** For files under /sys: react when written. */
   write?: (text: string) => string | null; // returns an error message, or null
+  /** A device file's major, minor numbers (shown by ls -l in place of the size). */
+  dev?: string;
   /** A symbolic link: where it points (shown by ls -l). */
   link?: string;
 }
@@ -122,6 +125,8 @@ export class LinuxSystem {
   startedAt = Date.now();
   /** GPIO lines exported through /sys/class/gpio, with direction and value. */
   gpio = new Map<number, { direction: "in" | "out"; value: 0 | 1 }>();
+  /** GPIO lines a kernel driver has taken: user space can't export them. */
+  gpioClaimed = new Set<number>();
   /** The simulated button on GPIO 27 (pressed = 0, it has a pull-up). */
   buttonPressed = false;
   /** Set once the learner read GPIO 27 while the button was held. */
@@ -165,6 +170,7 @@ export class LinuxSystem {
       this.mkdirs("/sys/class/thermal/thermal_zone0", 0o755, "root");
       this.dyn("/sys/class/thermal/thermal_zone0/temp", () => `${46250 + 250 * (this.tempReads++ % 5)}\n`);
       this.writeNew("/sys/class/thermal/thermal_zone0/type", "cpu-thermal\n", 0o444, "root");
+      initKernel(this);
     }
   }
 
@@ -323,7 +329,7 @@ export class LinuxSystem {
     if (!Number.isInteger(n) || n < 0 || n > 53) return "write error: Invalid argument";
     const base = `/sys/class/gpio/gpio${n}`;
     if (on) {
-      if (this.gpio.has(n)) return "write error: Device or resource busy";
+      if (this.gpio.has(n) || this.gpioClaimed.has(n)) return "write error: Device or resource busy";
       this.gpio.set(n, { direction: "in", value: 0 });
       this.mkdirs(base, 0o755, "root");
       this.dyn(`${base}/direction`, () => `${this.gpio.get(n)?.direction ?? "in"}\n`, (t) => {

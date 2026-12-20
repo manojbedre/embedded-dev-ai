@@ -7,6 +7,7 @@
 import type { FileNode, LinuxSystem } from "./system";
 import type { IO, Shell } from "./shell";
 import { parse } from "./script";
+import { describeKo, isKo, kbuild } from "./kmod";
 
 type Cmd = (args: string[], stdin: string, io: IO, sh: Shell) => Promise<number> | number;
 
@@ -64,6 +65,7 @@ export const isElf = (n: FileNode | null) => !!n && n.kind === "file" && n.conte
 
 /** What `file` says about a program. */
 export function describeElf(content: string): string {
+  if (isKo(content)) return describeKo(content);
   const e = decodeElf(content) ?? { arch: "aarch64" as const, static: false, libs: [], out: [] };
   const arm = e.arch === "aarch64";
   const link = e.static ? "statically linked" : `dynamically linked, interpreter ${arm ? "/lib/ld-linux-aarch64.so.1" : "/lib64/ld-linux-x86-64.so.2"}`;
@@ -358,6 +360,8 @@ interface Rule { target: string; deps: string[]; recipe: { text: string; line: n
 
 const make: Cmd = async (args, _i, io, sh) => {
   const s = sh.sys;
+  const kb = await kbuild(args, io, sh);
+  if (kb !== null) return kb;
   const vars = new Map<string, string>();
   const cli = new Map<string, string>();
   const goals: string[] = [];
@@ -376,13 +380,14 @@ const make: Cmd = async (args, _i, io, sh) => {
     if (raw.startsWith("\t")) { if (cur) cur.recipe.push({ text: raw.slice(1), line: idx + 1 }); return; }
     const t = raw.replace(/#.*$/, "").trimEnd();
     if (!t.trim()) return;
-    const v = /^(\w+)\s*(\?=|:=|=)\s*(.*)$/.exec(t);
-    if (v) { if (v[2] !== "?=" || !vars.has(v[1])) vars.set(v[1], v[3]); cur = null; return; }
+    const v = /^([\w-]+)\s*(\?=|:=|\+=|=)\s*(.*)$/.exec(t);
+    if (v) { if (v[2] === "+=") vars.set(v[1], ((vars.get(v[1]) ?? "") + " " + v[3]).trim()); else if (v[2] !== "?=" || !vars.has(v[1])) vars.set(v[1], v[3]); cur = null; return; }
     const r = /^([^:=]+):(?!=)\s*(.*)$/.exec(t);
     if (r) { for (const tg of r[1].trim().split(/\s+/)) { cur = { target: tg, deps: r[2].trim().split(/\s+/).filter(Boolean), recipe: [] }; rules.set(tg, cur); if (!first && !tg.startsWith(".")) first = tg; } }
   });
   for (const [k, v] of cli) vars.set(k, v);
-  const expand = (x: string, depth = 0): string => depth > 10 ? x : x.replace(/\$\((\w+)\)/g, (_m, k) => expand(vars.get(k) ?? s.env[k] ?? "", depth + 1));
+  const shellOut = (c: string) => (c.trim() === "uname -r" ? (s.machine === "pc" ? "6.12.0-generic" : "6.12.0-embedded") : c.trim() === "pwd" ? s.cwd : "");
+  const expand = (x: string, depth = 0): string => depth > 10 ? x : x.replace(/\$\(shell ([^)]*)\)/g, (_m, c) => shellOut(c)).replace(/\$\(([\w-]+)\)/g, (_m, k) => expand(k === "PWD" || k === "CURDIR" ? s.cwd : vars.get(k) ?? s.env[k] ?? "", depth + 1));
   const mtime = (p: string) => s.find(s.resolve(p))?.mtime.getTime();
   let did = false;
   const build = async (tg: string, parent?: string): Promise<number> => {

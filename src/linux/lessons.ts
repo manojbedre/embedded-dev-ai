@@ -3,6 +3,7 @@
 
 import type { Shell } from "./shell";
 import { committed, repoAt } from "./git";
+import { DRIVER_LESSONS } from "./driverLessons";
 
 export interface LinuxTask {
   /** What to do, in plain words. */
@@ -51,7 +52,7 @@ export interface LinuxConcept {
 export interface LinuxLesson {
   slug: string;
   /** Which part of the Linux track this lesson belongs to. */
-  track?: "Basic Linux" | "Shell scripting" | "How Linux works" | "Programming the board" | "Networking" | "Professional workflow";
+  track?: "Basic Linux" | "Shell scripting" | "How Linux works" | "Programming the board" | "Networking" | "Professional workflow" | "Kernel and drivers";
   /** "pc": the terminal is the developer PC, which reaches the board over the network. */
   machine?: "pc";
   /** Show a second terminal, logged in to the board, under the PC's (networking lessons). */
@@ -176,7 +177,7 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       {
         title: "How a Linux board starts",
         examples: [
-          {"title": "The boot partition", "cmd": "ls /boot", "out": "board.dtb  config.txt  Image  u-boot.bin", "note": "u-boot.bin is the bootloader, Image is the kernel, board.dtb is the device tree."},
+          {"title": "The boot partition", "cmd": "ls /boot", "out": "board.dtb  config.txt  Image  overlays/  u-boot.bin", "note": "u-boot.bin is the bootloader, Image is the kernel, board.dtb is the device tree. overlays/ holds small additions to the device tree (lesson 24)."},
           {"title": "How the kernel is started", "cmd": "cat /boot/config.txt", "out": "# Board firmware settings\nenable_uart=1\ndtparam=i2c_arm=on", "note": "The bootloader reads this to know which kernel and device tree to load, and what to pass to the kernel."},
         ],
         layer: "boot",
@@ -184,7 +185,7 @@ export const LINUX_LESSONS: LinuxLesson[] = [
           "1) Power on: a tiny program in the chip's ROM runs and finds the boot device (SD card, eMMC or flash).  2) The bootloader (U-Boot) starts, sets up the RAM and loads two files into memory: the kernel (Image) and the device tree (.dtb).  3) The kernel starts, reads the device tree to learn what hardware exists, and loads the right drivers. You see this in dmesg.  4) The kernel mounts the root file system and starts the first user-space program, init (usually systemd), with PID 1.  5) init starts services (network, SSH, your app) and finally a login prompt. Then you get a shell.",
           "Compare that with the STM32: there, reset jumps straight to your Reset_Handler and main(). On Linux there are several stages first, which is why it takes seconds instead of milliseconds.",
         ],
-        example: { cmd: "ls /boot", out: "board.dtb  config.txt  Image  u-boot.bin", note: "The bootloader, the kernel and the device tree, sitting on the boot partition." },
+        example: { cmd: "ls /boot", out: "board.dtb  config.txt  Image  overlays/  u-boot.bin", note: "The bootloader, the kernel and the device tree, sitting on the boot partition." },
       },
     ],
     tasks: [
@@ -261,7 +262,7 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       {
         title: "Hidden files",
         examples: [
-          {"title": "ls hides dot files", "cmd": "ls\nls -a", "out": "net/  notes.txt  projects/\n.bashrc  net/  notes.txt  projects/", "note": "Same folder, two answers. .bashrc was there all along."},
+          {"title": "ls hides dot files", "cmd": "ls\nls -a", "out": "drivers/  net/  notes.txt  projects/\n.bashrc  drivers/  net/  notes.txt  projects/", "note": "Same folder, two answers. .bashrc was there all along."},
           {"title": "Read a hidden settings file", "cmd": "cat .bashrc", "out": "# ~/.bashrc: runs when you open a shell\nexport EDITOR=nano\nalias ll='ls -l'", "note": "bash runs this file every time you log in. People put their shortcuts and settings here."},
           {"title": "Find every file below a folder", "cmd": "find projects", "out": "projects\nprojects/blink.sh\nprojects/sensor.log", "note": "find lists every file and folder under a path, hidden ones too."},
         ],
@@ -2850,6 +2851,7 @@ export const LINUX_LESSONS: LinuxLesson[] = [
       { q: "What is a git commit, technically?", a: "A snapshot of the whole project tree, identified by a hash of its contents, plus the author, the date, the message and a pointer to its parent commit(s). A branch is just a movable name pointing at a commit." },
     ],
   },
+  ...DRIVER_LESSONS,
 ];
 
 export const linuxLessonBySlug = (slug: string) => LINUX_LESSONS.find((l) => l.slug === slug);

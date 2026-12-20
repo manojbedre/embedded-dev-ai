@@ -1,0 +1,484 @@
+// Linux track, "Kernel and drivers": the device tree, kernel modules, and a real GPIO driver.
+
+import type { LinuxLesson } from "./lessons";
+import type { Shell } from "./shell";
+import { EDA_LED_C, kernelState } from "./kmod";
+
+const ran = (sh: Shell, re: RegExp, any = false) => sh.log.some((e) => re.test(e.line.trim()) && (any || e.status === 0));
+const did = (sh: Shell, ev: string) => sh.events.has(ev);
+const exists = (sh: Shell, path: string) => !!sh.sys.find(path);
+
+const TOGGLE_WRITE = `static ssize_t eda_led_write(struct file *file, const char __user *buf,
+                             size_t count, loff_t *ppos)
+{
+    char c;
+
+    if (copy_from_user(&c, buf, 1))
+        return -EFAULT;
+
+    if (c == 't')
+        led_state = !led_state;          /* echo t: toggle */
+    else if (c == '0' || c == '1')
+        led_state = c - '0';
+    else
+        return -EINVAL;
+
+    gpiod_set_value(led, led_state);
+    pr_info("LED %s\\n", led_state ? "on" : "off");
+    return count;
+}`;
+
+/** The whole driver with the toggle feature, for the task's Copy button. */
+const TOGGLE_DRIVER = (() => {
+  const a = EDA_LED_C.indexOf("static ssize_t eda_led_write");
+  const b = EDA_LED_C.indexOf("/* cat /dev/eda_led");
+  return EDA_LED_C.slice(0, a) + TOGGLE_WRITE + "\n\n" + EDA_LED_C.slice(b);
+})();
+
+export const DRIVER_LESSONS: LinuxLesson[] = [
+  // ------------------------------------------------------------------ 24
+  {
+    slug: "device-tree",
+    track: "Kernel and drivers",
+    title: "24. The device tree: how Linux learns about the hardware",
+    goal: "Read the board's device tree from /proc/device-tree, understand nodes, properties and compatible strings, and change the hardware description at run time with an overlay.",
+    why: "On ARM boards the kernel can't discover most hardware by itself. The device tree is the file that tells it what is there, at which address, and which driver to use. Every embedded Linux job touches it: adding a sensor, enabling a UART, porting to a new board. Interviewers ask about it almost every time.",
+    terms: [
+      { term: "Device tree (DT)", meaning: "A description of the board's hardware for the kernel: which chips are on it, at which addresses, on which pins." },
+      { term: ".dts / .dtsi", meaning: "Device tree source, a text file you edit. .dtsi files are shared parts (for one SoC) that board .dts files include." },
+      { term: ".dtb / .dtbo", meaning: "The compiled binary (device tree blob) the bootloader hands to the kernel. A .dtbo is a compiled overlay." },
+      { term: "dtc", meaning: "The device tree compiler: turns .dts into .dtb, and back." },
+      { term: "Node", meaning: "One piece of hardware, written name@address { ... };  For example serial@fe201000 is the UART at address 0xfe201000." },
+      { term: "Property", meaning: "A setting inside a node: name = value;  Values are strings (\"okay\"), numbers in <angle brackets>, or nothing (a true/false flag)." },
+      { term: "compatible", meaning: "The property that says what the hardware is, like \"arm,pl011\". The kernel uses it to pick the driver." },
+      { term: "reg", meaning: "Where the device's registers are: <address size>." },
+      { term: "status", meaning: "\"okay\" means use this device; \"disabled\" means the kernel ignores it." },
+      { term: "Label and phandle", meaning: "A label (gpio:) names a node so others can point to it with &gpio. In the compiled tree that pointer becomes a number, the phandle." },
+      { term: "Overlay", meaning: "A small .dtbo that changes the tree: adds a node, or switches one on or off, without rebuilding the whole board file." },
+      { term: "Platform device", meaning: "A device the kernel created from a device tree node. It waits for a driver with a matching compatible." },
+    ],
+    concepts: [
+      {
+        title: "Why ARM boards need a device tree",
+        layer: "boot",
+        body: [
+          "A PC can ask its hardware what's there: PCI and USB devices announce themselves, and the BIOS/UEFI hands over tables (ACPI) describing the rest. A system-on-chip can't. The UART, I2C and GPIO controllers sit at fixed addresses inside the chip, and nothing on the bus says \"I'm a UART at 0xfe201000\". Someone has to write it down.",
+          "Before 2011, that was C code in the kernel: one \"board file\" per board, so every new board meant a new kernel. Now the description lives in a separate device tree. One kernel image runs on many boards, and each board ships its own .dtb.",
+          "At boot, the bootloader (U-Boot here) loads the kernel (Image) and the board's board.dtb into RAM and passes the tree's address to the kernel. The kernel reads it, creates a device for each node, and loads the drivers whose compatible strings match. You can read the tree the kernel got in /proc/device-tree: one folder per node, one file per property.",
+        ],
+        examples: [
+          { title: "What board is this?", cmd: "cat /proc/device-tree/model; echo", out: "Embedded Lab board (simulated)", note: "The model property of the root node. (The ; echo just adds the newline the file doesn't end with.)" },
+          { title: "One folder per node", cmd: "ls /proc/device-tree\nls /proc/device-tree/soc", out: "__symbols__/  #address-cells  #size-cells  chosen/  compatible  cpus/  memory@0/  model  name  soc/\n#address-cells  #size-cells  compatible  gpio@fe200000/  i2c@fe804000/  name  ranges  serial@fe201000/  serial@fe215040/  spi@fe204000/", note: "soc is the chip's internal bus. Its children are the controllers inside the SoC, named by their register address. __symbols__ lists the labels, so overlays can find nodes by name." },
+          { title: "It is on the boot partition", cmd: "ls /boot", out: "board.dtb  config.txt  Image  overlays/  u-boot.bin", note: "board.dtb is the compiled tree the bootloader loads with the kernel (Image). overlays/ holds small changes to it." },
+        ],
+      },
+      {
+        title: "Reading device tree source",
+        body: [
+          "dtc can print the live tree as source. Read it top-down: / is the root. Each name { ... }; is a node; each name = value; inside is a property.",
+          "Values come in three kinds: strings in quotes, 32-bit numbers in <angle brackets> (dtc prints them in hex, 0x01), and properties with no value at all, which are flags that are simply present (gpio-controller;). reg = <0xfe200000 0xb4> means: registers start at 0xfe200000 and are 0xb4 bytes long. #address-cells and #size-cells on the parent say how many numbers each of those takes.",
+          "In the source file, the GPIO controller has a label: gpio: gpio@fe200000. Other nodes point to it with &gpio. When compiled, the label becomes a number, the phandle (phandle = <0x01>), and every &gpio becomes that number.",
+        ],
+        table: [
+          ["You write", "Means"],
+          ["node@addr { ... };", "a device whose registers start at addr"],
+          ["compatible = \"vendor,device\";", "what it is; picks the driver"],
+          ["reg = <addr size>;", "its register window"],
+          ["status = \"okay\";", "use it (\"disabled\": ignore it)"],
+          ["gpio-controller;", "a flag: present means true"],
+          ["label: node { };", "a name others can point to with &label"],
+          ["led-gpios = <&gpio 17 0>;", "\"pin 17 of the gpio controller, active high\""],
+        ],
+        examples: [
+          { title: "The live tree as source", cmd: "dtc -I fs -O dts /proc/device-tree | head -28", out: "/dts-v1/;\n\n/ {\n\tmodel = \"Embedded Lab board (simulated)\";\n\tcompatible = \"embedded-lab,board\";\n\t#address-cells = <0x01>;\n\t#size-cells = <0x01>;\n\n\tchosen {\n\t\tbootargs = \"console=ttyS0,115200 root=/dev/mmcblk0p2 rootwait\";\n\t};\n\n\tmemory@0 {\n\t\tdevice_type = \"memory\";\n\t\treg = <0x00 0x3b400000>;\n\t};\n\n\tcpus {\n\t\t#address-cells = <0x01>;\n\t\t#size-cells = <0x00>;\n\n\t\tcpu@0 {\n\t\t\tdevice_type = \"cpu\";\n\t\t\tcompatible = \"arm,cortex-a72\";\n\t\t\treg = <0x00>;\n\t\t};\n\n\t\tcpu@1 {", note: "-I fs reads the folder tree in /proc; -O dts prints source. cpus and memory describe the CPU cores and the RAM (0x3b400000 bytes, about 948 MB)." },
+          { title: "The GPIO controller node", cmd: "ls /proc/device-tree/soc/gpio@fe200000", out: "#gpio-cells  #interrupt-cells  compatible  gpio-controller  interrupt-controller  name  phandle  reg", note: "gpio-controller and #gpio-cells say other nodes can use its pins, giving two numbers each: the pin, then flags." },
+          { title: "A string property and a status", cmd: "cat /proc/device-tree/soc/serial@fe201000/compatible; echo\ncat /proc/device-tree/soc/serial@fe201000/status; echo", out: "arm,pl011\nokay", note: "The first UART is an ARM PL011, and it's switched on." },
+        ],
+      },
+      {
+        title: "compatible: how the kernel picks a driver",
+        body: [
+          "Every driver carries a list of compatible strings it can handle. When the kernel finds a node whose compatible matches one of them, it creates a platform device and calls the driver's probe() function. That is the whole matching rule: a string comparison. One typo, and nothing happens, with no error.",
+          "The string is \"vendor,device\". A node can list several, most specific first, so a newer chip can say it also works like an older one: compatible = \"vendor,uart-v2\", \"vendor,uart\";",
+          "Disabled nodes are skipped entirely. That's how one SoC .dtsi describes every controller on the chip, and each board's .dts switches on only the ones it wires out.",
+        ],
+        examples: [
+          { title: "Devices the kernel made from the tree", cmd: "ls /sys/bus/platform/devices", out: "fe200000.gpio/  fe201000.serial/  fe204000.spi/  fe804000.i2c/  soc/", note: "Names are address.nodename. There is no serial@fe215040: that second UART is in the tree, but disabled." },
+          { title: "Find the disabled device", cmd: "cat /proc/device-tree/soc/serial@fe215040/status; echo\nls /dev/ttyS*", out: "disabled\n/dev/ttyS0", note: "The hardware exists in the chip, but status = \"disabled\" so no driver uses it and there's no /dev/ttyS1." },
+        ],
+      },
+      {
+        title: "Overlays: change the tree without rebuilding it",
+        body: [
+          "Adding a sensor or switching on a UART shouldn't mean recompiling the board's whole .dtb. An overlay is a small file that only says what changes. /plugin/; marks it as one. &uart1 { ... }; changes the node labelled uart1, and &{/} { ... }; adds to the root.",
+          "Compile it with dtc -@ (keep the labels so the kernel can resolve &gpio when the overlay is applied). The labels you use are looked up in the live tree's __symbols__ at that moment, which is why dtc doesn't complain about an unknown label in an overlay: the kernel will.",
+          "Loading: on Raspberry Pi style boards, sudo dtoverlay NAME applies it right now, and dtoverlay=NAME in /boot/config.txt applies it at every boot. Other boards apply overlays in U-Boot (fdt apply) or list them in extlinux.conf (Jetson). The tree changes; the kernel creates or removes devices, and drivers probe them.",
+        ],
+        examples: [
+          { title: "The board's stock overlays", cmd: "ls /boot/overlays", out: "README  spi0-off.dtbo  uart1-on.dtbo", note: "Each .dtbo flips one setting. uart1-on switches on the second UART." },
+          { title: "Switch on the second UART", cmd: "sudo dtoverlay uart1-on\ndtoverlay -l\nls /dev/ttyS*", out: "Overlays (in load order):\n0:  uart1-on\n/dev/ttyS0\n/dev/ttyS1", note: "status changed to \"okay\" in the live tree, the UART driver probed it, and /dev/ttyS1 appeared. No reboot." },
+          { title: "Write and compile your own overlay", cmd: "cd drivers/eda_led\ncat eda-led-overlay.dts\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\nfile eda-led.dtbo", out: "/dts-v1/;\n/plugin/;\n\n/* Adds one node to the board's device tree: an LED on GPIO 17.\n   compatible is how the kernel finds the driver for it. */\n&{/} {\n\teda-led {\n\t\tcompatible = \"eda,led\";\n\t\tled-gpios = <&gpio 17 0>;\t/* GPIO controller, line 17, active high */\n\t\tstatus = \"okay\";\n\t};\n};\neda-led.dtbo: Device Tree Blob version 17, size=1437, boot CPU=0, string block size=240, DT structure block size=719", note: "This one adds a whole node, eda-led, describing an LED on GPIO 17. In dtc, no output means it worked." },
+          { title: "Load it and find the new node", cmd: "cd drivers/eda_led\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\nsudo dtoverlay eda-led.dtbo\nls /proc/device-tree/eda-led\ncat /proc/device-tree/eda-led/compatible; echo", out: "compatible  led-gpios  name  status\neda,led", note: "The node is in the live tree. No driver claims \"eda,led\" yet: lesson 26 writes that driver." },
+          { title: "What dtc did with &gpio", cmd: "cd drivers/eda_led\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\ndtc -I dtb -O dts eda-led.dtbo", out: "/dts-v1/;\n\n/ {\n\n\tfragment@0 {\n\t\ttarget-path = \"/\";\n\n\t\t__overlay__ {\n\n\t\t\teda-led {\n\t\t\t\tcompatible = \"eda,led\";\n\t\t\t\tled-gpios = <0xffffffff 0x11 0x00>;\n\t\t\t\tstatus = \"okay\";\n\t\t\t};\n\t\t};\n\t};\n\n\t__fixups__ {\n\t\tgpio = \"/fragment@0/__overlay__/eda-led:led-gpios:0\";\n\t};\n};", note: "Decompiled, the overlay is a fragment with a target and an __overlay__ body. &gpio became a placeholder 0xffffffff, and __fixups__ records where to put the real phandle when the overlay is applied. 0x11 is 17." },
+          { title: "Remove an overlay", cmd: "sudo dtoverlay uart1-on\nsudo dtoverlay -r uart1-on\nls /dev/ttyS*", out: "/dev/ttyS0", note: "The node goes back to disabled, the device is removed, and /dev/ttyS1 disappears." },
+        ],
+      },
+    ],
+    tasks: [
+      { text: "Print the board's model from the device tree the kernel booted with.", hint: "cat /proc/device-tree/model; echo", done: (sh) => ran(sh, /cat\s+\/(proc\/device-tree|sys\/firmware\/devicetree\/base)\/model/) },
+      { text: "Print the whole live tree as source with dtc.", hint: "dtc -I fs -O dts /proc/device-tree | head -40", done: (sh) => ran(sh, /^dtc\s+.*-I\s+fs/) },
+      { text: "Find which UART is disabled: read the status of serial@fe215040.", hint: "cat /proc/device-tree/soc/serial@fe215040/status; echo", done: (sh) => ran(sh, /serial@fe215040\/status/) },
+      { text: "Switch that UART on with the uart1-on overlay, and check that /dev/ttyS1 appeared.", hint: "sudo dtoverlay uart1-on   then   ls /dev/ttyS*", done: (sh) => did(sh, "dtoverlay:uart1-on") && ran(sh, /^ls\s+.*\/dev\/ttyS/) },
+      { text: "Compile the LED overlay in ~/drivers/eda_led.", hint: "cd ~/drivers/eda_led   then   dtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts", done: (sh) => exists(sh, "/home/learner/drivers/eda_led/eda-led.dtbo") },
+      { text: "Load it and look at the new eda-led node in /proc/device-tree.", hint: "sudo dtoverlay eda-led.dtbo   then   ls /proc/device-tree/eda-led", done: (sh) => kernelState(sh.sys).overlays.includes("eda-led") && ran(sh, /\/proc\/device-tree\/eda-led/) },
+    ],
+    mistakes: [
+      "A typo in compatible. The node and the driver never meet, and nothing tells you. Compare the two strings character by character.",
+      "Forgetting status = \"okay\" on a node the .dtsi disabled. The node is there, and ignored.",
+      "Leaving out /plugin/; in an overlay. dtc then treats &label as a mistake.",
+      "Editing a .dts and expecting the board to change. Only the compiled .dtb/.dtbo is used, and only once loaded (or after a reboot).",
+      "Copying a node from another board without checking the addresses and pin numbers. The tree describes this board's wiring.",
+      "Forgetting the ; after a property or after the closing }; of a node. dtc then reports a syntax error on the next line.",
+    ],
+    quickRef: [
+      ["Command", "What it does"],
+      ["cat /proc/device-tree/model; echo", "read one property of the live tree"],
+      ["ls /proc/device-tree/soc", "list the nodes under soc"],
+      ["dtc -I fs -O dts /proc/device-tree", "print the live tree as source"],
+      ["dtc -I dtb -O dts /boot/board.dtb", "decompile a .dtb or .dtbo"],
+      ["dtc -@ -I dts -O dtb -o x.dtbo x.dts", "compile an overlay"],
+      ["sudo dtoverlay x.dtbo", "apply an overlay now (Raspberry Pi style boards)"],
+      ["dtoverlay -l   /   sudo dtoverlay -r x", "list / remove applied overlays"],
+      ["dtoverlay=x in /boot/config.txt", "apply /boot/overlays/x.dtbo at every boot"],
+      ["ls /sys/bus/platform/devices", "devices the kernel made from the tree"],
+    ],
+    troubleshoot: [
+      { error: "Error: x.dts:11.2-3 syntax error", why: "dtc found something it didn't expect at line 11. Usually the line before is missing its ; (or a node's closing }; ).", fix: "Look at line 10 and 11. Every property ends with ; and every node with };" },
+      { error: "Label or path {/} not found", why: "The file uses &{/} or &label but isn't marked as an overlay.", fix: "Add /plugin/; on the line after /dts-v1/;" },
+      { error: "* Failed to apply overlay '0_x' (kernel)", why: "The kernel couldn't resolve a label. dmesg says which: \"node label 'gpioo' not found in live devicetree symbols table\".", fix: "Fix the label's spelling. ls /proc/device-tree/__symbols__ lists the ones that exist." },
+      { error: "The node is there, but no driver uses it", why: "No loaded driver has a matching compatible, or the node is disabled.", fix: "cat the node's compatible and status. Compare compatible with the driver's of_device_id table." },
+    ],
+    jetson: {
+      notes: [
+        "The Jetson Orin Nano boots with a device tree too: ls /proc/device-tree and dtc -I fs -O dts /proc/device-tree work exactly as here, and the model is \"NVIDIA Jetson Orin Nano Developer Kit\".",
+        "There is no dtoverlay tool. NVIDIA's Jetson-IO tool configures the 40-pin header and writes an OVERLAYS line into /boot/extlinux/extlinux.conf; your own .dtbo goes in /boot and is added to that line, then you reboot.",
+        "GPIO references use NVIDIA's macros from the kernel's dt-bindings headers instead of a plain pin number, so check the pin's name with gpioinfo first.",
+      ],
+      cmds: "cat /proc/device-tree/model; echo\ndtc -I fs -O dts /proc/device-tree 2>/dev/null | less\nsudo /opt/nvidia/jetson-io/jetson-io.py\ngrep -n -e FDT -e OVERLAYS /boot/extlinux/extlinux.conf",
+    },
+    interview: [
+      { q: "What is a device tree and why does ARM Linux use it?", a: "A data structure describing hardware that can't be discovered: which peripherals exist, their register addresses, interrupts, clocks, GPIOs. The bootloader passes the compiled .dtb to the kernel. It replaced per-board C files, so one kernel binary supports many boards and a board change is a data change, not a kernel change." },
+      { q: "How does the kernel decide which driver to use for a node?", a: "By the compatible property. Each driver has an of_device_id table of compatible strings; when a node's compatible matches one, the driver core calls that driver's probe() with the device. Nodes with status = \"disabled\" are skipped." },
+      { q: "What is a phandle?", a: "A number that uniquely identifies a node, used by other nodes to refer to it (interrupt-parent, clocks, gpios). In source you write &label; dtc assigns the phandle and replaces the reference with it." },
+      { q: "What is a device tree overlay and when would you use one?", a: "A fragment that modifies the base tree: adds nodes or changes properties. Used for add-on boards (HATs, capes), optional peripherals and per-product variants, without rebuilding the base .dtb. Applied by the bootloader, or at run time through configfs or a tool like dtoverlay." },
+      { q: "What do #address-cells and #size-cells mean?", a: "They're set on a parent node and say how many 32-bit cells its children's reg property uses for the address and for the size. <1> and <1> means reg = <address size>; a 64-bit address space uses <2>." },
+    ],
+  },
+
+  // ------------------------------------------------------------------ 25
+  {
+    slug: "kernel-modules",
+    track: "Kernel and drivers",
+    title: "25. Kernel modules: your first code inside the kernel",
+    goal: "Build a kernel module, load and unload it, read its messages with dmesg, pass it parameters, and understand why kernel code follows different rules from programs.",
+    why: "Drivers are kernel modules. Before you can write one you need the routine: build against the running kernel, insmod, dmesg, rmmod, and the rules (no C library, no floating point, a bug can crash the whole board). It is also where interviews start: \"what is a kernel module?\", \"what does MODULE_LICENSE do?\", \"insmod or modprobe?\".",
+    terms: [
+      { term: "Kernel module (.ko)", meaning: "Code you load into the running kernel, and unload again, without rebooting. Most drivers are modules." },
+      { term: "Kernel space", meaning: "Where the kernel runs: full access to memory and hardware. A bug here can freeze or crash the whole system, not just one program." },
+      { term: "module_init / module_exit", meaning: "Name the functions the kernel calls when the module is loaded and unloaded." },
+      { term: "printk / pr_info", meaning: "The kernel's printf. Messages go to the kernel log, which dmesg shows." },
+      { term: "kbuild", meaning: "The kernel's build system. You build a module with make -C <kernel build folder> M=<your folder> modules." },
+      { term: "Kernel headers", meaning: "The kernel's .h files and build scripts for one exact kernel version, in /lib/modules/$(uname -r)/build." },
+      { term: "vermagic", meaning: "The kernel version and options a module was built for. The kernel refuses a module whose vermagic doesn't match." },
+      { term: "insmod / rmmod", meaning: "Load a .ko file / unload a module. They need root." },
+      { term: "modprobe", meaning: "Load an installed module by name, with the modules it depends on." },
+      { term: "Module parameter", meaning: "A variable you can set when loading: sudo insmod hello.ko count=3. It also appears in /sys/module/<name>/parameters/." },
+      { term: "Taint", meaning: "A flag the kernel sets when something it can't vouch for is loaded (out-of-tree or non-GPL modules). Bug reports from a tainted kernel get less help." },
+    ],
+    concepts: [
+      {
+        title: "A module is code inside the kernel",
+        layer: "kernel",
+        body: [
+          "Programs live in user space: each has its own memory, and if one crashes, the kernel cleans up and carries on. A module is loaded into the kernel itself. It can touch any memory and any register, and if it dereferences a bad pointer, the whole board can stop.",
+          "Kernel code also has different tools. There is no C library: no printf, malloc or sleep. The kernel has its own: pr_info, kmalloc, msleep. You can't use float or double (the kernel doesn't save the FPU registers on every switch), so drivers work in whole numbers: millivolts, tenths of a degree. And there is no main(): the kernel calls your init function when the module loads and your exit function when it unloads.",
+          "Your board already runs modules. lsmod lists them.",
+        ],
+        table: [
+          ["", "User program", "Kernel module"],
+          ["Starts at", "main()", "the module_init() function"],
+          ["Prints with", "printf (to the terminal)", "pr_info (to the kernel log: dmesg)"],
+          ["Memory", "malloc / free", "kmalloc / kfree"],
+          ["Waits with", "sleep, usleep", "msleep, usleep_range"],
+          ["A bad pointer", "Segmentation fault, the program ends", "a kernel oops: the board may hang"],
+          ["Floating point", "yes", "no"],
+          ["Runs as", "a user", "the kernel: full access"],
+        ],
+        examples: [
+          { title: "Modules already loaded", cmd: "lsmod", out: "Module                  Size  Used by\ni2c_dev                16384  0", note: "i2c_dev makes /dev/i2c-1 for user-space I2C programs. Size is in bytes; Used by counts who depends on it." },
+          { title: "The module you'll build", cmd: "cd drivers/hello\nls\ncat hello.c", out: "hello.c  Makefile\n// hello.c: the smallest useful kernel module.\n// pr_fmt puts \"hello: \" in front of every message, so you can find them in dmesg.\n#define pr_fmt(fmt) KBUILD_MODNAME \": \" fmt\n\n#include <linux/init.h>\n#include <linux/module.h>\n#include <linux/kernel.h>\n\nstatic int count = 1;\nmodule_param(count, int, 0644);\nMODULE_PARM_DESC(count, \"How many times to say hello\");\n\nstatic int __init hello_init(void)\n{\n    int i;\n\n    for (i = 0; i < count; i++)\n        pr_info(\"Hello, kernel! (%d of %d)\\n\", i + 1, count);\n    return 0;\n}\n\nstatic void __exit hello_exit(void)\n{\n    pr_info(\"Goodbye, kernel.\\n\");\n}\n\nmodule_init(hello_init);\nmodule_exit(hello_exit);\n\nMODULE_LICENSE(\"GPL\");\nMODULE_AUTHOR(\"Embedded Dev AI learner\");\nMODULE_DESCRIPTION(\"My first kernel module\");", note: "module_param makes count settable at load time. pr_fmt puts the module's name in front of every message. MODULE_LICENSE(\"GPL\") is required." },
+        ],
+      },
+      {
+        title: "Building with kbuild",
+        body: [
+          "A module must be built with the exact headers of the kernel it will run in. Those live in /lib/modules/$(uname -r)/build. You don't call gcc yourself: you ask the kernel's own build system (kbuild) to build your folder, with make -C that-folder M=$(pwd) modules. The Makefile in hello/ says just that, plus obj-m += hello.o, which tells kbuild \"build hello.c into hello.ko\".",
+          "kbuild compiles hello.c (CC [M]), checks every kernel function the module uses (MODPOST), and links hello.ko (LD [M]). The extra files (.mod.c, Module.symvers, modules.order) are kbuild's bookkeeping; make clean removes them.",
+          "On a real product you'd cross-compile on the PC instead, against the board's kernel source: make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -C ~/linux M=$(pwd) modules. The board here has its headers installed, so you build on it directly.",
+        ],
+        examples: [
+          { title: "The Makefile", cmd: "cat drivers/hello/Makefile", out: "# Builds hello.ko against the kernel this board runs.\nobj-m += hello.o\n\nKDIR := /lib/modules/$(shell uname -r)/build\n\nall:\n\tmake -C $(KDIR) M=$(PWD) modules\n\nclean:\n\tmake -C $(KDIR) M=$(PWD) clean", note: "$(shell uname -r) is the running kernel's version, so this always builds for the kernel you're on. The make -C lines must start with a Tab." },
+          { title: "Build it", cmd: "cd drivers/hello\nmake\nls", out: "make -C /lib/modules/6.12.0-embedded/build M=/home/learner/drivers/hello modules\nmake[1]: Entering directory '/usr/src/linux-headers-6.12.0-embedded'\n  CC [M]  /home/learner/drivers/hello/hello.o\n  MODPOST /home/learner/drivers/hello/Module.symvers\n  CC [M]  /home/learner/drivers/hello/hello.mod.o\n  LD [M]  /home/learner/drivers/hello/hello.ko\nmake[1]: Leaving directory '/usr/src/linux-headers-6.12.0-embedded'\nhello.c  hello.ko  hello.mod  hello.mod.c  hello.mod.o  hello.o  Makefile  Module.symvers  modules.order", note: "hello.ko is the module. The rest is kbuild's working files." },
+          { title: "Look inside the .ko", cmd: "cd drivers/hello\nmake >/dev/null\nfile hello.ko\nmodinfo hello.ko", out: "hello.ko: ELF 64-bit LSB relocatable, ARM aarch64, version 1 (SYSV), BuildID[sha1]=3e1eb8a60ffe70fc85b85c210fe580bf31532806, not stripped\nfilename:       /home/learner/drivers/hello/hello.ko\ndescription:    My first kernel module\nauthor:         Embedded Dev AI learner\nlicense:        GPL\nsrcversion:     5FB8CFA745592C319761254\ndepends:        \nname:           hello\nvermagic:       6.12.0-embedded SMP preempt mod_unload aarch64\nparm:           count:How many times to say hello (int)", note: "A .ko is an ARM ELF file. vermagic records the kernel it was built for; parm lists the parameters with their MODULE_PARM_DESC text." },
+          { title: "Cross-compiling a module on the PC", cmd: "make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -C ~/linux M=$(pwd) modules", out: "  CC [M]  /home/you/hello/hello.o\n  MODPOST /home/you/hello/Module.symvers\n  CC [M]  /home/you/hello/hello.mod.o\n  LD [M]  /home/you/hello/hello.ko", note: "How it's done in a real project: ~/linux is the board's kernel source, already configured and built. Same Makefile, two extra variables.", check: false },
+        ],
+      },
+      {
+        title: "Loading, logging, unloading",
+        body: [
+          "sudo insmod hello.ko loads the module and runs its init function. Its pr_info messages go to the kernel's log buffer, not to your terminal: read them with dmesg (dmesg -t hides the timestamps; dmesg | tail shows the newest). sudo rmmod hello runs the exit function and unloads it. Note: rmmod takes the module's name, not the file.",
+          "The first out-of-tree module since boot taints the kernel, and the log says so. That's normal for your own modules; it's a flag for people reading crash reports.",
+          "modprobe is the tool systems use: it loads installed modules by name (from /lib/modules) and their dependencies first. A module you just built isn't installed, so use insmod for it.",
+        ],
+        examples: [
+          { title: "Loading needs root", cmd: "cd drivers/hello\nmake >/dev/null\ninsmod hello.ko", out: "insmod: ERROR: could not insert module hello.ko: Operation not permitted", note: "Putting code in the kernel is the most powerful thing you can do on the board, so only root may." },
+          { title: "Load it and read the log", cmd: "cd drivers/hello\nmake >/dev/null\nsudo insmod hello.ko\nlsmod\ndmesg -t | tail -2", out: "Module                  Size  Used by\nhello                  12288  0\ni2c_dev                16384  0\nhello: loading out-of-tree module taints kernel.\nhello: Hello, kernel! (1 of 1)", note: "hello is now part of the kernel. Its message is in the kernel log, with the hello: prefix from pr_fmt." },
+          { title: "Unload it", cmd: "cd drivers/hello\nmake >/dev/null\nsudo insmod hello.ko\nsudo rmmod hello\ndmesg -t | tail -1\nsudo rmmod hello", out: "hello: Goodbye, kernel.\nrmmod: ERROR: Module hello is not currently loaded", note: "rmmod ran hello_exit(). The second rmmod fails: it's already gone." },
+          { title: "modprobe looks in /lib/modules", cmd: "modprobe hello", out: "modprobe: FATAL: Module hello not found in directory /lib/modules/6.12.0-embedded\n(Hint: modprobe only loads installed modules (sudo make -C /lib/modules/6.12.0-embedded/build M=$(pwd) modules_install, then sudo depmod). For one you just built, use sudo insmod ./hello.ko.)", note: "modprobe only knows installed modules. modules_install copies yours there; depmod updates the index modprobe uses." },
+        ],
+      },
+      {
+        title: "Module parameters",
+        body: [
+          "module_param(count, int, 0644) turns a global variable into a parameter. Give it a value when loading: sudo insmod hello.ko count=3. Unknown parameters are ignored with a warning in dmesg; a wrong type makes insmod fail.",
+          "The last number is the permission of the file /sys/module/hello/parameters/count. 0644 means everyone can read it and root can change it while the module runs. 0 hides it.",
+        ],
+        examples: [
+          { title: "Pass a parameter", cmd: "cd drivers/hello\nmake >/dev/null\nsudo insmod hello.ko count=3\ndmesg -t | tail -3\ncat /sys/module/hello/parameters/count", out: "hello: Hello, kernel! (1 of 3)\nhello: Hello, kernel! (2 of 3)\nhello: Hello, kernel! (3 of 3)\n3", note: "The loop ran three times. The value is also visible in /sys." },
+          { title: "Change it while it runs", cmd: "cd drivers/hello\nmake >/dev/null\nsudo insmod hello.ko\necho 5 | sudo tee /sys/module/hello/parameters/count\ncat /sys/module/hello/parameters/count", out: "5\n5", note: "Root can write it because of 0644. (A redirect like sudo echo 5 > file wouldn't work: the > is done by your shell, not by sudo.)" },
+          { title: "Bad and unknown parameters", cmd: "cd drivers/hello\nmake >/dev/null\nsudo insmod hello.ko count=many\ndmesg -t | tail -1\nsudo insmod hello.ko colour=red\ndmesg -t | tail -2", out: "insmod: ERROR: could not insert module hello.ko: Invalid parameters\nhello: `many' invalid for parameter `count'\nhello: unknown parameter 'colour' ignored\nhello: Hello, kernel! (1 of 1)", note: "A value that isn't a number is refused. An unknown name is ignored and the module loads anyway, so check dmesg for typos." },
+        ],
+      },
+      {
+        title: "When it goes wrong",
+        body: [
+          "Most first mistakes are caught when building. The compiler complains if you include <stdio.h> or call printf (there is no C library), and if you use float. modpost (the step after compiling) refuses a module without MODULE_LICENSE, and a non-GPL module that calls functions the kernel exports only to GPL code (EXPORT_SYMBOL_GPL).",
+          "If init returns a negative error code like -ENODEV, the load fails and insmod prints the matching message. That's how a driver says \"the hardware isn't here\". Without a module_exit function, the module can't be unloaded until reboot.",
+        ],
+        examples: [
+          { title: "printf doesn't exist here", cmd: "cd drivers/hello\nsed -i 's/pr_info(\"Goodbye/printf(\"Goodbye/' hello.c\nmake", out: "make -C /lib/modules/6.12.0-embedded/build M=/home/learner/drivers/hello modules\nmake[1]: Entering directory '/usr/src/linux-headers-6.12.0-embedded'\n  CC [M]  /home/learner/drivers/hello/hello.o\n/home/learner/drivers/hello/hello.c: In function 'hello_exit':\n/home/learner/drivers/hello/hello.c:24:5: error: implicit declaration of function 'printf'; did you mean 'printk'? [-Werror=implicit-function-declaration]\n   24 |     printf(\"Goodbye, kernel.\\n\");\n      |     ^~~~~~\n      |     printk\ncc1: some warnings being treated as errors\n(Hint: kernel code can't call C library functions like printf(). The kernel's own version is printk().)\nmake[3]: *** [scripts/Makefile.build:229: /home/learner/drivers/hello/hello.o] Error 1\nmake[2]: *** [/usr/src/linux-headers-6.12.0-embedded/Makefile:1945: /home/learner/drivers/hello] Error 2\nmake[1]: *** [Makefile:224: __sub-make] Error 2\nmake[1]: Leaving directory '/usr/src/linux-headers-6.12.0-embedded'\nmake: *** [Makefile:7: all] Error 2", note: "gcc even suggests the kernel's version. In the kernel, an implicit declaration is an error, not a warning." },
+          { title: "No licence, no module", cmd: "cd drivers/hello\nsed -i '/MODULE_LICENSE/d' hello.c\nmake", out: "make -C /lib/modules/6.12.0-embedded/build M=/home/learner/drivers/hello modules\nmake[1]: Entering directory '/usr/src/linux-headers-6.12.0-embedded'\n  CC [M]  /home/learner/drivers/hello/hello.o\n  MODPOST /home/learner/drivers/hello/Module.symvers\nERROR: modpost: missing MODULE_LICENSE() in /home/learner/drivers/hello/hello.o\n(Hint: add MODULE_LICENSE(\"GPL\"); at the end. The kernel refuses to build modules that don't say their licence.)\nmake[3]: *** [scripts/Makefile.modpost:145: /home/learner/drivers/hello/Module.symvers] Error 1\nmake[2]: *** [/usr/src/linux-headers-6.12.0-embedded/Makefile:1945: modpost] Error 2\nmake[1]: *** [Makefile:224: __sub-make] Error 2\nmake[1]: Leaving directory '/usr/src/linux-headers-6.12.0-embedded'\nmake: *** [Makefile:7: all] Error 2", note: "It compiled, but modpost stopped it. Use GPL (or a GPL-compatible licence) for anything that uses GPL-only kernel functions." },
+          { title: "init can refuse to load", cmd: "cd drivers/hello\nsed -i 's/    return 0;/    return -ENODEV;/' hello.c\nmake >/dev/null\nsudo insmod hello.ko\nlsmod", out: "insmod: ERROR: could not insert module hello.ko: No such device\nModule                  Size  Used by\ni2c_dev                16384  0", note: "init ran (its message is in dmesg) but returned -ENODEV, so the kernel unloaded it again. Drivers do this when their hardware isn't found." },
+        ],
+      },
+    ],
+    tasks: [
+      { text: "Build the hello module in ~/drivers/hello.", hint: "cd ~/drivers/hello   then   make", done: (sh) => did(sh, "kbuild:hello") },
+      { text: "Look at its details with modinfo.", hint: "modinfo hello.ko", done: (sh) => ran(sh, /^modinfo\s+\S*hello\.ko/) },
+      { text: "Load it, and find its message with dmesg.", hint: "sudo insmod hello.ko   then   dmesg | tail", done: (sh) => did(sh, "insmod:hello") && ran(sh, /^dmesg/) },
+      { text: "Unload it, then load it again saying hello 3 times.", hint: "sudo rmmod hello   then   sudo insmod hello.ko count=3", done: (sh) => did(sh, "rmmod:hello") && ran(sh, /insmod\s+\S*hello\.ko\s+.*count=3/) },
+      { text: "Read the count parameter from /sys/module.", hint: "cat /sys/module/hello/parameters/count", done: (sh) => ran(sh, /\/sys\/module\/hello\/parameters\/count/) },
+      { text: "Make it say your own message: change the text in hello.c (with nano, or sed as shown), rebuild, unload, and load it again.", hint: "sed -i 's/Hello, kernel!/Hello from my first module!/' hello.c   then   make   then   sudo rmmod hello   then   sudo insmod hello.ko   then   dmesg | tail -2", done: (sh) => sh.sys.dmesg.some((l) => / hello: /.test(l) && !/Hello, kernel!|Goodbye, kernel\.|taints kernel|parameter/.test(l)) },
+    ],
+    mistakes: [
+      "Running insmod or rmmod without sudo. Loading code into the kernel needs root.",
+      "rmmod hello.ko. rmmod wants the module's name (hello), though recent versions accept the file name too.",
+      "Looking for pr_info output in the terminal. It goes to the kernel log: dmesg.",
+      "Building against headers of a different kernel. insmod then says \"Invalid module format\" and dmesg shows a version magic mismatch. Build with /lib/modules/$(uname -r)/build.",
+      "Spaces instead of a Tab before the make -C line in the Makefile: \"missing separator\".",
+      "Forgetting to rmmod before insmod-ing a rebuilt version: \"File exists\".",
+      "pr_debug messages that never appear. They're compiled out unless DEBUG is defined or dynamic debug turns them on. Use pr_info while learning.",
+    ],
+    quickRef: [
+      ["Command", "What it does"],
+      ["make", "build the module (the Makefile calls kbuild)"],
+      ["make -C /lib/modules/$(uname -r)/build M=$(pwd) modules", "the same, by hand"],
+      ["make clean", "remove the built files"],
+      ["modinfo hello.ko", "licence, parameters, vermagic"],
+      ["sudo insmod hello.ko count=3", "load, with a parameter"],
+      ["lsmod", "loaded modules"],
+      ["dmesg -t | tail", "the newest kernel messages, without times"],
+      ["sudo dmesg -C", "clear the kernel log"],
+      ["sudo rmmod hello", "unload"],
+      ["cat /sys/module/hello/parameters/count", "a parameter's current value"],
+      ["sudo modprobe NAME", "load an installed module and what it needs"],
+    ],
+    troubleshoot: [
+      { error: "insmod: ERROR: could not insert module hello.ko: Operation not permitted", why: "Only root may load kernel code.", fix: "sudo insmod hello.ko" },
+      { error: "insmod: ERROR: could not insert module hello.ko: File exists", why: "A module called hello is already loaded (maybe the old build).", fix: "sudo rmmod hello, then insmod again." },
+      { error: "insmod: ERROR: could not insert module hello.ko: Invalid module format", why: "The .ko was built for another kernel or CPU. dmesg shows the vermagic it expected.", fix: "Rebuild on the board, or against exactly the board's kernel when cross-compiling." },
+      { error: "fatal error: stdio.h: No such file or directory", why: "Kernel code can't use the C library.", fix: "Remove the include; use <linux/module.h> and pr_info." },
+      { error: "ERROR: modpost: missing MODULE_LICENSE()", why: "Every module must declare its licence.", fix: "Add MODULE_LICENSE(\"GPL\"); at the end of the file." },
+      { error: "ERROR: modpost: GPL-incompatible module x.ko uses GPL-only symbol 'gpiod_set_value'", why: "That function is exported with EXPORT_SYMBOL_GPL.", fix: "Use a GPL-compatible licence, or don't use that function." },
+      { error: "rmmod: ERROR: could not remove module hello: Device or resource busy", why: "The module has no exit function, or something still uses it (an open /dev file, another module).", fix: "Close what uses it. Without module_exit, it stays until reboot." },
+    ],
+    jetson: {
+      notes: [
+        "On the Jetson Orin Nano you build modules natively, the same way. Install the headers for the running kernel first (JetPack's nvidia-l4t-kernel-headers package), then make, sudo insmod, dmesg, sudo rmmod.",
+        "Secure Boot setups may refuse unsigned modules. On a developer kit as shipped, insmod works.",
+      ],
+      cmds: "uname -r\nls /lib/modules/$(uname -r)/build\nmake -C /lib/modules/$(uname -r)/build M=$(pwd) modules\nsudo insmod hello.ko && dmesg | tail -3",
+    },
+    interview: [
+      { q: "What is a loadable kernel module?", a: "Object code (.ko) linked into the running kernel at run time with insmod/modprobe and removed with rmmod. It runs in kernel space with full privileges. It lets drivers be loaded only when needed and updated without rebuilding or rebooting the kernel." },
+      { q: "What's the difference between insmod and modprobe?", a: "insmod loads exactly the file you give it and fails if its dependencies aren't loaded. modprobe takes a module name, looks it up in /lib/modules/$(uname -r) using the index built by depmod, loads its dependencies first, and reads options from /etc/modprobe.d." },
+      { q: "Why can't you use printf or floating point in a kernel module?", a: "There is no C library in the kernel; it provides its own functions (printk, kmalloc, msleep). Floating point isn't allowed because the kernel doesn't save and restore the FPU/SIMD registers on every entry, so using them would corrupt user programs' state; on arm64 the kernel is even built with -mgeneral-regs-only." },
+      { q: "What does MODULE_LICENSE do?", a: "Declares the module's licence. A non-GPL module taints the kernel and can't use symbols exported with EXPORT_SYMBOL_GPL; modpost refuses to build a module with no licence at all." },
+      { q: "What are __init and __exit?", a: "Section markers. __init code is freed after initialisation (for built-in code, after boot), saving memory; __exit code is dropped entirely when the driver is built into the kernel, since it can never be unloaded." },
+      { q: "How do you debug a kernel module?", a: "printk/pr_info and dmesg first, with pr_debug and dynamic debug for verbose output. Read oops messages (the pc line names the function and offset; addr2line or gdb on the .ko maps it to a line). For deeper work: ftrace, KGDB over a serial port, or a JTAG debugger." },
+    ],
+  },
+
+  // ------------------------------------------------------------------ 26
+  {
+    slug: "gpio-driver",
+    track: "Kernel and drivers",
+    hardware: true,
+    title: "26. Writing a GPIO driver: device tree, probe and /dev",
+    goal: "Build a real platform driver: the device tree says where the LED is, the kernel calls your probe() when the node appears, and your driver gives user space a /dev/eda_led file that switches it.",
+    why: "This is what an embedded Linux driver job looks like: hardware described in the device tree, a driver matched by compatible, resources taken in probe(), and an interface for user space. Each piece (of_match_table, devm_, gpiod, file_operations, copy_from_user) is a standard interview question.",
+    terms: [
+      { term: "Platform driver", meaning: "A driver for a device that sits at a fixed place in the chip or board (not on USB or PCI). It's matched to device tree nodes by compatible." },
+      { term: "probe()", meaning: "The driver function the kernel calls when it finds a matching device. It takes the device's resources (GPIOs, registers) and sets it up. remove() undoes it." },
+      { term: "of_device_id table", meaning: "The driver's list of compatible strings. of = Open Firmware, where the device tree came from." },
+      { term: "gpiod (GPIO descriptor) API", meaning: "How drivers use GPIO pins: devm_gpiod_get(dev, \"led\", ...) finds the pin named by the led-gpios property, gpiod_set_value() drives it." },
+      { term: "devm_ (managed) functions", meaning: "Resources the kernel frees for you when the device goes away, so error paths and remove() stay short." },
+      { term: "Character device", meaning: "A /dev file that programs read and write as a stream of bytes. Its file_operations decide what read and write do." },
+      { term: "misc device", meaning: "The easy way to get one character device: misc_register() makes /dev/NAME with major number 10." },
+      { term: "file_operations", meaning: "A table of the driver's functions for open, read, write, ioctl and so on." },
+      { term: "copy_from_user / copy_to_user", meaning: "The only safe way to move data between a user program's memory and the kernel." },
+      { term: "Major / minor number", meaning: "The two numbers that identify a device file to the kernel: major picks the driver, minor the device." },
+    ],
+    concepts: [
+      {
+        title: "The whole path: from echo to the pin",
+        layer: "kernel",
+        body: [
+          "When you type echo 1 > /dev/eda_led, a lot happens. echo calls the write() system call on the file. The kernel sees it's a character device with major number 10 (misc), finds the driver that registered it, and calls that driver's write function. The driver copies the \"1\" from the program's memory and calls gpiod_set_value(). The GPIO controller's driver sets the pin's bit in a register. The LED lights.",
+          "And how did the driver know which pin? It didn't, until probe(). The device tree node eda-led says compatible = \"eda,led\" and led-gpios = <&gpio 17 0>. The driver's table lists \"eda,led\". When both are present, the kernel calls eda_led_probe(), which asks for the \"led\" GPIO and gets pin 17. The C code never says 17: change the wiring, change one line of the device tree.",
+          "~/drivers/eda_led has the whole driver (eda_led.c, about 100 lines) and the overlay from lesson 24.",
+        ],
+        table: [
+          ["Piece", "Where", "Its job"],
+          ["eda-led node", "device tree overlay", "says the LED exists and is on GPIO 17"],
+          ["eda_led_ids[]", "driver", "says \"I handle eda,led\""],
+          ["eda_led_probe()", "driver", "takes the GPIO, creates /dev/eda_led"],
+          ["eda_led_fops", "driver", "what read and write on /dev/eda_led do"],
+          ["eda_led_remove()", "driver", "removes /dev/eda_led (devm frees the GPIO)"],
+        ],
+        examples: [
+          { title: "The driver's files", cmd: "cd drivers/eda_led\nls\ngrep -n 'eda,led' eda-led-overlay.dts eda_led.c\ngrep -n '\"led\"' eda_led.c", out: "eda_led.c  eda-led-overlay.dts  Makefile\neda-led-overlay.dts:8:\t\tcompatible = \"eda,led\";\neda_led.c:3:// compatible = \"eda,led\" exists, the kernel calls eda_led_probe(),\neda_led.c:83:    { .compatible = \"eda,led\" },\n62:    led = devm_gpiod_get(&pdev->dev, \"led\", GPIOD_OUT_LOW);", note: "The same string, \"eda,led\", in both files: that's the link. The driver asks for \"led\", and the kernel looks for led-gpios." },
+        ],
+      },
+      {
+        title: "probe(): when the driver meets its device",
+        body: [
+          "module_platform_driver(eda_led_driver) registers the driver when the module loads. From then on, the kernel calls probe() for every matching node: those already in the tree, and any that appear later (from an overlay). The order doesn't matter: load the driver first or the overlay first, and probe runs as soon as both exist.",
+          "probe() returns 0 when it worked. A negative error code means \"this device can't be used\", and the kernel logs it: -2 (ENOENT) usually means a property is missing, -16 (EBUSY) that something else already holds the pin. The driver stays loaded, waiting for a device it can use.",
+        ],
+        examples: [
+          { title: "Driver first: nothing happens yet", cmd: "cd drivers/eda_led\nmake >/dev/null\nsudo insmod eda_led.ko\nls /sys/bus/platform/drivers/eda_led\nls /dev/eda_led", out: "ls: cannot access '/dev/eda_led': No such file or directory", note: "The driver is registered, but there's no eda,led node, so probe() hasn't run and there's no /dev file." },
+          { title: "Then the device appears: probe runs", cmd: "cd drivers/eda_led\nmake >/dev/null\nsudo insmod eda_led.ko\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\nsudo dtoverlay eda-led.dtbo\ndmesg -t | tail -1\nls /sys/bus/platform/drivers/eda_led\nls /dev/eda_led\ncat /sys/class/misc/eda_led/dev", out: "eda_led eda-led: ready: echo 1 > /dev/eda_led\neda-led@\n/dev/eda_led\n10:122", note: "The overlay added the node, the kernel matched it, and probe() printed its message. dev_info prefixes the driver and device names. 10:122 is the device number: major 10 (misc), minor 122 (ls -l /dev/eda_led shows it too)." },
+          { title: "The other order works too", cmd: "cd drivers/eda_led\nmake >/dev/null\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\nsudo dtoverlay eda-led.dtbo\nsudo insmod eda_led.ko\ndmesg -t | tail -1", out: "eda_led eda-led: ready: echo 1 > /dev/eda_led", note: "Node first, driver second: probe runs during insmod." },
+          { title: "One wrong letter in compatible", cmd: "cd drivers/eda_led\nmake >/dev/null\nsed -i 's/\"eda,led\"/\"eda,leds\"/' eda-led-overlay.dts\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\nsudo dtoverlay eda-led.dtbo\nsudo insmod eda_led.ko\nls /sys/bus/platform/devices | grep eda\nls /dev/eda_led", out: "eda-led\nls: cannot access '/dev/eda_led': No such file or directory", note: "The device exists and the driver is loaded, but they never meet. No error anywhere: the most common driver bug." },
+        ],
+      },
+      {
+        title: "Getting the GPIO: the descriptor API",
+        body: [
+          "led = devm_gpiod_get(&pdev->dev, \"led\", GPIOD_OUT_LOW) looks in the device's node for a property called led-gpios, takes that pin, and makes it an output, starting low. gpiod_set_value(led, 1) then drives it. The pin number, and whether the LED is active-high or active-low, come from the device tree, so the code stays the same on every board.",
+          "devm_ means managed: when the device goes away, the kernel releases the pin for you. Without it, every error path and remove() must remember to free what probe took.",
+          "A GPIO can only have one owner. If user space exported pin 17 through /sys/class/gpio, the driver can't take it (-EBUSY), and once the driver owns it, user space can't export it.",
+          "You'll also see the old integer API (gpio_request(17, ...), gpio_set_value(17, 1)) in older drivers. New code shouldn't use it: it hard-codes the pin number in C.",
+        ],
+        examples: [
+          { title: "Wrong property name: probe fails", cmd: "cd drivers/eda_led\nmake >/dev/null\nsed -i 's/led-gpios/leds-gpios/' eda-led-overlay.dts\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\nsudo insmod eda_led.ko\nsudo dtoverlay eda-led.dtbo\ndmesg -t | tail -2", out: "eda_led eda-led: can't get the LED GPIO (led-gpios in the device tree?)\neda_led eda-led: probe with driver eda_led failed with error -2", note: "The driver asked for \"led\", so the kernel looked for led-gpios. -2 is ENOENT: not found." },
+          { title: "Someone else has the pin", cmd: "cd drivers/eda_led\nmake >/dev/null\necho 17 > /sys/class/gpio/export\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\nsudo insmod eda_led.ko\nsudo dtoverlay eda-led.dtbo\ndmesg -t | tail -1", out: "eda_led eda-led: probe with driver eda_led failed with error -16", note: "-16 is EBUSY. Unexport it (echo 17 > /sys/class/gpio/unexport) and the pin is free again." },
+        ],
+      },
+      {
+        title: "The /dev file: file_operations, copy_from_user and *ppos",
+        body: [
+          "misc_register() creates /dev/eda_led and connects it to eda_led_fops, the table that says which of your functions handle read and write. .mode = 0666 lets every user use it; without it, the file belongs to root with mode 0600 (on a real system you'd set this with a udev rule).",
+          "Write: buf points into the program's memory, not the kernel's. Never read it directly: copy_from_user(&c, buf, 1) checks the address and copies safely, and returns non-zero if it's bad. The function returns count, the number of bytes it used; returning 0 would make the program try again forever. Wrong input gets -EINVAL, which echo reports as \"Invalid argument\".",
+          "Read: cat keeps reading until read returns 0. simple_read_from_buffer() copies the text to the user and moves *ppos (the file position) forward, so the second call returns 0 and cat stops.",
+        ],
+        examples: [
+          { title: "Use it", cmd: "cd drivers/eda_led\nmake >/dev/null\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\nsudo insmod eda_led.ko\nsudo dtoverlay eda-led.dtbo\necho 1 > /dev/eda_led\ncat /dev/eda_led\necho 0 > /dev/eda_led\ncat /dev/eda_led\ndmesg -t | tail -2", out: "1\n0\neda_led: LED on\neda_led: LED off", note: "write() switched the LED; read() reports the state. No sudo needed thanks to .mode = 0666. (Watch the LED next to the terminal when you try it.)" },
+          { title: "The driver refuses bad input", cmd: "cd drivers/eda_led\nmake >/dev/null\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\nsudo insmod eda_led.ko\nsudo dtoverlay eda-led.dtbo\necho 7 > /dev/eda_led", out: "bash: echo: write error: Invalid argument", note: "write() returned -EINVAL. Validating input is the driver's job: anything can be written to a /dev file." },
+          { title: "Reading the user's buffer directly: an oops", cmd: "cd drivers/eda_led\nsed -i 's/if (copy_from_user(&c, buf, 1))/c = buf[0];\\n    if (0)/' eda_led.c\nmake >/dev/null\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\nsudo insmod eda_led.ko\nsudo dtoverlay eda-led.dtbo\necho 1 > /dev/eda_led\ndmesg -t | tail -15 | head -9", out: "bash: /dev/eda_led: Segmentation fault (the kernel oopsed: your write() read the user's buffer directly. See dmesg, then use copy_from_user().)\nUnable to handle kernel access to user memory outside uaccess routines at virtual address 0000aaaad3e1c2a0\nMem abort info:\n  ESR = 0x000000009600000f\n  EC = 0x25: DABT (current EL), IL = 32 bits\nInternal error: Oops: 000000009600000f [#1] PREEMPT SMP\nModules linked in: eda_led(O) i2c_dev\nCPU: 1 PID: 1342 Comm: bash Tainted: G           O       6.12.0-embedded #1\npc : eda_led_write+0x24/0x88 [eda_led]\nlr : vfs_write+0xd0/0x2f8", note: "On arm64 the kernel isn't allowed to touch user memory outside copy_from_user (a CPU feature called PAN), so this is an oops: the kernel's own crash report. pc names the function that crashed." },
+          { title: "A read() that never ends", cmd: "cd drivers/eda_led\nsed -i 's/return simple_read_from_buffer(buf, count, ppos, msg, len);/if (copy_to_user(buf, msg, len))\\n        return -EFAULT;\\n    return len;/' eda_led.c\nmake >/dev/null\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\nsudo insmod eda_led.ko\nsudo dtoverlay eda-led.dtbo\ncat /dev/eda_led", out: "0\n0\n0\n\n(cat never stops: eda_led_read() returned data on every call. A read handler must return 0 at the end of the data, which simple_read_from_buffer() does by moving *ppos. Press Ctrl+C on a real board.)", note: "This read() returns the text every time and never 0, so cat never sees the end. Use simple_read_from_buffer, or move *ppos yourself and return 0 when *ppos is past the end." },
+        ],
+      },
+      {
+        title: "Taking it away: remove() and rmmod",
+        body: [
+          "Remove the overlay and the device disappears: the kernel calls remove(), which deregisters /dev/eda_led, and devm releases the GPIO. rmmod does the same for every device the driver has, then unloads it.",
+          "Real-world note: for a plain LED you wouldn't write this driver. The kernel's leds-gpio driver already does it, with compatible = \"gpio-leds\", and gives you /sys/class/leds/NAME/brightness and triggers like heartbeat. Writing your own is how you learn the pattern used by every other driver: a sensor on I2C, a motor controller, an FPGA.",
+          "For a device that needs more than one /dev file, or a fixed major number, drivers use the full character device API instead of misc: alloc_chrdev_region() for the numbers, cdev_add() to connect file_operations, and class_create()/device_create() so udev makes the /dev files.",
+        ],
+        examples: [
+          { title: "Remove the device, then the driver", cmd: "cd drivers/eda_led\nmake >/dev/null\ndtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts\nsudo insmod eda_led.ko\nsudo dtoverlay eda-led.dtbo\necho 1 > /dev/eda_led\nsudo dtoverlay -r eda-led\ndmesg -t | tail -1\nls /dev/eda_led\nsudo rmmod eda_led\nlsmod", out: "eda_led eda-led: removed\nls: cannot access '/dev/eda_led': No such file or directory\nModule                  Size  Used by\ni2c_dev                16384  0", note: "remove() ran when the node vanished; the pin was released (the LED goes out). Then rmmod unloaded the driver." },
+          { title: "The full character device API (for reference)", cmd: "static dev_t devno;\nstatic struct cdev my_cdev;\nstatic struct class *my_class;\n\nalloc_chrdev_region(&devno, 0, 1, \"mydev\");      /* get a major/minor */\ncdev_init(&my_cdev, &my_fops);\ncdev_add(&my_cdev, devno, 1);                    /* connect the fops */\nmy_class = class_create(\"mydev\");\ndevice_create(my_class, NULL, devno, NULL, \"mydev0\");  /* udev makes /dev/mydev0 */", out: "(in init or probe; the exit/remove path calls device_destroy, class_destroy, cdev_del and unregister_chrdev_region in reverse order)", note: "What misc_register does for you in one call. Interviewers often ask for these steps.", check: false },
+        ],
+      },
+    ],
+    tasks: [
+      { text: "Build the driver in ~/drivers/eda_led.", hint: "cd ~/drivers/eda_led   then   make", done: (sh) => did(sh, "kbuild:eda_led") },
+      { text: "Load the driver and the overlay (either order) so probe() runs.", hint: "sudo insmod eda_led.ko   then   dtc -@ -I dts -O dtb -o eda-led.dtbo eda-led-overlay.dts   then   sudo dtoverlay eda-led.dtbo   then   dmesg | tail -2", done: (sh) => kernelState(sh.sys).bound.includes("eda-led") },
+      { text: "Switch the LED on through your driver.", hint: "echo 1 > /dev/eda_led", done: (sh) => ran(sh, /^echo\s+1\s*>\s*\/dev\/eda_led/) },
+      { text: "Read the LED state back from the driver.", hint: "cat /dev/eda_led", done: (sh) => ran(sh, /^cat\s+\/dev\/eda_led/) },
+      {
+        text: "Add a feature: make echo t > /dev/eda_led toggle the LED. Open eda_led.c, replace it with the code below (only eda_led_write changed), rebuild, reload the driver, and try it.",
+        hint: "nano eda_led.c   then   make   then   sudo dtoverlay -r eda-led   then   sudo rmmod eda_led   then   sudo insmod eda_led.ko   then   sudo dtoverlay eda-led.dtbo   then   echo t > /dev/eda_led",
+        code: TOGGLE_DRIVER,
+        done: (sh) => ran(sh, /^echo\s+t\s*>\s*\/dev\/eda_led/) && sh.sys.dmesg.some((l) => /eda_led: LED (on|off)/.test(l)),
+      },
+      { text: "Clean up: remove the overlay, then unload the driver.", hint: "sudo dtoverlay -r eda-led   then   sudo rmmod eda_led", done: (sh) => did(sh, "dtoverlay-r") && did(sh, "rmmod:eda_led") },
+    ],
+    mistakes: [
+      "compatible strings that differ by one character between the .dts and the driver. Nothing probes, nothing complains.",
+      "Reading or writing the user's buffer directly instead of copy_from_user/copy_to_user. On a good day an oops; on a bad day a security hole.",
+      "write() returning 0. The program assumes nothing was written and calls write again, forever. Return count.",
+      "read() that never returns 0, so cat never stops. Track *ppos, or use simple_read_from_buffer.",
+      "Hard-coding pin numbers in C (gpio_request(17)). Take them from the device tree with devm_gpiod_get.",
+      "Taking resources in probe without devm_ and forgetting one on an error path: the next load fails with -EBUSY.",
+      "Exporting the pin in /sys/class/gpio for testing and forgetting to unexport it: the driver's probe gets -EBUSY.",
+    ],
+    quickRef: [
+      ["Code", "What it's for"],
+      ["static const struct of_device_id ids[] = { { .compatible = \"eda,led\" }, { } };", "which device tree nodes this driver handles"],
+      ["module_platform_driver(drv);", "register the driver at insmod, unregister at rmmod"],
+      ["devm_gpiod_get(&pdev->dev, \"led\", GPIOD_OUT_LOW)", "take the pin from the led-gpios property"],
+      ["gpiod_set_value(led, 1)", "drive it (the active-low flag from the DT is handled for you)"],
+      ["misc_register(&misc)", "create /dev/NAME, major 10"],
+      ["copy_from_user(&c, buf, 1)", "safely take bytes from the program"],
+      ["simple_read_from_buffer(buf, count, ppos, msg, len)", "give text to the program and stop at the end"],
+      ["return -EINVAL; / return count;", "reject bad input / say how much you used"],
+      ["dev_info(&pdev->dev, \"...\")", "a log line prefixed with the driver and device"],
+    ],
+    troubleshoot: [
+      { error: "The driver loads, the node exists, but no /dev file and no probe message", why: "compatible doesn't match, or the node's status isn't \"okay\".", fix: "cat /proc/device-tree/eda-led/compatible; echo  and compare with the of_device_id table." },
+      { error: "eda_led eda-led: probe with driver eda_led failed with error -2", why: "ENOENT: something probe asked for isn't in the device tree, usually the led-gpios property (name must be <con_id>-gpios).", fix: "Check the property name in the overlay." },
+      { error: "probe with driver eda_led failed with error -16", why: "EBUSY: the GPIO is already taken, by /sys/class/gpio or another driver.", fix: "echo 17 > /sys/class/gpio/unexport, then reload the overlay." },
+      { error: "bash: /dev/eda_led: Permission denied", why: "The device file is root's, mode 0600.", fix: "Set .mode = 0666 in the miscdevice, use a udev rule, or echo 1 | sudo tee /dev/eda_led." },
+      { error: "echo: write error: Invalid argument", why: "The driver's write() returned -EINVAL: it rejected what you wrote.", fix: "Write what the driver accepts (0 or 1 here)." },
+      { error: "Unable to handle kernel access to user memory ... Internal error: Oops", why: "Kernel code touched the user's buffer directly.", fix: "Use copy_from_user / copy_to_user." },
+    ],
+    jetson: {
+      notes: [
+        "The same driver works on the Jetson Orin Nano once its node is in the device tree: build it with the board's headers, add the node through a .dtbo listed in /boot/extlinux/extlinux.conf, reboot, and insmod.",
+        "In the Jetson's device tree, GPIOs are written with NVIDIA's macros, for example <&gpio TEGRA234_MAIN_GPIO(Q, 5) GPIO_ACTIVE_HIGH>. Use gpioinfo and the developer kit's pinout to find the line for a header pin.",
+      ],
+      cmds: "make -C /lib/modules/$(uname -r)/build M=$(pwd) modules\nsudo insmod eda_led.ko\ndmesg | tail\necho 1 | sudo tee /dev/eda_led",
+    },
+    interview: [
+      { q: "Walk me through what happens when a platform driver is loaded.", a: "module_platform_driver registers the platform_driver with the driver core. The core walks the platform devices (created from device tree nodes) and compares each node's compatible with the driver's of_match_table. For each match it calls probe() with the device; probe gets resources (registers via devm_ioremap_resource, GPIOs via devm_gpiod_get, IRQs), initialises the hardware and registers an interface (char device, input device, sysfs). Returning an error leaves the device unbound." },
+      { q: "Why use copy_from_user instead of dereferencing the pointer?", a: "The pointer is a user-space address: it may be invalid, paged out, or point into kernel memory on purpose. copy_from_user checks the range belongs to user space, handles page faults safely and returns how many bytes couldn't be copied. Direct access is a security hole, and with PAN/SMAP the CPU traps it outright." },
+      { q: "What is the difference between devm_ and plain resource functions?", a: "devm_ (device-managed) resources are recorded against the struct device and released automatically, in reverse order, when probe fails or the device is unbound. It removes most cleanup code and the leaks that come with forgotten error paths." },
+      { q: "Explain major and minor numbers.", a: "Every device file has a dev_t made of a major number, which selects the driver (10 for misc, 4 for tty), and a minor number, which the driver uses to tell its devices apart. They're allocated with alloc_chrdev_region (or by misc_register) and shown by ls -l in place of the size." },
+      { q: "What should read() return, and what is *ppos for?", a: "The number of bytes copied to the user, 0 at end of file, or a negative errno. *ppos is the file position: the driver reads it to know where to continue and advances it by the bytes returned. A read that never returns 0 makes cat loop forever." },
+      { q: "GPIO descriptor API vs legacy integer API?", a: "The descriptor API (gpiod_*) takes pins from the device tree by function name (led-gpios), handles active-low flags, and keeps pin numbers out of C. The legacy integer API (gpio_request(17)) uses global numbers that change between boards and kernels; it's deprecated for new code." },
+    ],
+  },
+];
