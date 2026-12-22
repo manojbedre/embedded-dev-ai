@@ -5,6 +5,7 @@ import { LinuxSystem, modeString, type FileNode, type Proc } from "./system";
 import { decodeElf, describeElf, DEV_COMMANDS, runProgram } from "./devtools";
 import { KMOD_COMMANDS, KMOD_HELP } from "./kmod";
 import { BR_COMMANDS } from "./buildroot";
+import { YOCTO_COMMANDS } from "./yocto";
 import { describeDtb, isDtb } from "./dt";
 import { NET_COMMANDS, NET_HELP } from "./netcmds";
 import { GIT_COMMANDS } from "./git";
@@ -273,7 +274,7 @@ export class Shell {
 
   constructor(sys = new LinuxSystem()) {
     this.sys = sys;
-    this.commands = { ...COMMANDS, ...DEV_COMMANDS, ...NET_COMMANDS, ...GIT_COMMANDS, ...KMOD_COMMANDS, ...BR_COMMANDS };
+    this.commands = { ...COMMANDS, ...DEV_COMMANDS, ...NET_COMMANDS, ...GIT_COMMANDS, ...KMOD_COMMANDS, ...BR_COMMANDS, ...YOCTO_COMMANDS };
   }
 
   /** On a small image (Buildroot in QEMU) only these commands exist: BusyBox applets and what was installed. */
@@ -695,7 +696,7 @@ export class Shell {
     if (name.includes("/")) return this.runScript(name, args, io);
     const fn = this.functions.get(name);
     if (fn) return this.withArgs(name, args, () => this.execNodes(fn, io));
-    if (this.allowed && !this.allowed.has(name)) { io.err(`-sh: ${name}: not found\n(This small Linux only has BusyBox and the packages you selected in menuconfig.)\n`); return 127; }
+    if (this.allowed && !this.allowed.has(name)) { io.err(`-sh: ${name}: not found\n(This small Linux only has BusyBox and the packages that were built into its image.)\n`); return 127; }
     let c = this.commands[name];
     if (!c && this.allowed) {
       // A program installed in the image (like your own package): run it from PATH.
@@ -1404,7 +1405,7 @@ const COMMANDS: Record<string, Cmd> = {
   },
   uname: (args, _i, io, sh) => {
     const a = args.includes("-a"); const r = args.includes("-r"); const m = args.includes("-m");
-    const rel = sh.sys.qemu ? "6.12.47" : sh.sys.machine === "pc" ? "6.12.0-generic" : "6.12.0-embedded";
+    const rel = sh.sys.release ?? (sh.sys.qemu ? "6.12.47" : sh.sys.machine === "pc" ? "6.12.0-generic" : "6.12.0-embedded");
     io.out(a ? `Linux ${sh.sys.hostname} ${rel} #1 SMP PREEMPT ${sh.sys.arch} ${sh.sys.qemu ? "" : "GNU/"}Linux\n` : r ? rel + "\n" : m ? sh.sys.arch + "\n" : "Linux\n"); return 0;
   },
   hostname: (a, _i, io, sh) => { io.out(a.includes("-I") ? `${sh.sys.net.down.has(sh.sys.net.ipFor(sh.sys)) ? "" : sh.sys.net.ipFor(sh.sys) + " "}\n` : sh.sys.hostname + "\n"); return 0; },
@@ -1431,6 +1432,13 @@ const COMMANDS: Record<string, Cmd> = {
   clear: (_a, _i, io) => { io.out("\u001bc"); return 0; },
   which: (args, _i, io, sh) => { let st = 0; for (const a of args) { if (sh.commands[a]) io.out(`/usr/bin/${a}\n`); else st = 1; } return st; },
   env: (_a, _i, io, sh) => { for (const [k, v] of Object.entries(sh.sys.env)) if (!/^\d+$/.test(k)) io.out(`${k}=${v}\n`); return 0; },
+  ".": (args, i, io, sh) => COMMANDS.source(args, i, io, sh),
+  source: async (args, _i, io, sh) => {
+    if (!args[0]) { io.err("bash: source: filename argument required\n"); return 2; }
+    const n = sh.sys.find(sh.sys.resolve(args[0]));
+    if (!n || n.kind !== "file") { io.err(`bash: ${args[0]}: No such file or directory\n`); return 1; }
+    return sh.runText(n.content, args.slice(1), io, args[0]);
+  },
   export: (args, _i, _io, sh) => { for (const a of args) { const i = a.indexOf("="); if (i > 0) sh.sys.env[a.slice(0, i)] = a.slice(i + 1); } return 0; },
   sleep: async (args, _i, io) => {
     const ms = Math.min(30, Number(args[0] ?? 0)) * 1000;

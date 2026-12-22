@@ -62,7 +62,7 @@ export const BR_OPTIONS: BrOption[] = [
 const OPT = new Map(BR_OPTIONS.map((o) => [o.sym, o]));
 
 /** What every image has: BusyBox and the C library. */
-const BUSYBOX_APPLETS = ["sh", "ash", "ls", "cat", "echo", "cd", "pwd", "mkdir", "rmdir", "rm", "cp", "mv", "ln", "touch", "chmod", "chown", "ps", "top", "kill", "free", "df", "du", "uname", "hostname", "uptime", "date", "dmesg", "mount", "umount", "grep", "head", "tail", "wc", "sed", "awk", "cut", "sort", "find", "sleep", "true", "false", "test", "[", "printf", "clear", "env", "export", "which", "ip", "ifconfig", "ping", "poweroff", "reboot", "halt", "vi", "less", "more", "tr", "xargs", "id", "whoami", "basename", "dirname", "stat", "tee", "yes", "seq", "exit", "set", "unset", "read", "history", "alias", "type", "help", "lsmod", "insmod", "rmmod", "modprobe", "sync", "watch", "md5sum", "tar", "gzip", "gunzip", "wget", "nc", "udhcpc", "logger", "syslogd", "klogd", "init", "cmp", "diff", "od", "hexdump", "file"];
+export const BUSYBOX_APPLETS = ["sh", "ash", "ls", "cat", "echo", "cd", "pwd", "mkdir", "rmdir", "rm", "cp", "mv", "ln", "touch", "chmod", "chown", "ps", "top", "kill", "free", "df", "du", "uname", "hostname", "uptime", "date", "dmesg", "mount", "umount", "grep", "head", "tail", "wc", "sed", "awk", "cut", "sort", "find", "sleep", "true", "false", "test", "[", "printf", "clear", "env", "export", "which", "ip", "ifconfig", "ping", "poweroff", "reboot", "halt", "vi", "less", "more", "tr", "xargs", "id", "whoami", "basename", "dirname", "stat", "tee", "yes", "seq", "exit", "set", "unset", "read", "history", "alias", "type", "help", "lsmod", "insmod", "rmmod", "modprobe", "sync", "watch", "md5sum", "tar", "gzip", "gunzip", "wget", "nc", "udhcpc", "logger", "syslogd", "klogd", "init", "cmp", "diff", "od", "hexdump", "file"];
 export const LIBC_NAME: Record<string, string> = { BR2_TOOLCHAIN_BUILDROOT_UCLIBC: "uclibc", BR2_TOOLCHAIN_BUILDROOT_MUSL: "musl", BR2_TOOLCHAIN_BUILDROOT_GLIBC: "gnu" };
 const LIBC_KIB: Record<string, number> = { uclibc: 640, musl: 620, gnu: 4900 };
 
@@ -252,7 +252,7 @@ export function initBuildroot(sys: LinuxSystem) {
 
 // ------------------------------------------------------------------ make inside the Buildroot folder
 
-const wait = async (ms: number, io: IO) => {
+export const wait = async (ms: number, io: IO) => {
   const end = Date.now() + ms;
   while (Date.now() < end) { if (io.cancelled()) return false; await new Promise((r) => setTimeout(r, Math.min(40, end - Date.now()))); }
   return true;

@@ -122,7 +122,9 @@ export class LinuxSystem {
   hostname = "embedded-lab";
   /** A fixed prompt, such as "# " on a BusyBox console. */
   ps1?: string;
-  /** This machine is a Buildroot image running in QEMU. */
+  /** The kernel release uname -r prints, when it isn't the lab's usual one. */
+  release?: string;
+  /** This machine is a Buildroot or Yocto image running in QEMU. */
   qemu?: boolean;
   env: Record<string, string> = {
     HOME: "/home/learner", USER: "learner", SHELL: "/bin/bash", PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8",
