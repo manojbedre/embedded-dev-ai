@@ -6,7 +6,7 @@
 import type { FileNode, LinuxSystem } from "./system";
 import type { IO, Shell } from "./shell";
 import { cformat, ioc, num, readModule, sizeOfType, Return, Runtime, stripComments, tokenize, Parser, type Expr, type Host, type ModSource, type Obj, type Val, type Var } from "./kcode";
-import { compileDts, decodeDtb, encodeDtb, gpioFlagsFromProp, gpioFromProp, liveTree, platformDevices, phandles, printLive, printOverlay, printSource, propFile, propStrings, type DtNode, type Overlay } from "./dt";
+import { compileDts, decodeDtb, encodeDtb, gpioFlagsFromProp, gpioFromProp, i2cDevices, liveTree, platformDevices, phandles, printLive, printOverlay, printSource, propFile, propStrings, type DtNode, type Overlay } from "./dt";
 
 type Cmd = (args: string[], stdin: string, io: IO, sh: Shell) => Promise<number> | number;
 
@@ -18,7 +18,7 @@ const VERMAGIC = `${KVER} SMP preempt mod_unload aarch64`;
 export const ERRNO: Record<string, [number, string]> = {
   EPERM: [1, "Operation not permitted"], ENOENT: [2, "No such file or directory"], EIO: [5, "Input/output error"], ENXIO: [6, "No such device or address"],
   ENOMEM: [12, "Cannot allocate memory"], EFAULT: [14, "Bad address"], EBUSY: [16, "Device or resource busy"], EEXIST: [17, "File exists"],
-  ENOTTY: [25, "Inappropriate ioctl for device"], ENODEV: [19, "No such device"], EINVAL: [22, "Invalid argument"], ENOSPC: [28, "No space left on device"], ENOSYS: [38, "Function not implemented"],
+  EREMOTEIO: [121, "Remote I/O error"], ENOTTY: [25, "Inappropriate ioctl for device"], ENODEV: [19, "No such device"], EINVAL: [22, "Invalid argument"], ENOSPC: [28, "No space left on device"], ENOSYS: [38, "Function not implemented"],
   ETIMEDOUT: [110, "Connection timed out"], EAGAIN: [11, "Resource temporarily unavailable"], EACCES: [13, "Permission denied"],
   EINTR: [4, "Interrupted system call"], ERESTARTSYS: [512, "Interrupted system call"],
 };
@@ -129,7 +129,7 @@ export function compileModule(path: string, name: string, src0: string, local?: 
   const dir = path.slice(0, path.lastIndexOf("/"));
   if (lic === undefined) return { ok: false, stage: "modpost", msg: `ERROR: modpost: missing MODULE_LICENSE() in ${dir}/${name}.o\n(Hint: add MODULE_LICENSE("GPL"); at the end. The kernel refuses to build modules that don't say their licence.)\n` };
   if (!GPL.has(lic)) {
-    const calls = [...bare.matchAll(/\b([A-Za-z_]\w*)\s*\(/g)].map((m) => (m[1] === "module_platform_driver" ? "__platform_driver_register" : m[1]));
+    const calls = [...bare.matchAll(/\b([A-Za-z_]\w*)\s*\(/g)].map((m) => (m[1] === "module_platform_driver" ? "__platform_driver_register" : m[1] === "module_i2c_driver" ? "i2c_register_driver" : m[1]));
     const bad = calls.find((c) => GPL_ONLY.test(c));
     if (bad) return { ok: false, stage: "modpost", msg: `ERROR: modpost: GPL-incompatible module ${name}.ko uses GPL-only symbol '${bad}'\n(Hint: ${bad} is exported with EXPORT_SYMBOL_GPL, so only GPL-compatible modules may use it. Your licence is "${lic}".)\n` };
   }
@@ -147,11 +147,13 @@ export function compileModule(path: string, name: string, src0: string, local?: 
 interface Loaded {
   ko: Ko; path: string; src: ModSource; globals: Map<string, Var>; prefix: string;
   init?: string; exit?: string;
-  driver?: { name: string; compatible: string[]; probe?: string; remove?: string; groups?: string };
-  bound: Map<string, { node: DtNode; gpios: number[]; misc: string[]; attrs: string[] }>;
+  driver?: { name: string; compatible: string[]; probe?: string; remove?: string; groups?: string; bus: "platform" | "i2c" };
+  bound: Map<string, Bound>;
   misc: string[]; gpios: number[];
   /** module_param name -> global variable */
 }
+
+interface Bound { node: DtNode; gpios: number[]; misc: string[]; attrs: string[]; client?: Obj }
 
 interface KState {
   mods: Map<string, Loaded>;
@@ -219,6 +221,11 @@ export function initKernel(sys: LinuxSystem) {
   sys.writeNew("/home/learner/drivers/eda_button/eda_button.c", EDA_BUTTON_C, 0o644, "learner");
   sys.writeNew("/home/learner/drivers/eda_button/eda-button-overlay.dts", EDA_BUTTON_DTS, 0o644, "learner");
   sys.writeNew("/home/learner/drivers/eda_button/Makefile", kbuildMakefile("eda_button"), 0o644, "learner");
+  if (!sys.find("/dev/i2c-1")) { const n = sys.writeNew("/dev/i2c-1", "", 0o666, "root"); n.kind = "dev"; n.dev = "89, 1"; }
+  sys.mkdirs("/home/learner/drivers/eda_tmp102", 0o755, "learner");
+  sys.writeNew("/home/learner/drivers/eda_tmp102/eda_tmp102.c", EDA_TMP102_C, 0o644, "learner");
+  sys.writeNew("/home/learner/drivers/eda_tmp102/eda-tmp102-overlay.dts", EDA_TMP102_DTS, 0o644, "learner");
+  sys.writeNew("/home/learner/drivers/eda_tmp102/Makefile", kbuildMakefile("eda_tmp102"), 0o644, "learner");
   sys.mkdirs("/home/learner/drivers/eda_blink", 0o755, "learner");
   sys.writeNew("/home/learner/drivers/eda_blink/eda_blink.c", EDA_BLINK_C, 0o644, "learner");
   sys.writeNew("/home/learner/drivers/eda_blink/eda_blink_ioctl.h", EDA_BLINK_IOCTL_H, 0o644, "learner");
@@ -279,6 +286,13 @@ function rebuildTree(sys: LinuxSystem) {
   // platform devices
   sys.find("/sys/bus/platform")?.children.delete("devices");
   for (const d of platformDevices(st.tree)) sys.mkdirs(`/sys/bus/platform/devices/${d.dev}`, 0o755, "root");
+  sys.find("/sys/bus/i2c")?.children.delete("devices");
+  sys.mkdirs("/sys/bus/i2c/devices/i2c-1", 0o755, "root");
+  sys.writeNew("/sys/bus/i2c/devices/i2c-1/name", "embedded-lab I2C adapter\n", 0o444, "root");
+  for (const d of i2cDevices(st.tree)) {
+    sys.mkdirs(`/sys/bus/i2c/devices/${d.dev}`, 0o755, "root");
+    sys.writeNew(`/sys/bus/i2c/devices/${d.dev}/name`, (propStrings(d.node, "compatible")[0] ?? "").replace(/^[^,]*,/, "") + "\n", 0o444, "root");
+  }
   rebind(sys);
 }
 
@@ -365,6 +379,28 @@ function hostFor(sys: LinuxSystem, m: Loaded, ctx: Ctx): Host {
           if (at && typeof at === "object") { const b = m.bound.get(dev); if (b) b.attrs = b.attrs.filter((x) => x !== at.name); ctx.attrs = ctx.attrs?.filter((x) => x !== at.name); sys.find(`/sys/bus/platform/devices/${dev}`)?.children.delete(String(at.name)); }
           return 0;
         }
+        case "i2c_add_driver": case "i2c_register_driver": { const ref = a[0] && typeof a[0] === "object" && "ref" in a[0] ? a[0].ref : ""; registerDriver(sys, m, ref); return 0; }
+        case "i2c_del_driver": unregisterDriver(sys, m); return 0;
+        case "to_i2c_client": { const d = a[0] as Obj | null; return d && typeof d === "object" ? ((d.client as Obj) ?? null) : null; }
+        case "i2c_set_clientdata": { const c = a[0] as Obj | null; if (c && typeof c === "object") c.drvdata = a[1]; return 0; }
+        case "i2c_get_clientdata": { const c = a[0] as Obj | null; return c && typeof c === "object" ? ((c.drvdata as Val) ?? null) : null; }
+        case "sign_extend32": { const v = num(a[0]) >>> 0, b = num(a[1]); const sh = 31 - b; return (v << sh) >> sh; }
+        case "i2c_smbus_read_byte_data": case "i2c_smbus_read_word_data": case "i2c_smbus_read_word_swapped":
+        case "i2c_smbus_write_byte_data": case "i2c_smbus_write_word_data": case "i2c_smbus_write_word_swapped": {
+          if (ctx.atomic) sleepingInAtomic(f);
+          const c = a[0] as Obj | null;
+          if (!c || typeof c !== "object" || c.obj !== "i2c") return -22;
+          const reg = num(a[1]) & 0xff;
+          if (f.includes("read")) {
+            const w = sys.i2cRead(Number(c.bus), Number(c.addr), reg);
+            if (w === null) return -6;
+            // The chip sends its most significant byte first. SMBus "word" reads put the FIRST byte in the LOW half.
+            return f === "i2c_smbus_read_word_swapped" ? w : f === "i2c_smbus_read_byte_data" ? w >> 8 : ((w >> 8) | ((w & 0xff) << 8));
+          }
+          const v = num(a[2]) & 0xffff;
+          const w = f === "i2c_smbus_write_word_swapped" ? v : f === "i2c_smbus_write_byte_data" ? (v & 0xff) << 8 : ((v >> 8) | ((v & 0xff) << 8));
+          return sys.i2cWrite(Number(c.bus), Number(c.addr), reg, w) ? 0 : -6;
+        }
         case "timer_setup": {
           const t = a[0] && typeof a[0] === "object" && "ref" in a[0] ? a[0].ref : "";
           const fn = raw[1]?.e === "id" ? raw[1].n : "";
@@ -448,7 +484,7 @@ function hostFor(sys: LinuxSystem, m: Loaded, ctx: Ctx): Host {
         case "IS_ERR_OR_NULL": return !a[0] || (typeof a[0] === "object" && (a[0] as Obj).obj === "err") ? 1 : 0;
         case "PTR_ERR": return a[0] && typeof a[0] === "object" && (a[0] as Obj).obj === "err" ? Number((a[0] as Obj).err) : 0;
         case "ERR_PTR": return err(num(a[0]));
-        case "dev_err_probe": { const d = a[0] as Obj | null; log(`${String(d?.drv ?? m.ko.name)} ${String(d?.name ?? "")}: error ${num(a[1])}: ${cformat(String(a[2] ?? ""), a.slice(3))}`); return num(a[1]); }
+        case "dev_err_probe": { const d = a[0] as Obj | null; log(`${String(d?.drv ?? m.ko.name)} ${String(d?.name ?? "")}: error ${Object.entries(ERRNO).find(([, [k]]) => k === -num(a[1]))?.[0].replace(/^/, "-") ?? num(a[1])}: ${cformat(String(a[2] ?? ""), a.slice(3))}`); return num(a[1]); }
         case "devm_gpiod_get": case "gpiod_get": case "devm_gpiod_get_optional": case "gpiod_get_optional": {
           const node = nodeOf(a[0]);
           const con = typeof a[1] === "string" ? a[1] : "";
@@ -659,11 +695,12 @@ function ensureAttrs(sys: LinuxSystem) {
       for (const a of b.attrs) {
         const def = m.src.attrs.get(a);
         if (!def) continue;
-        const path = `/sys/bus/platform/devices/${dev}/${a}`;
+        const base = `/sys/bus/${m.driver?.bus ?? "platform"}/devices/${dev}`;
+        const path = `${base}/${a}`;
         if (sys.find(path)?.read) continue;
-        sys.mkdirs(`/sys/bus/platform/devices/${dev}`, 0o755, "root");
+        sys.mkdirs(base, 0o755, "root");
         const n = sys.writeNew(path, "", def.mode, "root");
-        const dobj = devObj(m, dev, b.node);
+        const dobj = b.client ? (b.client.dev as Obj) : devObj(m, dev, b.node);
         n.read = () => {
           if (!def.show) return `cat: ${path}: Input/output error\n`;
           m.globals.set("__sysbuf", { v: "", arr: 4096, char: true });
@@ -808,8 +845,9 @@ function registerDriver(sys: LinuxSystem, m: Loaded, ref: string) {
     probe: s.fields.get("probe"),
     remove: s.fields.get("remove") ?? s.fields.get("remove_new"),
     groups: s.fields.get("driver.dev_groups"),
+    bus: s.type === "i2c_driver" ? "i2c" : "platform",
   };
-  sys.mkdirs(`/sys/bus/platform/drivers/${m.driver.name}`, 0o755, "root");
+  sys.mkdirs(`/sys/bus/${m.driver.bus}/drivers/${m.driver.name}`, 0o755, "root");
   rebind(sys);
 }
 
@@ -823,18 +861,18 @@ function release(sys: LinuxSystem, m: Loaded, gpios: number[], misc: string[]) {
 function unregisterDriver(sys: LinuxSystem, m: Loaded) {
   if (!m.driver) return;
   for (const [dev, b] of [...m.bound]) unbind(sys, m, dev, b);
-  sys.find("/sys/bus/platform/drivers")?.children.delete(m.driver.name);
+  sys.find(`/sys/bus/${m.driver.bus}/drivers`)?.children.delete(m.driver.name);
   m.driver = undefined;
 }
 
-function unbind(sys: LinuxSystem, m: Loaded, dev: string, b: { node: DtNode; gpios: number[]; misc: string[]; attrs: string[] }) {
-  call(sys, m, m.driver?.remove, [{ obj: "pdev", name: dev, dev: devObj(m, dev, b.node) }], { comm: "rmmod", dev: { name: dev, node: b.node, drv: m.driver!.name } });
+function unbind(sys: LinuxSystem, m: Loaded, dev: string, b: Bound) {
+  call(sys, m, m.driver?.remove, [b.client ?? { obj: "pdev", name: dev, dev: devObj(m, dev, b.node) }], { comm: "rmmod", dev: { name: dev, node: b.node, drv: m.driver!.name } });
   // devm_request_irq: the IRQ is freed with the device.
   for (const [irq, r] of [...ks(sys).irqs]) if (r.mod === m.ko.name && r.devm && r.dev === dev) freeIrq(sys, irq);
-  for (const a of b.attrs) sys.find(`/sys/bus/platform/devices/${dev}`)?.children.delete(a);
+  for (const a of b.attrs) sys.find(`/sys/bus/${m.driver!.bus}/devices/${dev}`)?.children.delete(a);
   release(sys, m, b.gpios, b.misc);
   m.bound.delete(dev);
-  sys.find(`/sys/bus/platform/drivers/${m.driver!.name}`)?.children.delete(dev);
+  sys.find(`/sys/bus/${m.driver!.bus}/drivers/${m.driver!.name}`)?.children.delete(dev);
 }
 
 const devObj = (m: Loaded, dev: string, node: DtNode): Obj => ({ obj: "dev", name: dev, drv: m.driver?.name ?? m.ko.name, node, of_node: { obj: "node", node } as unknown as Val });
@@ -842,9 +880,11 @@ const devObj = (m: Loaded, dev: string, node: DtNode): Obj => ({ obj: "dev", nam
 /** Match every loaded platform driver against the live device tree: probe new matches, remove vanished ones. */
 function rebind(sys: LinuxSystem) {
   const st = ks(sys);
-  const devs = platformDevices(st.tree);
+  const pdevs = platformDevices(st.tree);
+  const idevs = i2cDevices(st.tree);
   for (const m of st.mods.values()) {
     if (!m.driver) continue;
+    const devs: { node: DtNode; dev: string; addr?: number; bus?: number }[] = m.driver.bus === "i2c" ? idevs : pdevs;
     for (const [dev, b] of [...m.bound]) if (!devs.some((d) => d.dev === dev)) unbind(sys, m, dev, b);
     for (const d of devs) {
       if (m.bound.has(d.dev)) continue;
@@ -852,7 +892,12 @@ function rebind(sys: LinuxSystem) {
       if ([...st.mods.values()].some((o) => o.bound.has(d.dev))) continue;
       const ctx: Ctx = { comm: "insmod", dev: { name: d.dev, node: d.node, drv: m.driver.name }, claimed: [], misc: [], attrs: [] };
       const pdev: Obj = { obj: "pdev", name: d.dev, dev: devObj(m, d.dev, d.node) };
-      const r = call(sys, m, m.driver.probe, [pdev], ctx);
+      let client: Obj | undefined;
+      if (m.driver.bus === "i2c") {
+        client = { obj: "i2c", name: d.dev, addr: d.addr ?? 0, bus: d.bus ?? 1, adapter: { obj: "adapter", nr: d.bus ?? 1 } };
+        client.dev = { ...devObj(m, d.dev, d.node), client };
+      }
+      const r = call(sys, m, m.driver.probe, [client ?? pdev], ctx);
       if (r.ret < 0 || r.error) {
         klog(sys, `${m.driver.name} ${d.dev}: probe with driver ${m.driver.name} failed with error ${r.ret || -22}`);
         for (const [irq, x] of [...ks(sys).irqs]) if (x.mod === m.ko.name && x.devm && x.dev === d.dev) freeIrq(sys, irq);
@@ -861,8 +906,8 @@ function rebind(sys: LinuxSystem) {
       }
       // .dev_groups: the driver core makes these sysfs files after probe() succeeds, and removes them on unbind.
       const groups = m.driver.groups ? m.src.groups.get(m.driver.groups) ?? [] : [];
-      m.bound.set(d.dev, { node: d.node, gpios: ctx.claimed!, misc: ctx.misc!, attrs: [...new Set([...ctx.attrs!, ...groups])] });
-      sys.writeNew(`/sys/bus/platform/drivers/${m.driver.name}/${d.dev}`, "", 0o777, "root").link = `../../../../devices/platform/${d.dev}`;
+      m.bound.set(d.dev, { node: d.node, gpios: ctx.claimed!, misc: ctx.misc!, attrs: [...new Set([...ctx.attrs!, ...groups])], client });
+      sys.writeNew(`/sys/bus/${m.driver.bus}/drivers/${m.driver.name}/${d.dev}`, "", 0o777, "root").link = m.driver.bus === "i2c" ? `../../../../devices/platform/soc/fe804000.i2c/i2c-1/${d.dev}` : `../../../../devices/platform/${d.dev}`;
     }
   }
   ensureAttrs(sys);
@@ -914,7 +959,7 @@ const insmod: Cmd = (args, _i, io, sh) => {
   const bare = stripComments(ko.src);
   m.init = /module_init\s*\(\s*(\w+)\s*\)/.exec(bare)?.[1];
   m.exit = /module_exit\s*\(\s*(\w+)\s*\)/.exec(bare)?.[1];
-  const pdrv = /module_platform_driver\s*\(\s*(\w+)\s*\)/.exec(bare)?.[1];
+  const pdrv = /module_(?:platform|i2c)_driver\s*\(\s*(\w+)\s*\)/.exec(bare)?.[1];
   const mdev = /module_misc_device\s*\(\s*(\w+)\s*\)/.exec(bare)?.[1];
   st.mods.set(ko.name, m);
   const ctx: Ctx = { comm: "insmod" };
@@ -954,7 +999,7 @@ const rmmod: Cmd = (args, _i, io, sh) => {
   if (!m) { io.err(`rmmod: ERROR: Module ${name} is not currently loaded\n`); return 1; }
   if (needRoot(sh)) { io.err(`rmmod: ERROR: ../libkmod/libkmod-module.c:799 kmod_module_remove_module() could not remove '${name}': Operation not permitted\nrmmod: ERROR: could not remove module ${name}: Operation not permitted\n`); return 1; }
   const bare = stripComments(m.ko.src);
-  if (!m.exit && !/module_platform_driver|module_misc_device/.test(bare)) { io.err(`rmmod: ERROR: ../libkmod/libkmod-module.c:799 kmod_module_remove_module() could not remove '${name}': Device or resource busy\nrmmod: ERROR: could not remove module ${name}: Device or resource busy\n(Hint: the module has no module_exit() function, so the kernel can't unload it. Reboot, and add an exit function.)\n`); return 1; }
+  if (!m.exit && !/module_platform_driver|module_i2c_driver|module_misc_device/.test(bare)) { io.err(`rmmod: ERROR: ../libkmod/libkmod-module.c:799 kmod_module_remove_module() could not remove '${name}': Device or resource busy\nrmmod: ERROR: could not remove module ${name}: Device or resource busy\n(Hint: the module has no module_exit() function, so the kernel can't unload it. Reboot, and add an exit function.)\n`); return 1; }
   if (m.exit) call(s, m, m.exit, [], { comm: "rmmod" });
   unregisterDriver(s, m);
   for (const [irq, r] of [...st.irqs]) {
@@ -1162,7 +1207,67 @@ export async function kbuild(args: string[], io: IO, sh: Shell): Promise<number 
   return 0;
 }
 
-export const KMOD_COMMANDS: Record<string, Cmd> = { insmod, rmmod, lsmod, modinfo, modprobe, dtc, dtoverlay };
+// ------------------------------------------------------------------ i2c-tools (the board's /dev/i2c-1)
+
+const i2cBusArg = (a: string | undefined, io: IO, sh: Shell): number | null => {
+  const bus = Number(a);
+  if (a === undefined || !/^\d+$/.test(a)) { io.err("Error: No i2c-bus specified!\n"); return null; }
+  if (bus !== 1 || !sh.sys.find("/dev/i2c-1")) { io.err(`Error: Could not open file \`/dev/i2c-${bus}' or \`/dev/i2c/${bus}': No such file or directory\n`); return null; }
+  return bus;
+};
+const boundAddr = (sys: LinuxSystem, addr: number) => [...ks(sys).mods.values()].some((m) => [...m.bound.values()].some((b) => b.client && Number(b.client.addr) === addr));
+const parseByte = (t: string | undefined) => (t === undefined ? NaN : /^0x[0-9a-f]+$/i.test(t) ? parseInt(t, 16) : /^\d+$/.test(t) ? Number(t) : NaN);
+
+const i2cdetect: Cmd = (args, _i, io, sh) => {
+  if (args.includes("-l")) { io.out("i2c-1\ti2c       \tembedded-lab I2C adapter        \tI2C adapter\n"); return 0; }
+  const rest = args.filter((x) => !x.startsWith("-"));
+  const bus = i2cBusArg(rest[0], io, sh);
+  if (bus === null) return 1;
+  if (!args.includes("-y")) { io.out(`WARNING! This program can confuse your I2C bus, cause data loss and worse!\nI will probe file /dev/i2c-${bus}.\nI will probe address range 0x08-0x77.\nContinue? [Y/n] \n(The practice terminal can't answer questions. Add -y to skip this one: i2cdetect -y ${bus})\n`); return 1; }
+  const lines = ["     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f"];
+  for (let row = 0; row < 0x80; row += 16) {
+    const cells: string[] = [];
+    for (let a = row; a < row + 16; a++) cells.push(a < 0x08 || a > 0x77 ? "  " : boundAddr(sh.sys, a) ? "UU" : sh.sys.i2cRead(bus, a, 0) !== null ? a.toString(16).padStart(2, "0") : "--");
+    lines.push(`${row.toString(16).padStart(2, "0")}: ${cells.join(" ")}`.trimEnd());
+  }
+  io.out(lines.join("\n") + "\n");
+  return 0;
+};
+
+const i2cget: Cmd = (args, _i, io, sh) => {
+  const force = args.includes("-f");
+  const rest = args.filter((x) => !x.startsWith("-"));
+  if (rest.length < 2) { io.err("Usage: i2cget [-f] [-y] I2CBUS CHIP-ADDRESS [DATA-ADDRESS [MODE]]\n  MODE is one of:\n    b (read byte data, default)\n    w (read word data)\n"); return 1; }
+  const bus = i2cBusArg(rest[0], io, sh);
+  if (bus === null) return 1;
+  const addr = parseByte(rest[1]), reg = rest[2] === undefined ? 0 : parseByte(rest[2]), mode = rest[3] ?? "b";
+  if (!(addr >= 0x08 && addr <= 0x77)) { io.err(`Error: Chip address invalid!\n`); return 1; }
+  if (!(reg >= 0 && reg <= 0xff)) { io.err("Error: Data address invalid!\n"); return 1; }
+  if (!args.includes("-y")) { io.out(`WARNING! This program can confuse your I2C bus, cause data loss and worse!\nI will read from device file /dev/i2c-${bus}, chip address 0x${addr.toString(16).padStart(2, "0")}, data address 0x${reg.toString(16).padStart(2, "0")}, using ${mode === "w" ? "read word data" : "read byte data"}.\nContinue? [Y/n] \n(Add -y to skip this question.)\n`); return 1; }
+  if (boundAddr(sh.sys, addr) && !force) { io.err(`Error: Could not set address to 0x${addr.toString(16).padStart(2, "0")}: Device or resource busy\n(A kernel driver owns this chip. Read it through the driver's files, or add -f to force, which can confuse the driver.)\n`); return 1; }
+  const w = sh.sys.i2cRead(bus, addr, reg);
+  if (w === null) { io.err("Error: Read failed\n"); return 2; }
+  if (mode === "w") io.out(`0x${((w >> 8) | ((w & 0xff) << 8)).toString(16).padStart(4, "0")}\n`); // SMBus word: first byte (MSB) in the low half
+  else io.out(`0x${(w >> 8).toString(16).padStart(2, "0")}\n`);
+  return 0;
+};
+
+const i2cset: Cmd = (args, _i, io, sh) => {
+  const force = args.includes("-f");
+  const rest = args.filter((x) => !x.startsWith("-"));
+  if (rest.length < 4) { io.err("Usage: i2cset [-f] [-y] I2CBUS CHIP-ADDRESS DATA-ADDRESS VALUE [MODE]\n"); return 1; }
+  const bus = i2cBusArg(rest[0], io, sh);
+  if (bus === null) return 1;
+  const addr = parseByte(rest[1]), reg = parseByte(rest[2]), val = parseByte(rest[3]), mode = rest[4] ?? "b";
+  if (!args.includes("-y")) { io.out("WARNING! This program can confuse your I2C bus, cause data loss and worse!\nContinue? [Y/n] \n(Add -y to skip this question.)\n"); return 1; }
+  if (boundAddr(sh.sys, addr) && !force) { io.err(`Error: Could not set address to 0x${addr.toString(16).padStart(2, "0")}: Device or resource busy\n`); return 1; }
+  // SMBus word write: the low byte goes on the wire first
+  const w = mode === "w" ? ((val & 0xff) << 8) | ((val >> 8) & 0xff) : (val & 0xff) << 8;
+  if (!sh.sys.i2cWrite(bus, addr, reg, w)) { io.err("Error: Write failed\n"); return 1; }
+  return 0;
+};
+
+export const KMOD_COMMANDS: Record<string, Cmd> = { insmod, rmmod, lsmod, modinfo, modprobe, dtc, dtoverlay, i2cdetect, i2cget, i2cset };
 export const KMOD_HELP: Record<string, string> = {
   insmod: "load a kernel module (sudo insmod hello.ko count=3)", rmmod: "unload a kernel module (sudo rmmod hello)", lsmod: "list loaded kernel modules",
   modinfo: "show a module's details (modinfo hello.ko)", modprobe: "load an installed module by name, with its dependencies",
@@ -1710,4 +1815,107 @@ int main(int argc, char *argv[])
     close(fd);
     return 0;
 }
+`;
+
+export const EDA_TMP102_C = `// eda_tmp102.c: a driver for the TMP102 temperature sensor on I2C bus 1.
+// The device tree says where the chip is (compatible = "eda,tmp102", reg = <0x48>);
+// the I2C core then calls probe() with an i2c_client for it.
+// Read the temperature in millidegrees Celsius:
+//   cat /sys/bus/i2c/devices/1-0048/temp
+#include <linux/module.h>
+#include <linux/i2c.h>
+#include <linux/of.h>
+#include <linux/bitops.h>
+
+#define TMP102_TEMP     0x00        /* temperature register (read only) */
+#define TMP102_CONFIG   0x01        /* configuration register */
+
+static ssize_t temp_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct i2c_client *client = to_i2c_client(dev);
+    int raw, mc;
+
+    /* The chip sends the most significant byte first: use the _swapped read */
+    raw = i2c_smbus_read_word_swapped(client, TMP102_TEMP);
+    if (raw < 0)
+        return raw;                 /* the I2C transfer failed */
+
+    /* 12-bit two's complement in bits 15..4, 0.0625 degrees per step */
+    mc = sign_extend32(raw >> 4, 11) * 625 / 10;
+    return sysfs_emit(buf, "%d\\n", mc);
+}
+static DEVICE_ATTR_RO(temp);
+
+static ssize_t config_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct i2c_client *client = to_i2c_client(dev);
+    int cfg = i2c_smbus_read_word_swapped(client, TMP102_CONFIG);
+
+    if (cfg < 0)
+        return cfg;
+    return sysfs_emit(buf, "0x%04x\\n", cfg);
+}
+static DEVICE_ATTR_RO(config);
+
+static struct attribute *eda_tmp102_attrs[] = {
+    &dev_attr_temp.attr,
+    &dev_attr_config.attr,
+    NULL,
+};
+ATTRIBUTE_GROUPS(eda_tmp102);
+
+static int eda_tmp102_probe(struct i2c_client *client)
+{
+    int cfg;
+
+    /* Talk to the chip once: if nothing answers at this address, don't bind */
+    cfg = i2c_smbus_read_word_swapped(client, TMP102_CONFIG);
+    if (cfg < 0)
+        return dev_err_probe(&client->dev, cfg, "no TMP102 at 0x%02x\\n", client->addr);
+
+    dev_info(&client->dev, "TMP102 at 0x%02x, config 0x%04x\\n", client->addr, cfg);
+    return 0;
+}
+
+static void eda_tmp102_remove(struct i2c_client *client)
+{
+    dev_info(&client->dev, "removed\\n");
+}
+
+static const struct of_device_id eda_tmp102_ids[] = {
+    { .compatible = "eda,tmp102" },
+    { }
+};
+MODULE_DEVICE_TABLE(of, eda_tmp102_ids);
+
+static struct i2c_driver eda_tmp102_driver = {
+    .probe  = eda_tmp102_probe,
+    .remove = eda_tmp102_remove,
+    .driver = {
+        .name           = "eda_tmp102",
+        .of_match_table = eda_tmp102_ids,
+        .dev_groups     = eda_tmp102_groups,
+    },
+};
+module_i2c_driver(eda_tmp102_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("TMP102 temperature sensor on I2C");
+`;
+
+export const EDA_TMP102_DTS = `/dts-v1/;
+/plugin/;
+
+/* A TMP102 sensor on I2C bus 1 at address 0x48 (its ADD0 pin tied to ground).
+   An I2C device's reg is its 7-bit address, so the bus needs
+   #address-cells = 1 (one number) and #size-cells = 0 (no size). */
+&i2c1 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	temp-sensor@48 {
+		compatible = "eda,tmp102";
+		reg = <0x48>;
+	};
+};
 `;

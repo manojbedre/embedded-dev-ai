@@ -184,10 +184,10 @@ export function parse(text: string): Node[] {
   return nodes;
 }
 
-/** Integer arithmetic for $(( )): + - * / % ** comparisons && || ! and parentheses. */
+/** Integer arithmetic for $(( )): + - * / % ** << >> & | ^ ~ comparisons && || ! parentheses, and 0x hex numbers. */
 export function arith(expr: string, env: Record<string, string>): number {
   const src = expr.replace(/\$\{?([A-Za-z_]\w*|\d+|#)\}?/g, (_m, n) => env[n] || "0");
-  const toks = src.match(/\d+|[A-Za-z_]\w*|\*\*|<=|>=|==|!=|&&|\|\||[-+*/%()<>!]/g) ?? [];
+  const toks = src.match(/0[xX][0-9a-fA-F]+|\d+|[A-Za-z_]\w*|\*\*|<<|>>|<=|>=|==|!=|&&|\|\||[-+*/%()<>!&|^~]/g) ?? [];
   let p = 0;
   const peek = () => toks[p];
   const bin = (next: () => number, ops: Record<string, (a: number, b: number) => number>) => () => {
@@ -202,6 +202,8 @@ export function arith(expr: string, env: Record<string, string>): number {
     if (t === "-") return -atom();
     if (t === "+") return atom();
     if (t === "!") return atom() ? 0 : 1;
+    if (t === "~") return ~atom();
+    if (/^0[xX]/.test(t)) return parseInt(t, 16);
     if (/^\d+$/.test(t)) return parseInt(t, 10);
     if (/^[A-Za-z_]/.test(t)) return parseInt(env[t] || "0", 10) || 0;
     throw new Error(`arithmetic: unexpected '${t}'`);
@@ -209,8 +211,12 @@ export function arith(expr: string, env: Record<string, string>): number {
   const pow = (): number => { const a = atom(); if (peek() === "**") { p++; return a ** pow(); } return a; };
   const mul = bin(pow, { "*": (a, b) => a * b, "/": (a, b) => { if (!b) throw new Error("division by 0"); return Math.trunc(a / b); }, "%": (a, b) => { if (!b) throw new Error("division by 0"); return a % b; } });
   const add = bin(mul, { "+": (a, b) => a + b, "-": (a, b) => a - b });
-  const cmp = bin(add, { "<": (a, b) => +(a < b), ">": (a, b) => +(a > b), "<=": (a, b) => +(a <= b), ">=": (a, b) => +(a >= b), "==": (a, b) => +(a === b), "!=": (a, b) => +(a !== b) });
-  const and = bin(cmp, { "&&": (a, b) => +(!!a && !!b) });
+  const shift = bin(add, { "<<": (a, b) => a << b, ">>": (a, b) => a >> b });
+  const cmp = bin(shift, { "<": (a, b) => +(a < b), ">": (a, b) => +(a > b), "<=": (a, b) => +(a <= b), ">=": (a, b) => +(a >= b), "==": (a, b) => +(a === b), "!=": (a, b) => +(a !== b) });
+  const band = bin(cmp, { "&": (a, b) => a & b });
+  const bxor = bin(band, { "^": (a, b) => a ^ b });
+  const bor = bin(bxor, { "|": (a, b) => a | b });
+  const and = bin(bor, { "&&": (a, b) => +(!!a && !!b) });
   const or = bin(and, { "||": (a, b) => +(!!a || !!b) });
   const v = or();
   if (p < toks.length) throw new Error(`arithmetic: unexpected '${toks[p]}'`);

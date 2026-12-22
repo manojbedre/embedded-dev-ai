@@ -856,3 +856,173 @@ DRIVER_LESSONS.push({
     { q: "del_timer vs del_timer_sync (timer_delete vs timer_delete_sync)?", a: "The plain version deactivates a pending timer but returns immediately, even if the function is running on another CPU right now. The _sync version also waits for a running function to finish, so it's the one to use before freeing data the timer uses or unloading the module. It must not be called from the timer function itself or while holding a lock that function takes." },
   ],
 });
+
+// ------------------------------------------------------------------ 29: an I2C sensor driver
+
+const T_SETUP = "cd drivers/eda_tmp102\nmake >/dev/null\nsudo insmod eda_tmp102.ko\ndtc -@ -I dts -O dtb -o eda-tmp102.dtbo eda-tmp102-overlay.dts\nsudo dtoverlay eda-tmp102.dtbo";
+const TDEV = "/sys/bus/i2c/devices/1-0048";
+
+DRIVER_LESSONS.push({
+  slug: "i2c-driver",
+  track: "Kernel and drivers",
+  hardware: true,
+  sensor: true,
+  title: "29. An I2C sensor driver",
+  goal: "Find a TMP102 temperature sensor on the I2C bus, read its registers by hand with i2c-tools, then write the kernel driver for it: described in the device tree, matched by the I2C core, read with SMBus calls, and shown in sysfs.",
+  why: "Sensors, EEPROMs, PMICs, touch controllers and IO expanders are nearly all I2C. Writing or fixing an I2C client driver is everyday embedded Linux work, and byte order, addressing and the device tree are where it usually goes wrong.",
+  terms: [
+    { term: "I2C", meaning: "A two-wire bus (SDA data, SCL clock) shared by many chips. The board's controller is the master; each chip answers to its own 7-bit address." },
+    { term: "7-bit address", meaning: "Each chip's number on the bus, such as 0x48. Often set partly by pins on the chip (the TMP102's ADD0 pin picks 0x48 to 0x4B)." },
+    { term: "Register", meaning: "A numbered value inside the chip. You write the register number, then read or write its data. The TMP102 has four 16-bit registers." },
+    { term: "ACK / NACK", meaning: "After each byte the receiver pulls SDA low (ACK). If no chip has that address, nobody does (NACK) and the transfer fails with -ENXIO." },
+    { term: "SMBus", meaning: "A stricter subset of I2C with standard transfers: read a byte, read a word (16 bits), and so on. Linux has ready-made calls for each: i2c_smbus_read_word_data() and friends." },
+    { term: "i2c-tools", meaning: "Command-line programs for poking a bus from user space: i2cdetect (scan), i2cget (read), i2cset (write), i2cdump." },
+    { term: "i2c_client", meaning: "The kernel's object for one chip on one bus. The I2C core creates it from the device tree and passes it to your probe()." },
+    { term: "i2c_driver", meaning: "Like platform_driver, but for I2C chips. module_i2c_driver() registers it." },
+    { term: "Byte order (endianness)", meaning: "Which byte of a 16-bit value comes first. The TMP102 sends the most significant byte first; SMBus word reads expect the least significant first." },
+    { term: "Two's complement", meaning: "How negative numbers are stored. The TMP102's 12-bit temperature uses it, so -10 °C is 0xF60, and sign_extend32() turns it into a proper negative int." },
+  ],
+  concepts: [
+    {
+      title: "I2C in two minutes",
+      layer: "hardware",
+      body: [
+        "I2C needs two wires plus ground: SDA carries data, SCL the clock. Both have pull-up resistors to 3.3 V, and every chip only ever pulls them low, so many chips can share them safely. The usual speeds are 100 kHz and 400 kHz.",
+        "Every transfer starts with the master sending an address. The chip with that address acknowledges; the others stay quiet. To read a register, the master writes the register number, then reads the bytes back.",
+        "This board's bus 1 has a TMP102 temperature sensor at 0x48. Its registers: 0x00 temperature (read only), 0x01 configuration, 0x02 and 0x03 the low and high alarm limits. Each is 16 bits, most significant byte first. The slider in the panel sets the temperature the chip measures.",
+      ],
+      table: [
+        ["Register", "Name", "Contents"],
+        ["0x00", "Temperature", "12-bit two's complement in bits 15..4, 0.0625 °C per step"],
+        ["0x01", "Configuration", "0x60A0 at power-up: 12-bit, continuous conversion, 4 Hz"],
+        ["0x02", "T_LOW", "alarm off below this (75 °C at power-up)"],
+        ["0x03", "T_HIGH", "alarm on above this (80 °C at power-up)"],
+      ],
+      examples: [
+        { title: "Which buses are there?", cmd: "i2cdetect -l\nls /dev/i2c*", out: "i2c-1\ti2c       \tembedded-lab I2C adapter        \tI2C adapter\n/dev/i2c-1", note: "One I2C bus, number 1. /dev/i2c-1 is the i2c-dev interface that i2c-tools use." },
+        { title: "Scan bus 1", cmd: "i2cdetect -y 1", out: "     0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f\n00:                         -- -- -- -- -- -- -- --\n10: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --\n20: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --\n30: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --\n40: -- -- -- -- -- -- -- -- 48 -- -- -- -- -- -- --\n50: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --\n60: -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --\n70: -- -- -- -- -- -- -- --", note: "i2cdetect tries every address. Only 0x48 answered: that's the TMP102. -y skips the \"are you sure\" question (scanning can upset some chips)." },
+      ],
+    },
+    {
+      title: "Reading the chip by hand",
+      layer: "user",
+      body: [
+        "i2cget -y 1 0x48 0x00 w reads register 0x00 as an SMBus word. Before writing a driver, always check the chip like this: it proves the wiring, the address and your reading of the datasheet.",
+        "Look closely at the answer, 0x8018. SMBus word reads take the first byte that arrives as the low byte. The TMP102 sends its high byte first, so the two bytes come out swapped. The real register value is 0x1880.",
+        "0x1880 >> 4 is 0x188, 392 steps. 392 × 0.0625 = 24.5 °C. The kernel doesn't do floating point, so drivers work in millidegrees: 392 × 625 / 10 = 24500.",
+      ],
+      examples: [
+        { title: "Read the temperature register", cmd: "i2cget -y 1 0x48 0x00 w\ni2cget -y 1 0x48 0x00", out: "0x8018\n0x18", note: "As a word: bytes swapped. As one byte (the default mode): just the first byte, 0x18, which is 24 °C in whole degrees." },
+        { title: "Undo the swap and convert", cmd: "echo $(( 0x1880 >> 4 ))\necho $(( (0x1880 >> 4) * 625 / 10 ))", out: "392\n24500", note: "392 steps, 24500 millidegrees: 24.5 °C. Move the slider and read again to see it change." },
+        { title: "Nobody at that address", cmd: "i2cget -y 1 0x49 0x00 w", out: "Error: Read failed", note: "No chip acknowledged 0x49. A wrong address, a missing pull-up or bad wiring all look like this." },
+        { title: "The configuration register", cmd: "i2cget -y 1 0x48 0x01 w", out: "0xa060", note: "0xa060 swapped is 0x60A0, the power-up value from the datasheet. A good first check that you're talking to the right chip." },
+      ],
+    },
+    {
+      title: "Describing the chip in the device tree",
+      layer: "boot",
+      body: [
+        "Unlike USB or PCI, I2C chips can't announce themselves: the kernel has to be told they exist. The overlay adds a child node to the bus node &i2c1. Its reg is the chip's 7-bit address, and compatible names the driver.",
+        "#address-cells = <1> and #size-cells = <0> describe how children of this bus are addressed: one number, no size. The I2C core turns the node into an i2c_client named BUS-00ADDR, 1-0048, under /sys/bus/i2c/devices.",
+      ],
+      examples: [
+        { title: "Apply the overlay", cmd: "cd drivers/eda_tmp102\ndtc -@ -I dts -O dtb -o eda-tmp102.dtbo eda-tmp102-overlay.dts\nsudo dtoverlay eda-tmp102.dtbo\nls /sys/bus/i2c/devices\ncat /sys/bus/i2c/devices/1-0048/name", out: "1-0048/  i2c-1/\ntmp102", note: "The device exists now, with the name from its compatible. No driver is bound yet." },
+      ],
+    },
+    {
+      title: "The i2c_driver",
+      layer: "kernel",
+      body: [
+        "eda_tmp102.c is shaped like the platform drivers in lessons 26 to 28: an of_device_id table, probe() and remove(), and module_i2c_driver() instead of module_platform_driver(). probe() gets the struct i2c_client: client->addr is the address, &client->dev the device for dev_info and dev_err_probe.",
+        "A good probe() talks to the chip once before saying yes. Here it reads the configuration register. If the read fails, the chip isn't there (or isn't working), and returning the error means the driver doesn't bind to a device it can't use.",
+        "The temperature appears through a read-only sysfs attribute, DEVICE_ATTR_RO(temp). Its temp_show() reads the chip on every cat, so the value is always fresh. to_i2c_client(dev) gets from the device back to the client.",
+      ],
+      examples: [
+        { title: "Load the driver: probe talks to the chip", cmd: `${T_SETUP}\ndmesg -t | tail -1\nls ${TDEV}\ncat ${TDEV}/temp`, out: "eda_tmp102 1-0048: TMP102 at 0x48, config 0x60a0\nconfig  name  temp\n24500", note: "probe() read the configuration register to make sure the chip answers. temp is in millidegrees: 24.5 °C." },
+        { title: "The driver owns the chip now", cmd: `${T_SETUP}\ni2cdetect -y 1 | grep 40:\ni2cget -y 1 0x48 0x00 w`, out: "40: -- -- -- -- -- -- -- -- UU -- -- -- -- -- -- --\nError: Could not set address to 0x48: Device or resource busy\n(A kernel driver owns this chip. Read it through the driver's files, or add -f to force, which can confuse the driver.)", note: "UU means \"a kernel driver uses this address\". i2c-tools then refuse to touch it, so they can't confuse the driver." },
+        { title: "Wrong address in the device tree", cmd: "cd drivers/eda_tmp102\nsed -i 's/0x48/0x49/; s/@48/@49/' eda-tmp102-overlay.dts\ncd ~\n" + T_SETUP + "\ndmesg -t | tail -2", out: "eda_tmp102 1-0049: error -ENXIO: no TMP102 at 0x49\neda_tmp102 1-0049: probe with driver eda_tmp102 failed with error -6", note: "-ENXIO: nothing answered at 0x49. probe() refused, so there are no files to read. This is why probe() checks the chip." },
+      ],
+    },
+    {
+      title: "SMBus calls and byte order",
+      layer: "kernel",
+      body: [
+        "i2c_smbus_read_word_data(client, reg) has the same byte order as i2cget ... w: first byte low. For chips that send the high byte first, like the TMP102 and most sensors, use i2c_smbus_read_word_swapped(), which returns the register as the datasheet shows it. The same pair exists for writes.",
+        "The result is negative on failure (an errno), so check it before using it, and return it from show(): cat then prints the error.",
+        "The TMP102 stores the temperature as 12-bit two's complement. raw >> 4 gives the 12 bits; sign_extend32(value, 11) copies bit 11 into all the higher bits, so 0xF60 becomes -160. Without it, -10 °C would read as +246 °C.",
+        "These calls sleep while the bus transfer runs, so they're only allowed in process context: probe, show/store, read/write, a threaded IRQ or a workqueue. Never in a timer or a hard interrupt handler.",
+      ],
+      examples: [
+        { title: "The classic bug: forgetting _swapped", cmd: "cd drivers/eda_tmp102\nsed -i 's/raw = i2c_smbus_read_word_swapped/raw = i2c_smbus_read_word_data/' eda_tmp102.c\ncd ~\n" + T_SETUP + `\ncat ${TDEV}/temp`, out: "-127937", note: "-127.9 °C at room temperature. The bytes were swapped (0x8018), bit 15 looked like a sign bit, and the result is nonsense. If a sensor reads wildly wrong, suspect byte order first." },
+        { title: "Below zero", cmd: "(move the slider to -10 °C)\ncat " + TDEV + "/temp", out: "-10000", note: "0xF60 in 12 bits. sign_extend32() makes it -160 steps, × 62.5 = -10000 m°C.", check: false },
+      ],
+    },
+    {
+      title: "In real products: hwmon, IIO and regmap",
+      layer: "kernel",
+      body: [
+        "The kernel already has a TMP102 driver, drivers/hwmon/tmp102.c. It registers with the hwmon subsystem, so the temperature appears as temp1_input in /sys/class/hwmon/hwmonN, where the sensors command and every monitoring tool find it. A real product would use it with compatible = \"ti,tmp102\".",
+        "Sensors that measure faster things (accelerometers, ADCs, light) use the IIO subsystem instead, which adds buffers and triggers. And most real drivers use regmap on top of I2C: it handles byte order, caching and register access rules for you, and the same driver can then work over SPI too.",
+        "What you wrote in this lesson is what those are built from: a device tree node, an i2c_driver that matches it, a careful probe(), SMBus reads with the right byte order, and sysfs to show the result.",
+      ],
+      examples: [
+        { title: "The kernel's own driver, on a real board", cmd: "sensors\n(with compatible = \"ti,tmp102\" and the hwmon driver)", out: "tmp102-i2c-1-48\nAdapter: embedded-lab I2C adapter\ntemp1:        +24.5°C  (high = +80.0°C, hyst = +75.0°C)", note: "The 80 and 75 come from the T_HIGH and T_LOW registers you saw in the table.", check: false },
+      ],
+    },
+  ],
+  tasks: [
+    { text: "Scan I2C bus 1 and find the sensor's address.", hint: "i2cdetect -y 1", done: (sh) => ran(sh, /^i2cdetect\s+(-y\s+1|1\s+-y)\b/) },
+    { text: "Read the temperature register (0x00) as a word with i2cget. Work out the temperature: swap the bytes, shift right by 4, multiply by 0.0625.", hint: "i2cget -y 1 0x48 0x00 w", done: (sh) => ran(sh, /^i2cget\s+-y\s+1\s+0x48\s+0x0?0\s+w\b/) },
+    { text: "Build the eda_tmp102 driver, load it, and apply its overlay.", hint: "cd ~/drivers/eda_tmp102   then   make   then   sudo insmod eda_tmp102.ko   then   dtc -@ -I dts -O dtb -o eda-tmp102.dtbo eda-tmp102-overlay.dts   then   sudo dtoverlay eda-tmp102.dtbo", done: (sh) => kernelState(sh.sys).bound.includes("1-0048") },
+    { text: `Read the temperature through the driver, move the slider in the panel to 30 °C, and read it again.`, hint: `cat ${TDEV}/temp   then   set the temperature slider to 30 °C   then   cat ${TDEV}/temp`, done: (sh) => sh.log.filter((e) => /^cat\s+\S*1-0048\/temp\b/.test(e.line.trim()) && e.status === 0).length >= 2 && Math.abs(sh.sys.tempC - 24.5) > 1 },
+    { text: "Clean up: remove the overlay, then unload the driver.", hint: "sudo dtoverlay -r eda-tmp102   then   sudo rmmod eda_tmp102", done: (sh) => did(sh, "rmmod:eda_tmp102") && !kernelState(sh.sys).bound.includes("1-0048") },
+  ],
+  mistakes: [
+    "Using i2c_smbus_read_word_data() on a chip that sends the high byte first. Use _swapped, or regmap.",
+    "Forgetting sign extension for signed registers: negative temperatures read as huge positive ones.",
+    "Using floating point in the kernel. Work in millidegrees (or millivolts, micro-units...).",
+    "Not checking the SMBus return value: a negative errno used as a temperature.",
+    "Writing the 8-bit address (0x90) from a datasheet's bus diagram into reg. Linux wants the 7-bit address, 0x48.",
+    "Missing #address-cells/#size-cells on the bus node, so dtc warns and reg is read wrongly.",
+    "Calling I2C functions from a timer or hard IRQ handler. They sleep: use a threaded IRQ or workqueue.",
+    "Leaving i2c-tools poking a chip a driver owns (i2cget -f). Fine for debugging, but it can confuse the driver.",
+  ],
+  quickRef: [
+    ["Command / code", "What it's for"],
+    ["i2cdetect -y 1", "scan bus 1 (UU = a driver owns it)"],
+    ["i2cget -y 1 0x48 0x00 w", "read register 0x00 as an SMBus word (first byte low)"],
+    ["i2cset -y 1 0x48 0x01 0x60a0 w", "write a word register"],
+    ["&i2c1 { #address-cells = <1>; #size-cells = <0>; sensor@48 { compatible = \"...\"; reg = <0x48>; }; };", "a chip on bus 1 at 0x48"],
+    ["static int drv_probe(struct i2c_client *client)", "probe for an I2C chip; client->addr, &client->dev"],
+    ["module_i2c_driver(drv);", "register the i2c_driver"],
+    ["i2c_smbus_read_word_swapped(client, reg)", "16-bit register, high byte first (most sensors)"],
+    ["i2c_smbus_read_byte_data(client, reg)", "8-bit register"],
+    ["to_i2c_client(dev)", "from a struct device (in show/store) back to the client"],
+    ["sign_extend32(raw >> 4, 11)", "12-bit two's complement to int"],
+  ],
+  troubleshoot: [
+    { error: "i2cdetect shows -- where the chip should be", why: "Wrong bus or address, chip not powered, SDA/SCL swapped, or no pull-up resistors.", fix: "Check the address pins in the datasheet, the wiring, and that the bus is enabled in the device tree." },
+    { error: "Error: Could not set address to 0x48: Device or resource busy", why: "A kernel driver is bound to that chip (UU in i2cdetect).", fix: "Use the driver's sysfs files, unbind the driver, or i2cget -f for a one-off debug read." },
+    { error: "probe with driver ... failed with error -6", why: "-ENXIO: the chip didn't acknowledge its address. Usually reg in the device tree is wrong.", fix: "Run i2cdetect without the driver loaded and use the address it shows." },
+    { error: "The driver is loaded but probe never runs", why: "No device node matches: compatible differs, the node isn't under the right bus, or the bus is disabled.", fix: "ls /sys/bus/i2c/devices; compare compatible strings; check status = \"okay\" on the bus." },
+    { error: "Temperature reads -127 °C or other nonsense", why: "Byte order: i2c_smbus_read_word_data() on a big-endian register.", fix: "Use i2c_smbus_read_word_swapped()." },
+    { error: "Negative temperatures read around +250 °C", why: "No sign extension of the 12-bit value.", fix: "sign_extend32(raw >> 4, 11)." },
+    { error: "BUG: sleeping function called from invalid context in i2c_smbus_...", why: "An I2C call from a timer or hard interrupt handler.", fix: "Move it to a threaded IRQ, a workqueue, or show()." },
+  ],
+  jetson: {
+    notes: [
+      "The Jetson Orin Nano's 40-pin header has I2C on pins 3 (SDA) and 5 (SCL), which is bus 7 in Linux (i2cdetect -l lists them all, with their Tegra names). Wire a TMP102 board there, with 3.3 V and GND, and scan it: sudo i2cdetect -y -r 7.",
+      "In the overlay, target that bus's node instead of &i2c1 (for example &gen8_i2c on recent JetPack; check with ls /proc/device-tree/bus@0/ and the board's pinmux docs). The driver code doesn't change at all, which is the point of the device tree.",
+    ],
+    cmds: "sudo apt install i2c-tools\nsudo i2cdetect -y -r 7\nsudo i2cget -y 7 0x48 0x00 w\nmake -C /lib/modules/$(uname -r)/build M=$(pwd) modules\nsudo insmod eda_tmp102.ko\ncat /sys/bus/i2c/devices/7-0048/temp",
+  },
+  interview: [
+    { q: "Walk through how an I2C client driver gets probed.", a: "The device tree has a child node under the I2C controller with compatible and reg (the 7-bit address). When the controller's driver registers the adapter, the I2C core creates an i2c_client for each child. When an i2c_driver with a matching of_match_table registers (module_i2c_driver), the core calls its probe() with that client. probe() should verify the chip responds, set up state, and return 0 or an errno." },
+    { q: "What does i2cdetect actually do, and what does UU mean?", a: "For each address it tries a quick transfer (a write-quick or a read-byte) and watches for an ACK; addresses that acknowledge are printed. UU means the address is in use by a kernel driver, so i2cdetect skipped it rather than disturbing it." },
+    { q: "Why might a 16-bit register read come back with its bytes swapped?", a: "SMBus defines word transfers as low byte first, but many chips send the high byte first. i2c_smbus_read_word_data() follows SMBus, so on those chips the value is byte-swapped. Use i2c_smbus_read_word_swapped() (or regmap with the right val_format_endian) to get the value as the datasheet shows it." },
+    { q: "How do you handle a 12-bit signed value from a sensor?", a: "Extract the bits (here raw >> 4), then sign-extend from bit 11 with sign_extend32(v, 11), and scale with integer maths into milli-units, since the kernel avoids floating point." },
+    { q: "I2C vs SPI: when do you pick each?", a: "I2C: two wires shared by many chips with addresses, slower (100 kHz-1 MHz), good for sensors and configuration. SPI: four wires plus a chip select per device, full duplex and much faster (tens of MHz), no addressing or acknowledgements, good for displays, flash and fast ADCs." },
+    { q: "Why use regmap in an I2C driver?", a: "It abstracts register access: byte order and register/value widths, a register cache (fewer bus transfers, suspend/resume restore), read-only/volatile register rules, debugfs dumps, and the same driver can support I2C and SPI variants of a chip by changing only the regmap init." },
+    { q: "Can you read an I2C sensor in an interrupt handler?", a: "Not in the hard handler: I2C transfers sleep while the controller works. Use request_threaded_irq with IRQF_ONESHOT and do the I2C reads in the thread function, which runs in process context." },
+  ],
+});

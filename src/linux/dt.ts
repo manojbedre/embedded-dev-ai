@@ -405,3 +405,26 @@ export function gpioFromProp(n: DtNode, con: string): number | "missing" | "bad"
   if (!("c" in v) || v.c[0] !== "&gpio" || typeof v.c[1] !== "number") return "bad";
   return v.c[1];
 }
+
+/** Devices on the I2C buses: children of an enabled I2C controller, named BUS-00ADDR like the kernel does (1-0048). */
+export function i2cDevices(root: DtNode): { path: string; node: DtNode; dev: string; bus: number; addr: number }[] {
+  const out: { path: string; node: DtNode; dev: string; bus: number; addr: number }[] = [];
+  const ok = (n: DtNode) => { const st = propStrings(n, "status")[0]; return !st || st === "okay" || st === "ok"; };
+  const walk = (n: DtNode, path: string) => {
+    for (const c of n.children) {
+      const p = `${path}/${c.name}`;
+      if (propStrings(c, "compatible").some((x) => /,i2c$/.test(x)) && ok(c)) {
+        const bus = c.label && /^i2c(\d+)$/.test(c.label) ? Number(c.label.slice(3)) : 1;
+        for (const d of c.children) {
+          if (!ok(d) || !propStrings(d, "compatible").length) continue;
+          const reg = prop(d, "reg");
+          const addr = reg && "c" in reg && typeof reg.c[0] === "number" ? reg.c[0] : parseInt(d.name.split("@")[1] ?? "0", 16);
+          out.push({ path: `${p}/${d.name}`, node: d, dev: `${bus}-${addr.toString(16).padStart(4, "0")}`, bus, addr });
+        }
+      }
+      walk(c, p);
+    }
+  };
+  walk(root, "");
+  return out;
+}

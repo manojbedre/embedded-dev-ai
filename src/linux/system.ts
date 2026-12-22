@@ -381,6 +381,20 @@ export class LinuxSystem {
   }
   /** Set by the kernel model: delivers a button change to a driver's interrupt handler. Returns true if one handled it. */
   buttonEdge: ((pressed: boolean) => boolean) | null = null;
+  /** The TMP102 temperature sensor at 0x48 on I2C bus 1: its temperature (the panel slider sets it) and its other registers. */
+  tempC = 24.5;
+  tmp102 = new Map<number, number>([[1, 0x60a0], [2, 0x4b00], [3, 0x5000]]);
+  /** Read a 16-bit register of an I2C chip, most significant byte first as the chip sends it; null if no chip answers (NACK). */
+  i2cRead(bus: number, addr: number, reg: number): number | null {
+    if (bus !== 1 || addr !== 0x48) return null;
+    if (reg === 0) return ((Math.round(this.tempC / 0.0625) & 0xfff) << 4) & 0xffff;
+    return this.tmp102.get(reg & 3) ?? 0;
+  }
+  i2cWrite(bus: number, addr: number, reg: number, val: number): boolean {
+    if (bus !== 1 || addr !== 0x48) return false;
+    if (reg >= 1 && reg <= 3) this.tmp102.set(reg, val & 0xffff);
+    return true;
+  }
   /** Name shown for IRQ 45 in /proc/interrupts (the driver that requested it). */
   irqName = "gpio-button";
   /** Signals sent with kill (and Ctrl+C caught by trap), for lesson checks. */

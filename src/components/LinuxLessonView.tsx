@@ -12,8 +12,9 @@ import { RaceSim } from "./RaceSim";
 import { TcpUdpSim } from "./TcpUdpSim";
 
 /** The LED on GPIO 17 and the button on GPIO 27, as the simulated board sees them. */
-function GpioPanel({ shell, tick, remote }: { shell: Shell; tick: number; remote?: boolean }) {
+function GpioPanel({ shell, tick, remote, sensor }: { shell: Shell; tick: number; remote?: boolean; sensor?: boolean }) {
   const on = shell.sys.ledOn();
+  const [temp, setTemp] = useState(shell.sys.tempC);
   const [held, setHeld] = useState(false);
   const press = (p: boolean) => { setHeld(p); shell.sys.setButton(p); };
   void tick;
@@ -43,6 +44,17 @@ function GpioPanel({ shell, tick, remote }: { shell: Shell; tick: number; remote
         </button>
         <div><b>Button</b> on GPIO 27<div className="small muted">{held ? "held: reads 0" : "released: reads 1"}</div><div className="small muted">Hold it, then read the value in the terminal.</div></div>
       </div>
+      {sensor && (
+        <div className="lx-gpio-row lx-sensor">
+          <div className="lx-chip" aria-hidden>TMP<br />102</div>
+          <div style={{ flex: 1 }}>
+            <b>Temperature sensor</b> on I2C bus 1, address 0x48
+            <input type="range" min={-40} max={125} step={0.5} value={temp} aria-label="Sensor temperature"
+              onChange={(e) => { const v = Number(e.target.value); setTemp(v); shell.sys.tempC = v; }} style={{ width: "100%" }} />
+            <div className="small muted">{temp.toFixed(1)} °C. Move it, then read the sensor again.</div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -291,7 +303,7 @@ export function LinuxLessonView({ slug }: { slug: string }) {
                 <p className="small"><b>Well done.</b> Next: <Link href={`/linux/${LINUX_LESSONS[idx + 1].slug}/`}>{LINUX_LESSONS[idx + 1].title}</Link></p>
               )}
             </div>
-            {lesson.hardware && <GpioPanel shell={lesson.machine === "pc" ? shell.board : shell} tick={tick} remote={lesson.machine === "pc"} />}
+            {lesson.hardware && <GpioPanel shell={lesson.machine === "pc" ? shell.board : shell} tick={tick} remote={lesson.machine === "pc"} sensor={lesson.sensor} />}
             <div className="small muted lx-keys">
               <b>Keys:</b> ↑ ↓ earlier commands · Tab finishes names · Ctrl+C stops a running command · Ctrl+L clears the screen
             </div>

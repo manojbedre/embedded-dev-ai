@@ -553,3 +553,5 @@ button.danger { background: var(--err); color: #fff; border-color: var(--err); }
 .fault-box { border: 1px solid #b91c1c; background: #2a0d0d; border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; }
 .fault-title { font-weight: 700; color: #fca5a5; font-size: 15px; }
 .fault-bits { margin: 2px 0 0 18px; padding: 0; }
+.lx-sensor { align-items: flex-start; }
+.lx-chip { width: 44px; height: 44px; border-radius: 4px; background: #1f2937; border: 1px solid #4b5563; color: #cbd5e1; font: 600 10px/1.2 var(--mono); display: flex; align-items: center; justify-content: center; text-align: center; flex: none; }

@@ -67,6 +67,8 @@ export interface LinuxLesson {
   mistakes: string[];
   /** Show the LED and button panel next to the terminal. */
   hardware?: boolean;
+  /** Show the TMP102 temperature slider in the board panel. */
+  sensor?: boolean;
   /** Show the Linux layer diagram at the top of the theory. */
   diagram?: "layers";
   /** A cheat sheet: the first row is the header. */

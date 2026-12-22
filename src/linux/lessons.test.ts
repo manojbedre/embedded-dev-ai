@@ -91,6 +91,11 @@ describe("linux lessons", () => {
           if (t.hint.startsWith("chmod")) await sh.run("chmod +x button.sh", io);
           if (!t.done(sh)) await runThenStop(sh, "./button.sh", () => sh.sys.setButton(true));
           sh.sys.setButton(false);
+        } else if (lesson.sensor && /temperature slider/.test(t.hint)) {
+          for (const part of t.hint.split(/\s{3}then\s{3}/)) {
+            const m = /set the temperature slider to (-?\d+)/.exec(part);
+            if (m) sh.sys.tempC = Number(m[1]); else await sh.run(part.trim(), io);
+          }
         } else if (lesson.slug === "button-irq" && /press the button in the panel/.test(t.hint)) {
           const parts = t.hint.split(/\s{3}then\s{3}/);
           const catAt = parts.findIndex((c) => c.startsWith("cat "));
