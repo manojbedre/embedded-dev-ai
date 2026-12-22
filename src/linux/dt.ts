@@ -393,6 +393,12 @@ export function propFile(v: DtVal, ph: Map<string, number>): string {
 }
 
 /** Which GPIO line a "<&gpio 17 0>" property names, or why it can't. */
+/** The flags cell of a GPIO property: 1 = GPIO_ACTIVE_LOW. */
+export function gpioFlagsFromProp(n: DtNode, con: string): number {
+  const v = prop(n, `${con}-gpios`) ?? prop(n, `${con}-gpio`);
+  return v && "c" in v && typeof v.c[2] === "number" ? v.c[2] : 0;
+}
+
 export function gpioFromProp(n: DtNode, con: string): number | "missing" | "bad" {
   const v = prop(n, `${con}-gpios`) ?? prop(n, `${con}-gpio`);
   if (!v) return "missing";

@@ -881,8 +881,15 @@ const COMMANDS: Record<string, Cmd> = {
     };
     walk(n, ""); return 0;
   },
-  cat: (args, stdin, io, sh) => {
+  cat: async (args, stdin, io, sh) => {
     const { rest } = flags(args);
+    const dev = rest.length === 1 ? sh.sys.find(sh.sys.resolve(rest[0])) : undefined;
+    if (dev?.readAsync) {
+      if (!sh.sys.can(dev, "r")) { io.err(`cat: ${rest[0]}: Permission denied\n`); return 1; }
+      const e = await dev.readAsync((t) => io.out(t), io.cancelled);
+      if (e) { (e.startsWith("cat:") ? io.err : io.out)(e); return e.startsWith("cat:") ? 1 : 0; }
+      return io.cancelled() ? 130 : 0;
+    }
     const t = inputs(sh, rest, stdin, io, "cat");
     if (t === null) return 1;
     io.out(t); return 0;
@@ -1117,7 +1124,18 @@ const COMMANDS: Record<string, Cmd> = {
     const pat = rest[0];
     if (pat === undefined) { io.err("Usage: grep [OPTION]... PATTERN [FILE]...\n"); return 2; }
     let re: RegExp;
-    try { re = new RegExp(pat, f.has("i") ? "i" : ""); } catch { re = new RegExp(pat.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), f.has("i") ? "i" : ""); }
+    // Plain grep uses basic regular expressions (GNU): \| \( \) \+ \? are the operators, bare | ( ) + ? are literal.
+    const bre = (p: string) => {
+      let o = "";
+      for (let i = 0; i < p.length; i++) {
+        const c = p[i];
+        if (c === "\\" && i + 1 < p.length) { const n = p[++i]; o += "|()+?{}".includes(n) ? n : "\\" + n; }
+        else o += "|()+?{}".includes(c) ? "\\" + c : c;
+      }
+      return o;
+    };
+    const src = f.has("E") ? pat : bre(pat);
+    try { re = new RegExp(src, f.has("i") ? "i" : ""); } catch { re = new RegExp(pat.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), f.has("i") ? "i" : ""); }
     const files = rest.slice(1);
     let found = 0;
     const scan = (text: string, label: string | null) => {

@@ -5,8 +5,8 @@
 
 import type { FileNode, LinuxSystem } from "./system";
 import type { IO, Shell } from "./shell";
-import { cformat, num, readModule, Return, Runtime, stripComments, tokenize, Parser, type Host, type ModSource, type Obj, type Val, type Var } from "./kcode";
-import { compileDts, decodeDtb, encodeDtb, gpioFromProp, liveTree, platformDevices, phandles, printLive, printOverlay, printSource, propFile, propStrings, type DtNode, type Overlay } from "./dt";
+import { cformat, num, readModule, Return, Runtime, stripComments, tokenize, Parser, type Expr, type Host, type ModSource, type Obj, type Val, type Var } from "./kcode";
+import { compileDts, decodeDtb, encodeDtb, gpioFlagsFromProp, gpioFromProp, liveTree, platformDevices, phandles, printLive, printOverlay, printSource, propFile, propStrings, type DtNode, type Overlay } from "./dt";
 
 type Cmd = (args: string[], stdin: string, io: IO, sh: Shell) => Promise<number> | number;
 
@@ -20,6 +20,7 @@ export const ERRNO: Record<string, [number, string]> = {
   ENOMEM: [12, "Cannot allocate memory"], EFAULT: [14, "Bad address"], EBUSY: [16, "Device or resource busy"], EEXIST: [17, "File exists"],
   ENODEV: [19, "No such device"], EINVAL: [22, "Invalid argument"], ENOSPC: [28, "No space left on device"], ENOSYS: [38, "Function not implemented"],
   ETIMEDOUT: [110, "Connection timed out"], EAGAIN: [11, "Resource temporarily unavailable"], EACCES: [13, "Permission denied"],
+  EINTR: [4, "Interrupted system call"], ERESTARTSYS: [512, "Interrupted system call"],
 };
 const strerror = (n: number) => Object.values(ERRNO).find(([k]) => k === Math.abs(n))?.[1] ?? `Unknown error ${Math.abs(n)}`;
 
@@ -155,12 +156,32 @@ interface KState {
   tainted: boolean;
   tree: DtNode;
   claims: Map<number, string>;
+  /** Requested interrupts, by IRQ number. */
+  irqs: Map<number, IrqReg>;
+  /** Wait queues that were woken since a reader last looked. */
+  woken: Set<string>;
+  /** GPIO lines with hardware debounce turned on (gpiod_set_debounce). */
+  debounce: Set<number>;
+}
+
+interface IrqReg {
+  mod: string; dev?: string; name: string; flags: number; hard?: string; thread?: string; devm: boolean;
+}
+
+/** The button's GPIO line and the IRQ the GPIO controller gives it (gpiod_to_irq). */
+const BUTTON_LINE = 27;
+const BUTTON_IRQ = 45;
+const irqForLine = (line: number) => (line === BUTTON_LINE ? BUTTON_IRQ : 200 + line);
+
+/** Thrown by wait_event*(): the caller sleeps until the wait queue is woken. */
+class Blocked extends Error {
+  constructor(public wq: string, public interruptible: boolean) { super("blocked"); }
 }
 
 const STATE = new WeakMap<LinuxSystem, KState>();
 function ks(sys: LinuxSystem): KState {
   let s = STATE.get(sys);
-  if (!s) { s = { mods: new Map(), overlays: [], tainted: false, tree: liveTree([]), claims: new Map() }; STATE.set(sys, s); }
+  if (!s) { s = { mods: new Map(), overlays: [], tainted: false, tree: liveTree([]), claims: new Map(), irqs: new Map(), woken: new Set(), debounce: new Set() }; STATE.set(sys, s); }
   return s;
 }
 
@@ -170,6 +191,7 @@ const klog = (sys: LinuxSystem, text: string) => { for (const l of text.replace(
 /** Set up the board's kernel side: headers for kbuild, the device tree in /proc, starter driver sources. */
 export function initKernel(sys: LinuxSystem) {
   const st = ks(sys);
+  sys.buttonEdge = (pressed) => buttonEdge(sys, pressed);
   sys.writeNew(`${KBUILD}/Makefile`, `# Kernel build system (kbuild) for ${KVER}.\n# Use it from your module's folder:\n#   make -C ${KBUILD} M=$(pwd) modules\n`, 0o644, "root");
   sys.writeNew(`${HEADERS}/Makefile`, `# Kernel headers and build files for ${KVER}\n`, 0o644, "root");
   sys.writeNew(`${HEADERS}/include/linux/module.h`, "/* struct module, module_init(), MODULE_LICENSE() ... */\n", 0o644, "root");
@@ -186,6 +208,10 @@ export function initKernel(sys: LinuxSystem) {
   sys.writeNew("/home/learner/drivers/eda_led/eda_led.c", EDA_LED_C, 0o644, "learner");
   sys.writeNew("/home/learner/drivers/eda_led/eda-led-overlay.dts", EDA_LED_DTS, 0o644, "learner");
   sys.writeNew("/home/learner/drivers/eda_led/Makefile", kbuildMakefile("eda_led"), 0o644, "learner");
+  sys.mkdirs("/home/learner/drivers/eda_button", 0o755, "learner");
+  sys.writeNew("/home/learner/drivers/eda_button/eda_button.c", EDA_BUTTON_C, 0o644, "learner");
+  sys.writeNew("/home/learner/drivers/eda_button/eda-button-overlay.dts", EDA_BUTTON_DTS, 0o644, "learner");
+  sys.writeNew("/home/learner/drivers/eda_button/Makefile", kbuildMakefile("eda_button"), 0o644, "learner");
   const pm = sys.writeNew("/proc/modules", "", 0o444, "root");
   pm.read = () => [...st.mods.values()].map((m) => `${m.ko.name} ${modSize(m)} 0 - Live 0xffffffc0009${hash(m.ko.name, 5).toLowerCase()} (O)`).concat(["i2c_dev 16384 0 - Live 0xffffffc000962000"]).join("\n") + "\n";
   rebuildTree(sys);
@@ -245,7 +271,7 @@ function rebuildTree(sys: LinuxSystem) {
 
 // ------------------------------------------------------------------ running module code
 
-interface Ctx { dev?: { name: string; node: DtNode; drv: string }; text?: string; out?: string; comm: string; claimed?: number[]; misc?: string[] }
+interface Ctx { dev?: { name: string; node: DtNode; drv: string }; text?: string; out?: string; comm: string; claimed?: number[]; misc?: string[]; /** Running in a hard interrupt handler: sleeping is a bug. */ atomic?: boolean }
 
 function hostFor(sys: LinuxSystem, m: Loaded, ctx: Ctx): Host {
   const st = ks(sys);
@@ -262,6 +288,9 @@ function hostFor(sys: LinuxSystem, m: Loaded, ctx: Ctx): Host {
   };
   const setLed = (line: number, v: number) => { sys.gpio.set(line, { direction: "out", value: v ? 1 : 0 }); sys.onChange?.(); };
   const nodeOf = (v: Val): DtNode | undefined => (v && typeof v === "object" && "obj" in v ? ((v as Obj).node as DtNode | undefined) : undefined);
+  const sleepingInAtomic = (f: string) => {
+    log(`BUG: sleeping function called from invalid context at kernel/time/sleep_timeout.c:298\nin_atomic(): 1, irqs_disabled(): 128, non_block: 0, pid: 0, name: swapper/1\npreempt_count: 10001, expected: 0\nCPU: 1 PID: 0 Comm: swapper/1 Tainted: G           O       ${KVER} #1\nCall trace:\n dump_backtrace+0x9c/0x100\n __might_resched+0x150/0x1b8\n ${f}+0x30/0x68\n ${ctx.comm}+0x2c/0x60 [${m.ko.name}]\n __handle_irq_event_percpu+0x5c/0x1d0\n handle_irq_event+0x4c/0xa8`);
+  };
   const parseNum = (s: string, base: number) => { const t = s.trim(); if (!t) return null; const n = base === 16 || (base === 0 && /^0x/i.test(t)) ? parseInt(t, 16) : base === 0 && /^0\d/.test(t) ? parseInt(t, 8) : /^[-+]?\d+$/.test(t) ? parseInt(t, 10) : NaN; return Number.isNaN(n) ? null : n; };
   return {
     name(n) {
@@ -274,6 +303,7 @@ function hostFor(sys: LinuxSystem, m: Loaded, ctx: Ctx): Host {
       if (n === "jiffies") return Math.floor(sys.uptime() * 250);
       if (n === "current") return { obj: "task", comm: ctx.comm, pid: 1342 };
       if (n === "MISC_DYNAMIC_MINOR") return 255;
+      if (n in IRQ_CONST) return IRQ_CONST[n];
       if (/^GPIOD_/.test(n)) return n;
       if (ERRNO[n]) return ERRNO[n][0];
       return undefined;
@@ -353,15 +383,75 @@ function hostFor(sys: LinuxSystem, m: Loaded, ctx: Ctx): Host {
           const r = claim(line);
           if (r) return err(16);
           const flag = String(a[2] ?? "");
-          if (flag === "GPIOD_OUT_HIGH") setLed(line, 1); else if (flag.startsWith("GPIOD_OUT")) setLed(line, 0); else sys.gpio.set(line, { direction: "in", value: 0 });
-          return { obj: "gpio", line };
+          const activeLow = (gpioFlagsFromProp(node, con || "gpios") & 1) === 1;
+          if (flag === "GPIOD_OUT_HIGH") setLed(line, activeLow ? 0 : 1); else if (flag.startsWith("GPIOD_OUT")) setLed(line, activeLow ? 1 : 0); else sys.gpio.set(line, { direction: "in", value: 0 });
+          return { obj: "gpio", line, activeLow: activeLow ? 1 : 0 };
         }
         case "gpiod_set_value": case "gpiod_set_value_cansleep": case "gpiod_direction_output": {
           const g = a[0] as Obj | null;
-          if (g && typeof g === "object" && g.obj === "gpio") setLed(Number(g.line), num(a[1]));
+          if (g && typeof g === "object" && g.obj === "gpio") setLed(Number(g.line), num(a[1]) ? (g.activeLow ? 0 : 1) : (g.activeLow ? 1 : 0));
           return 0;
         }
-        case "gpiod_get_value": case "gpiod_get_value_cansleep": { const g = a[0] as Obj | null; return g && typeof g === "object" && g.obj === "gpio" ? sys.gpioValue(Number(g.line)) : -22; }
+        case "gpiod_get_value": case "gpiod_get_value_cansleep": { const g = a[0] as Obj | null; return g && typeof g === "object" && g.obj === "gpio" ? sys.gpioValue(Number(g.line)) ^ (g.activeLow ? 1 : 0) : -22; }
+        case "gpiod_get_raw_value": { const g = a[0] as Obj | null; return g && typeof g === "object" && g.obj === "gpio" ? sys.gpioValue(Number(g.line)) : -22; }
+        case "gpiod_to_irq": { const g = a[0] as Obj | null; return g && typeof g === "object" && g.obj === "gpio" ? irqForLine(Number(g.line)) : -22; }
+        case "gpio_to_irq": return irqForLine(num(a[0]));
+        case "gpiod_set_debounce": { const g = a[0] as Obj | null; if (g && typeof g === "object" && g.obj === "gpio") { if (num(a[1]) > 0) st.debounce.add(Number(g.line)); else st.debounce.delete(Number(g.line)); } return 0; }
+        case "request_irq": case "devm_request_irq": case "request_threaded_irq": case "devm_request_threaded_irq": {
+          const devm = f.startsWith("devm_");
+          const o = devm ? 1 : 0;
+          const threaded = f.includes("threaded");
+          const irq = num(a[o]);
+          const fnName = (e: Expr | undefined) => (e && e.e === "id" && e.n !== "NULL" && rt.src.fns.has(e.n) ? e.n : undefined);
+          const hard = fnName(raw[o + 1]);
+          const thread = threaded ? fnName(raw[o + 2]) : undefined;
+          const flags = num(a[o + (threaded ? 3 : 2)]);
+          const name = str(rt, a[o + (threaded ? 4 : 3)]) || m.ko.name;
+          if (!hard && !thread) return -22;
+          if (threaded && !hard && !(flags & IRQ_CONST.IRQF_ONESHOT)) {
+            log(`genirq: Threaded irq requested with handler=NULL and !ONESHOT for ${name} (irq ${irq})`);
+            return -22;
+          }
+          const cur = st.irqs.get(irq);
+          if (cur && !(cur.flags & flags & IRQ_CONST.IRQF_SHARED)) {
+            log(`genirq: Flags mismatch irq ${irq}. ${hex8(flags)} (${name}) vs. ${hex8(cur.flags)} (${cur.name})`);
+            return -16;
+          }
+          if (irq !== BUTTON_IRQ) { log(`${name}: irq ${irq} has no hardware behind it in this simulator`); }
+          st.irqs.set(irq, { mod: m.ko.name, dev: ctx.dev?.name, name, flags, hard, thread, devm });
+          if (irq === BUTTON_IRQ) sys.irqName = name;
+          if (thread) sys.procs.push({ pid: 160 + st.irqs.size, user: "root", cmd: `[irq/${irq}-${name}]`, cpu: 0, mem: 0, ppid: 2, policy: "FF", rtprio: 50, state: "S", vctx: 0, nvctx: 0 } as never);
+          return 0;
+        }
+        case "free_irq": case "devm_free_irq": {
+          const irq = num(a[f === "devm_free_irq" ? 1 : 0]);
+          const cur = st.irqs.get(irq);
+          if (!cur) { log(`------------[ cut here ]------------\nTrying to free already-free IRQ ${irq}\nWARNING: CPU: 1 PID: 1342 at kernel/irq/manage.c:1893 free_irq+0x2a0/0x388`); return 0; }
+          freeIrq(sys, irq);
+          return 0;
+        }
+        case "disable_irq": case "disable_irq_nosync": case "enable_irq": return 0;
+        case "wake_up": case "wake_up_interruptible": case "wake_up_all": case "wake_up_interruptible_all": {
+          st.woken.add(wqName(raw[0]));
+          return 0;
+        }
+        case "init_waitqueue_head": return 0;
+        case "wait_event": case "wait_event_interruptible": case "wait_event_timeout": case "wait_event_interruptible_timeout": case "wait_event_killable": {
+          if (ctx.atomic) sleepingInAtomic(f);
+          if (num(a[1])) return f.includes("timeout") ? Math.max(1, num(a[2])) : 0;
+          throw new Blocked(wqName(raw[0]), f !== "wait_event");
+        }
+        case "msecs_to_jiffies": return Math.ceil(num(a[0]) / 4);
+        case "jiffies_to_msecs": return num(a[0]) * 4;
+        case "time_after": return num(a[0]) > num(a[1]) ? 1 : 0;
+        case "time_before": return num(a[0]) < num(a[1]) ? 1 : 0;
+        case "time_after_eq": return num(a[0]) >= num(a[1]) ? 1 : 0;
+        case "time_before_eq": return num(a[0]) <= num(a[1]) ? 1 : 0;
+        case "in_interrupt": case "in_irq": case "in_hardirq": return ctx.atomic ? 1 : 0;
+        case "msleep": case "ssleep": case "usleep_range": case "mutex_lock": case "mutex_lock_interruptible": {
+          if (ctx.atomic) sleepingInAtomic(f);
+          return 0;
+        }
         case "gpio_is_valid": return num(a[0]) >= 0 && num(a[0]) < 54 ? 1 : 0;
         case "gpio_request": return claim(num(a[0]));
         case "gpio_free": { const l = num(a[0]); if (st.claims.get(l) === m.ko.name) { st.claims.delete(l); sys.gpioClaimed.delete(l); sys.gpio.delete(l); sys.onChange?.(); } return 0; }
@@ -406,7 +496,7 @@ function hostFor(sys: LinuxSystem, m: Loaded, ctx: Ctx): Host {
         }
         case "of_device_is_compatible": { const node = nodeOf(a[0]); return node && propStrings(node, "compatible").includes(String(a[1])) ? 1 : 0; }
         case "kmalloc": case "kzalloc": case "devm_kzalloc": case "vmalloc": return { obj: "mem" };
-        case "kfree": case "vfree": case "msleep": case "mdelay": case "udelay": case "ssleep": case "usleep_range": case "platform_set_drvdata": case "dev_set_drvdata": case "mutex_init": case "mutex_lock": case "mutex_unlock": case "spin_lock": case "spin_unlock": case "spin_lock_init": return 0;
+        case "kfree": case "vfree": case "mdelay": case "udelay": case "platform_set_drvdata": case "dev_set_drvdata": case "mutex_init": case "mutex_unlock": case "spin_lock": case "spin_unlock": case "spin_lock_init": return 0;
         case "platform_get_drvdata": case "dev_get_drvdata": return { obj: "mem" };
         case "dump_stack": log(`CPU: 1 PID: 1342 Comm: ${ctx.comm} Tainted: G           O       ${KVER} #1\nCall trace:\n ${rt.src.fns.keys().next().value ?? "?"}+0x1c/0x40 [${m.ko.name}]`); return 0;
         case "BUG": case "BUG_ON": if (f === "BUG" || num(a[0])) throw new Oops("kernel BUG"); return 0;
@@ -418,6 +508,54 @@ function hostFor(sys: LinuxSystem, m: Loaded, ctx: Ctx): Host {
 }
 
 class Oops extends Error {}
+
+const IRQ_CONST: Record<string, number> = {
+  IRQF_TRIGGER_NONE: 0, IRQF_TRIGGER_RISING: 1, IRQF_TRIGGER_FALLING: 2, IRQF_TRIGGER_HIGH: 4, IRQF_TRIGGER_LOW: 8,
+  IRQF_SHARED: 0x80, IRQF_ONESHOT: 0x2000, IRQ_NONE: 0, IRQ_HANDLED: 1, IRQ_WAKE_THREAD: 2,
+};
+const hex8 = (n: number) => (n >>> 0).toString(16).padStart(8, "0");
+/** The wait queue named in wake_up(&btn_wq) or wait_event(btn_wq, ...). */
+const wqName = (e: Expr | undefined): string => {
+  if (!e) return "?";
+  if (e.e === "id") return e.n;
+  if (e.e === "un") return wqName(e.x);
+  if (e.e === "mem") return e.m;
+  return "?";
+};
+
+function freeIrq(sys: LinuxSystem, irq: number) {
+  const st = ks(sys);
+  const cur = st.irqs.get(irq);
+  st.irqs.delete(irq);
+  if (irq === BUTTON_IRQ) sys.irqName = "gpio-button";
+  if (cur?.thread) sys.procs = sys.procs.filter((p) => p.cmd !== `[irq/${irq}-${cur.name}]`);
+}
+
+/** The button changed: the GPIO controller turns each edge (bounces included) into an interrupt. */
+function buttonEdge(sys: LinuxSystem, pressed: boolean): boolean {
+  const st = ks(sys);
+  const reg = st.irqs.get(BUTTON_IRQ);
+  if (!reg) return false;
+  const m = st.mods.get(reg.mod);
+  if (!m) return false;
+  // Pressed pulls the line low (it has a pull-up). A real contact bounces a few times on the way down.
+  const levels = pressed ? (st.debounce.has(BUTTON_LINE) ? [true] : [true, false, true]) : [false];
+  const trig = reg.flags & 0xf || IRQ_CONST.IRQF_TRIGGER_FALLING;
+  for (const down of levels) {
+    sys.buttonPressed = down;
+    const falling = down;
+    if (!((falling && trig & IRQ_CONST.IRQF_TRIGGER_FALLING) || (!falling && trig & IRQ_CONST.IRQF_TRIGGER_RISING) || (trig & (IRQ_CONST.IRQF_TRIGGER_LOW | IRQ_CONST.IRQF_TRIGGER_HIGH)))) continue;
+    sys.irqCount++;
+    try {
+      let ret = 2;
+      if (reg.hard) ret = call(sys, m, reg.hard, [BUTTON_IRQ, null], { comm: reg.hard, atomic: true, dev: undefined }).ret;
+      if (reg.thread && ret === 2) call(sys, m, reg.thread, [BUTTON_IRQ, null], { comm: `irq/${BUTTON_IRQ}-${reg.name}` });
+    } catch (e) {
+      if (e instanceof Oops) klog(sys, `Internal error: Oops: ${e.message} [#1] PREEMPT SMP\nCPU: 1 PID: 0 Comm: swapper/1 Tainted: G           O       ${KVER} #1\nKernel panic - not syncing: Oops: Fatal exception in interrupt`);
+    }
+  }
+  return true;
+}
 
 function runtimeFor(sys: LinuxSystem, m: Loaded, ctx: Ctx) {
   return new Runtime(m.src, m.globals, hostFor(sys, m, ctx));
@@ -431,7 +569,7 @@ function call(sys: LinuxSystem, m: Loaded, fn: string | undefined, args: Val[], 
     return { ret: typeof r === "number" ? r : r && typeof r === "object" && (r as Obj).obj === "err" ? Number((r as Obj).err) : 0 };
   } catch (e) {
     if (e instanceof Return) return { ret: num(e.v) };
-    if (e instanceof Oops) throw e;
+    if (e instanceof Oops || e instanceof Blocked) throw e;
     return { ret: 0, error: (e as Error).message };
   }
 }
@@ -445,6 +583,39 @@ function makeDevNode(sys: LinuxSystem, m: Loaded, name: string, fopsName: string
   n.dev = `10, ${minor}`;
   sys.writeNew(`/sys/class/misc/${name}/dev`, `10:${minor}\n`, 0o444, "root");
   const readFn = fops.get("read"), writeFn = fops.get("write");
+  if (readFn && /\bwait_event/.test(fnText(m.ko.src, readFn))) {
+    // A read() that sleeps: cat waits in the kernel until the driver wakes it, and prints each result.
+    n.readAsync = async (out, cancelled) => {
+      const st = ks(sys);
+      let fast = 0;
+      for (;;) {
+        const ctx: Ctx = { comm: "cat", out: "" };
+        m.globals.set("__ppos", { v: 0 });
+        let r: { ret: number; error?: string };
+        try {
+          r = call(sys, m, readFn, [{ obj: "file" }, { obj: "user" }, 4096, { ref: "__ppos" }], ctx);
+        } catch (e) {
+          if (!(e instanceof Blocked)) throw e;
+          // Asleep on the wait queue (process state S) until wake_up(), or until Ctrl+C sends SIGINT.
+          fast = 0;
+          st.woken.delete(e.wq);
+          while (!st.woken.has(e.wq)) {
+            if (cancelled()) return e.interruptible ? null : `\n(cat can't be stopped: the driver sleeps with wait_event(), which ignores signals. Use wait_event_interruptible() and return -ERESTARTSYS. On a real board this process is now stuck in state D.)\n`;
+            await new Promise((res) => setTimeout(res, 30));
+          }
+          st.woken.delete(e.wq);
+          continue;
+        }
+        if (r.error) return `cat: /dev/${name}: ${r.error}\n`;
+        if (r.ret < 0) return r.ret === -512 || r.ret === -4 ? null : `cat: /dev/${name}: ${strerror(r.ret)}\n`;
+        if (r.ret === 0) return null;
+        out(ctx.out ?? "");
+        if (++fast > 20) return `\n(cat never stops: ${readFn}() didn't wait, it returned data on every call. Check the condition you pass to wait_event_interruptible() and that you reset it after reporting an event.)\n`;
+        if (cancelled()) return null;
+        await new Promise((res) => setTimeout(res, 0));
+      }
+    };
+  }
   n.read = () => {
     if (!readFn) return "";
     const ctx: Ctx = { comm: "cat", out: "" };
@@ -519,6 +690,8 @@ function unregisterDriver(sys: LinuxSystem, m: Loaded) {
 
 function unbind(sys: LinuxSystem, m: Loaded, dev: string, b: { node: DtNode; gpios: number[]; misc: string[] }) {
   call(sys, m, m.driver?.remove, [{ obj: "pdev", name: dev, dev: devObj(m, dev, b.node) }], { comm: "rmmod", dev: { name: dev, node: b.node, drv: m.driver!.name } });
+  // devm_request_irq: the IRQ is freed with the device.
+  for (const [irq, r] of [...ks(sys).irqs]) if (r.mod === m.ko.name && r.devm && r.dev === dev) freeIrq(sys, irq);
   release(sys, m, b.gpios, b.misc);
   m.bound.delete(dev);
   sys.find(`/sys/bus/platform/drivers/${m.driver!.name}`)?.children.delete(dev);
@@ -542,6 +715,7 @@ function rebind(sys: LinuxSystem) {
       const r = call(sys, m, m.driver.probe, [pdev], ctx);
       if (r.ret < 0 || r.error) {
         klog(sys, `${m.driver.name} ${d.dev}: probe with driver ${m.driver.name} failed with error ${r.ret || -22}`);
+        for (const [irq, x] of [...ks(sys).irqs]) if (x.mod === m.ko.name && x.devm && x.dev === d.dev) freeIrq(sys, irq);
         release(sys, m, ctx.claimed!, ctx.misc!);
         continue;
       }
@@ -640,6 +814,11 @@ const rmmod: Cmd = (args, _i, io, sh) => {
   if (!m.exit && !/module_platform_driver|module_misc_device/.test(bare)) { io.err(`rmmod: ERROR: ../libkmod/libkmod-module.c:799 kmod_module_remove_module() could not remove '${name}': Device or resource busy\nrmmod: ERROR: could not remove module ${name}: Device or resource busy\n(Hint: the module has no module_exit() function, so the kernel can't unload it. Reboot, and add an exit function.)\n`); return 1; }
   if (m.exit) call(s, m, m.exit, [], { comm: "rmmod" });
   unregisterDriver(s, m);
+  for (const [irq, r] of [...st.irqs]) {
+    if (r.mod !== name) continue;
+    klog(s, `------------[ cut here ]------------\nWARNING: ${name} was unloaded with IRQ ${irq} still requested. Its handler is gone, so the next interrupt would crash the kernel. Call free_irq(${irq}, ...) in the exit function, or use devm_request_irq().`);
+    freeIrq(s, irq);
+  }
   release(s, m, m.gpios, m.misc);
   st.mods.delete(name);
   s.find("/sys/module")?.children.delete(name);
@@ -842,7 +1021,12 @@ export const KMOD_HELP: Record<string, string> = {
 /** For the lessons' checks and the hardware panel. */
 export const kernelState = (sys: LinuxSystem) => {
   const st = ks(sys);
-  return { modules: [...st.mods.keys()], overlays: st.overlays.map((o) => o.name), bound: [...st.mods.values()].flatMap((m) => [...m.bound.keys()]) };
+  return {
+    modules: [...st.mods.keys()], overlays: st.overlays.map((o) => o.name), bound: [...st.mods.values()].flatMap((m) => [...m.bound.keys()]),
+    /** The C source a loaded module was built from. */
+    source: (name: string) => st.mods.get(name)?.ko.src ?? "",
+    irqs: [...st.irqs].map(([irq, r]) => ({ irq, name: r.name, threaded: !!r.thread })),
+  };
 };
 
 // keep the unused-import checker quiet for helpers that only some builds use
@@ -995,6 +1179,134 @@ export const EDA_LED_DTS = `/dts-v1/;
 	eda-led {
 		compatible = "eda,led";
 		led-gpios = <&gpio 17 0>;	/* GPIO controller, line 17, active high */
+		status = "okay";
+	};
+};
+`;
+
+export const EDA_BUTTON_C = `// eda_button.c: an interrupt-driven driver for the button on GPIO 27.
+// The button's GPIO comes from the device tree (compatible = "eda,button").
+// Each press raises an interrupt. The handler counts it and wakes up any
+// program sleeping in read(), so "cat /dev/eda_button" prints one line per press.
+#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/wait.h>
+#include <linux/miscdevice.h>
+#include <linux/fs.h>
+#include <linux/uaccess.h>
+
+static struct gpio_desc *btn;
+static int irq;
+static int presses;                      /* presses counted by the interrupt handler */
+static int event;                        /* 1 = a press read() hasn't reported yet */
+static DECLARE_WAIT_QUEUE_HEAD(btn_wq);  /* where read() sleeps */
+
+/* Top half: runs in interrupt context on every falling edge (a press).
+   It must be short and must never sleep. */
+static irqreturn_t eda_button_irq(int irq, void *dev_id)
+{
+    presses++;
+    event = 1;
+    wake_up_interruptible(&btn_wq);      /* wake whoever sleeps in read() */
+    return IRQ_HANDLED;
+}
+
+/* cat /dev/eda_button: sleep until the button is pressed, then report it */
+static ssize_t eda_button_read(struct file *file, char __user *buf,
+                               size_t count, loff_t *ppos)
+{
+    char msg[32];
+    int len;
+
+    if (wait_event_interruptible(btn_wq, event))
+        return -ERESTARTSYS;             /* Ctrl+C while sleeping */
+    event = 0;
+
+    len = scnprintf(msg, sizeof(msg), "pressed %d\\n", presses);
+    if (copy_to_user(buf, msg, len))
+        return -EFAULT;
+    return len;
+}
+
+static const struct file_operations eda_button_fops = {
+    .owner = THIS_MODULE,
+    .read  = eda_button_read,
+};
+
+static struct miscdevice eda_button_misc = {
+    .minor = MISC_DYNAMIC_MINOR,
+    .name  = "eda_button",
+    .fops  = &eda_button_fops,
+    .mode  = 0444,
+};
+
+static int eda_button_probe(struct platform_device *pdev)
+{
+    int ret;
+
+    btn = devm_gpiod_get(&pdev->dev, "button", GPIOD_IN);
+    if (IS_ERR(btn))
+        return dev_err_probe(&pdev->dev, PTR_ERR(btn), "can't get button-gpios\\n");
+
+    irq = gpiod_to_irq(btn);             /* the GPIO controller's IRQ for this pin */
+    if (irq < 0)
+        return irq;
+
+    ret = devm_request_irq(&pdev->dev, irq, eda_button_irq,
+                           IRQF_TRIGGER_FALLING, "eda_button", NULL);
+    if (ret) {
+        dev_err(&pdev->dev, "can't get IRQ %d\\n", irq);
+        return ret;
+    }
+
+    ret = misc_register(&eda_button_misc);
+    if (ret)
+        return ret;
+
+    dev_info(&pdev->dev, "ready on IRQ %d: cat /dev/eda_button\\n", irq);
+    return 0;
+}
+
+static void eda_button_remove(struct platform_device *pdev)
+{
+    misc_deregister(&eda_button_misc);
+    dev_info(&pdev->dev, "removed after %d presses\\n", presses);
+}
+
+static const struct of_device_id eda_button_ids[] = {
+    { .compatible = "eda,button" },
+    { }
+};
+MODULE_DEVICE_TABLE(of, eda_button_ids);
+
+static struct platform_driver eda_button_driver = {
+    .probe  = eda_button_probe,
+    .remove = eda_button_remove,
+    .driver = {
+        .name           = "eda_button",
+        .of_match_table = eda_button_ids,
+    },
+};
+module_platform_driver(eda_button_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("The button on GPIO 27, with an interrupt and a blocking read");
+`;
+
+export const EDA_BUTTON_DTS = `/dts-v1/;
+/plugin/;
+
+/* A push button on GPIO 27, wired to ground with a pull-up:
+   pressed = low, so the flag is 1 (GPIO_ACTIVE_LOW). */
+&{/} {
+	eda-button {
+		compatible = "eda,button";
+		button-gpios = <&gpio 27 1>;
 		status = "okay";
 	};
 };

@@ -91,6 +91,11 @@ describe("linux lessons", () => {
           if (t.hint.startsWith("chmod")) await sh.run("chmod +x button.sh", io);
           if (!t.done(sh)) await runThenStop(sh, "./button.sh", () => sh.sys.setButton(true));
           sh.sys.setButton(false);
+        } else if (lesson.slug === "button-irq" && /press the button in the panel/.test(t.hint)) {
+          const parts = t.hint.split(/\s{3}then\s{3}/);
+          const catAt = parts.findIndex((c) => c.startsWith("cat "));
+          for (const c of parts.slice(0, catAt)) await sh.run(c.trim(), io);
+          await runThenStop(sh, parts[catAt], () => { sh.sys.setButton(true); sh.sys.setButton(false); });
         } else if (/Ctrl\+C/.test(t.hint)) {
           const parts = t.hint.replace(/\s+then press Ctrl\+C$/, "").split(/\s{3}then\s{3}/);
           for (const c of parts.slice(0, -1)) await sh.run(c.trim(), io);

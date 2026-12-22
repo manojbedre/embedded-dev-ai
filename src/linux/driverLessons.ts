@@ -2,7 +2,7 @@
 
 import type { LinuxLesson } from "./lessons";
 import type { Shell } from "./shell";
-import { EDA_LED_C, kernelState } from "./kmod";
+import { EDA_BUTTON_C, EDA_LED_C, kernelState } from "./kmod";
 
 const ran = (sh: Shell, re: RegExp, any = false) => sh.log.some((e) => re.test(e.line.trim()) && (any || e.status === 0));
 const did = (sh: Shell, ev: string) => sh.events.has(ev);
@@ -482,3 +482,208 @@ export const DRIVER_LESSONS: LinuxLesson[] = [
     ],
   },
 ];
+
+// ------------------------------------------------------------------ 27: the button, with an interrupt
+
+const B_SETUP = "cd drivers/eda_button\nmake >/dev/null\nsudo insmod eda_button.ko\ndtc -@ -I dts -O dtb -o eda-button.dtbo eda-button-overlay.dts\nsudo dtoverlay eda-button.dtbo";
+
+const DEBOUNCE_IRQ = `static unsigned long last;              /* jiffies at the last real press */
+
+static irqreturn_t eda_button_irq(int irq, void *dev_id)
+{
+    /* A contact bounces for a few ms: ignore edges within 50 ms of the last press */
+    if (time_before(jiffies, last + msecs_to_jiffies(50)))
+        return IRQ_HANDLED;
+    last = jiffies;
+
+    presses++;
+    event = 1;
+    wake_up_interruptible(&btn_wq);
+    return IRQ_HANDLED;
+}`;
+
+/** The whole driver with software debounce, for the task's Copy button. */
+const DEBOUNCE_DRIVER = (() => {
+  const a = EDA_BUTTON_C.indexOf("/* Top half:");
+  const b = EDA_BUTTON_C.indexOf("/* cat /dev/eda_button");
+  return EDA_BUTTON_C.slice(0, a) + "/* Top half: runs in interrupt context on every falling edge. Short, never sleeps. */\n" + DEBOUNCE_IRQ + "\n\n" + EDA_BUTTON_C.slice(b);
+})();
+
+DRIVER_LESSONS.push({
+  slug: "button-irq",
+  track: "Kernel and drivers",
+  hardware: true,
+  title: "27. An interrupt-driven button driver",
+  goal: "Write a driver that gets an interrupt every time the button is pressed, counts the presses in the handler, and lets a program sleep in read() until the next press. Then deal with the problem every real button has: contact bounce.",
+  why: "Almost every driver handles interrupts: a sensor saying data is ready, a UART receiving a byte, a network card with a packet. Top half vs bottom half, what you may not do in interrupt context, wait queues and threaded IRQs are among the most asked embedded Linux interview questions.",
+  terms: [
+    { term: "Interrupt (IRQ)", meaning: "A signal from hardware that makes the CPU stop what it's doing and run a handler right away. Each source has a number: the button here is IRQ 45." },
+    { term: "Polling", meaning: "Asking the hardware again and again \"anything new?\". Simple, but it wastes CPU and can miss short events." },
+    { term: "Interrupt handler (top half)", meaning: "Your function the kernel calls when the IRQ fires. It runs in interrupt context: it must be quick and must never sleep." },
+    { term: "Interrupt context", meaning: "Code running because of an interrupt, not on behalf of a process. There's no process to put to sleep, so anything that can wait (msleep, mutex_lock, copy_to_user) is forbidden." },
+    { term: "Bottom half", meaning: "The slower part of the work, moved out of the handler to run a little later where sleeping is allowed: a threaded IRQ, a workqueue, a tasklet or a softirq." },
+    { term: "Threaded IRQ", meaning: "request_threaded_irq(): the kernel runs your handler in its own real-time kernel thread (irq/45-NAME), where it may sleep." },
+    { term: "gpiod_to_irq()", meaning: "Asks the GPIO controller which IRQ number belongs to a GPIO pin." },
+    { term: "Edge trigger", meaning: "Fire on a change: IRQF_TRIGGER_FALLING (high to low), _RISING (low to high), or both. Level triggers fire while the line is high or low." },
+    { term: "Wait queue", meaning: "A list of sleeping processes waiting for something. wait_event_interruptible() puts the caller to sleep; wake_up_interruptible() wakes them." },
+    { term: "-ERESTARTSYS", meaning: "What a sleeping read() returns when a signal (Ctrl+C) wakes it, so the kernel can deliver the signal." },
+    { term: "Contact bounce", meaning: "A mechanical button doesn't switch cleanly: for a few milliseconds the contacts touch and separate several times, so one press gives several edges." },
+    { term: "jiffies", meaning: "The kernel's tick counter, HZ times a second (250 here: one jiffy is 4 ms). Used for simple timing like debouncing." },
+  ],
+  concepts: [
+    {
+      title: "Polling vs interrupts",
+      layer: "hardware",
+      body: [
+        "In lesson 9 the button script read /sys/class/gpio/gpio27/value in a loop. That's polling: the CPU keeps asking, and a press shorter than the loop's sleep is missed.",
+        "With an interrupt the hardware does the watching. The GPIO controller sees the pin fall, raises IRQ 45, and the CPU runs your handler within microseconds, whatever else it was doing. In between, nothing uses the CPU at all.",
+        "It's the same idea as EXTI on the STM32 (lessons in the STM32 track): there EXTI15_10_IRQHandler runs on a pin edge. In Linux the kernel owns the interrupt controller, and your driver asks for an IRQ with request_irq().",
+        "~/drivers/eda_button has the driver (eda_button.c) and its overlay. The overlay says the button is on GPIO 27, active low: pressed pulls the line to ground.",
+      ],
+      table: [
+        ["", "Polling (lesson 9 script)", "Interrupt (this driver)"],
+        ["Who watches the pin", "your loop, again and again", "the GPIO controller hardware"],
+        ["CPU use while waiting", "some, every loop", "none: the reader sleeps"],
+        ["Reaction time", "up to the loop's sleep", "microseconds"],
+        ["Short presses", "can be missed", "always seen"],
+      ],
+      examples: [
+        { title: "Load the driver and find its IRQ", cmd: `${B_SETUP}\ndmesg -t | tail -1\ngrep eda_button /proc/interrupts`, out: "eda_button eda-button: ready on IRQ 45: cat /dev/eda_button\n 45:          3          0  pinctrl  27 Edge      eda_button", note: "gpiod_to_irq() gave IRQ 45, and /proc/interrupts now names it eda_button. The 3 is how often it has fired so far (from before the driver took it over)." },
+        { title: "The driver's key lines", cmd: "cd drivers/eda_button\ngrep -n 'gpiod_to_irq\\|request_irq\\|IRQF_\\|wake_up\\|wait_event' eda_button.c", out: "29:    wake_up_interruptible(&btn_wq);      /* wake whoever sleeps in read() */\n40:    if (wait_event_interruptible(btn_wq, event))\n70:    irq = gpiod_to_irq(btn);             /* the GPIO controller's IRQ for this pin */\n74:    ret = devm_request_irq(&pdev->dev, irq, eda_button_irq,\n75:                           IRQF_TRIGGER_FALLING, \"eda_button\", NULL);", note: "Four calls do all the interrupt work: find the IRQ, request it (falling edge), wake readers from the handler, sleep in read()." },
+      ],
+    },
+    {
+      title: "The top half: the interrupt handler",
+      layer: "kernel",
+      body: [
+        "eda_button_irq() is called with the IRQ number and the dev_id you gave request_irq(). It counts the press, sets event = 1, wakes the readers, and returns IRQ_HANDLED. Return IRQ_NONE if the interrupt wasn't from your device: on a shared line (IRQF_SHARED) that lets the kernel try the next handler.",
+        "The handler runs in interrupt context. Other interrupts on this CPU may be blocked while it runs, and there is no process behind it that could be put to sleep. So: keep it to a few lines, and never call anything that can sleep or wait: msleep(), mutex_lock(), copy_to_user(), kmalloc(GFP_KERNEL). The kernel checks this and prints a BUG.",
+        "devm_request_irq() frees the IRQ automatically when the device goes away. With plain request_irq() you must call free_irq() in remove() or exit; if you forget, the handler's code is unloaded while the IRQ still points at it, and the next press crashes the kernel.",
+      ],
+      examples: [
+        { title: "Sleeping in the handler: a BUG", cmd: "cd drivers/eda_button\nsed -i 's/    presses[+][+];/    msleep(10);\\n    presses++;/' eda_button.c\ncd ~\n" + B_SETUP + "\ncd ~\necho 'now press the button once'", out: "now press the button once", note: "Press the button in the panel, then run dmesg | tail -12. You'll see \"BUG: sleeping function called from invalid context ... in_atomic(): 1\" and a call trace through msleep and eda_button_irq. Remove the msleep." },
+        { title: "request_irq without free_irq", cmd: "cd drivers/eda_button\nsed -i 's/devm_request_irq(&pdev->dev, irq,/request_irq(irq,/' eda_button.c\ncd ~\n" + B_SETUP + "\nsudo rmmod eda_button\ndmesg -t | tail -1", out: "WARNING: eda_button was unloaded with IRQ 45 still requested. Its handler is gone, so the next interrupt would crash the kernel. Call free_irq(45, ...) in the exit function, or use devm_request_irq().", note: "The simulator warns you; a real kernel doesn't, it just crashes on the next interrupt. Use devm_request_irq(), or call free_irq(irq, NULL) in remove()." },
+      ],
+    },
+    {
+      title: "Sleeping in read(): wait queues",
+      layer: "syscall",
+      body: [
+        "cat /dev/eda_button calls read(). There's nothing to report until someone presses the button, so the driver puts cat to sleep: wait_event_interruptible(btn_wq, event) checks event, and if it's 0, adds the process to the btn_wq wait queue and sleeps (state S in ps). It uses no CPU while it waits.",
+        "When the button is pressed, the handler sets event = 1 and calls wake_up_interruptible(&btn_wq). The kernel wakes cat, wait_event_interruptible checks event again (now 1) and returns 0. read() clears event, copies \"pressed N\" to the user and returns its length. cat prints it and calls read() again, which sleeps until the next press.",
+        "Press Ctrl+C while cat sleeps: the signal wakes it early, wait_event_interruptible returns non-zero, and read() returns -ERESTARTSYS so the kernel can deliver the signal. With plain wait_event() (no _interruptible) signals are ignored and the process can't be killed: it's stuck in state D.",
+        "This read() never returns 0, on purpose: it's a stream of events, like /dev/input/event0 or a serial port, not a file with an end.",
+      ],
+      examples: [
+        { title: "Wait for presses", cmd: "cat /dev/eda_button\n(press the button three times, then Ctrl+C)", out: "pressed 2\npressed 4\npressed 6\n^C", note: "Each press wakes cat and prints a line. Why 2, 4, 6 and not 1, 2, 3? The next section explains: the button bounces.", check: false },
+        { title: "Who is sleeping, and where", cmd: "cat /dev/eda_button &\nps -o pid,stat,wchan:20,comm | grep cat", out: "1360 S    eda_button_read      cat", note: "On a real board: state S (sleeping) and the wait channel is your read function. It uses no CPU until the next press.", check: false },
+        { title: "wait_event without _interruptible", cmd: "cat /dev/eda_button   (with wait_event(btn_wq, event) in read)\n(press Ctrl+C)", out: "(cat can't be stopped: the driver sleeps with wait_event(), which ignores signals. Use wait_event_interruptible() and return -ERESTARTSYS. On a real board this process is now stuck in state D.)", note: "Uninterruptible sleep is for very short waits on hardware. For a user waiting on a button, always use the interruptible version.", check: false },
+      ],
+    },
+    {
+      title: "Contact bounce, and two ways to debounce",
+      layer: "hardware",
+      body: [
+        "Every press counts twice. Real button contacts bounce: for 1 to 10 ms they touch, separate and touch again, so one press gives a falling edge, a rising edge and another falling edge. With IRQF_TRIGGER_FALLING that's two interrupts. The simulator models this, like a real board would.",
+        "Hardware debounce: some GPIO controllers can filter edges themselves. gpiod_set_debounce(btn, 20000) asks for 20 ms (20000 µs). It returns an error if the controller can't, so check it.",
+        "Software debounce: in the handler, ignore edges that come too soon after the last accepted one. jiffies counts kernel ticks; time_before(jiffies, last + msecs_to_jiffies(50)) is true for 50 ms after the last press. Always compare jiffies with time_before/time_after, never with <, because jiffies wraps around.",
+      ],
+      examples: [
+        { title: "Count the interrupts for one press", cmd: `${B_SETUP}\n(press the button once)\ngrep eda_button /proc/interrupts`, out: " 45:          5          0  pinctrl  27 Edge      eda_button", note: "From 3 to 5: two falling edges for one press. The first was the press, the second a bounce.", check: false },
+        { title: "Hardware debounce", cmd: "cd drivers/eda_button\nsed -i 's/    irq = gpiod_to_irq(btn);/    gpiod_set_debounce(btn, 20000);\\n    irq = gpiod_to_irq(btn);/' eda_button.c\ncd ~\n" + B_SETUP + "\ncat /dev/eda_button\n(press three times, then Ctrl+C)", out: "pressed 1\npressed 2\npressed 3\n^C", note: "The controller now filters the bounces, so there's one interrupt per press.", check: false },
+        { title: "Software debounce in the handler", cmd: DEBOUNCE_IRQ, out: "(one accepted press per 50 ms; bounces still interrupt, but are ignored)", note: "/proc/interrupts still counts every edge (the hardware still interrupts), but presses only goes up once per press.", check: false },
+      ],
+    },
+    {
+      title: "Bottom halves: threaded IRQs and workqueues",
+      layer: "kernel",
+      body: [
+        "Some work can't be done in the handler: reading an I2C sensor sleeps while the bus transfers. The answer is to split the work: a tiny top half that acknowledges the hardware, and a bottom half that runs a little later in a context that may sleep.",
+        "The modern way is a threaded IRQ: devm_request_threaded_irq(dev, irq, NULL, thread_fn, IRQF_TRIGGER_FALLING | IRQF_ONESHOT, name, dev_id). The kernel creates a real-time thread irq/45-NAME and runs thread_fn there. IRQF_ONESHOT keeps the line masked until the thread finishes; without it, a level interrupt would fire again forever, so the kernel refuses a NULL top half without ONESHOT.",
+        "Other bottom halves you'll meet: a workqueue (schedule_work(), runs in a kernel worker thread, may sleep), a tasklet or softirq (runs soon after the interrupt, may not sleep; tasklets are being phased out), and timers.",
+      ],
+      table: [
+        ["Mechanism", "Context", "May sleep?", "Typical use"],
+        ["Hard handler (top half)", "interrupt", "no", "acknowledge the device, record the event"],
+        ["Threaded IRQ", "kernel thread irq/N-name", "yes", "I2C/SPI devices: read the data"],
+        ["Workqueue", "kernel worker thread", "yes", "longer jobs, can be delayed"],
+        ["Tasklet / softirq", "softirq", "no", "networking, fast deferred work"],
+      ],
+      examples: [
+        { title: "Threaded, but forgot IRQF_ONESHOT", cmd: "cd drivers/eda_button\nsed -i 's/devm_request_irq(&pdev->dev, irq, eda_button_irq,/devm_request_threaded_irq(\\&pdev->dev, irq, NULL, eda_button_irq,/' eda_button.c\ncd ~\n" + B_SETUP + "\ndmesg -t | tail -3", out: "genirq: Threaded irq requested with handler=NULL and !ONESHOT for eda_button (irq 45)\neda_button eda-button: can't get IRQ 45\neda_button eda-button: probe with driver eda_button failed with error -22", note: "-22 is EINVAL. Add IRQF_ONESHOT to the flags." },
+        { title: "A threaded handler, done right", cmd: "cd drivers/eda_button\nsed -i 's/devm_request_irq(&pdev->dev, irq, eda_button_irq,/devm_request_threaded_irq(\\&pdev->dev, irq, NULL, eda_button_irq,/; s/IRQF_TRIGGER_FALLING,/IRQF_TRIGGER_FALLING | IRQF_ONESHOT,/' eda_button.c\ncd ~\n" + B_SETUP + "\ndmesg -t | tail -1\nps aux | grep 'irq/45-eda'", out: "eda_button eda-button: ready on IRQ 45: cat /dev/eda_button\nroot       161  0.0  0.0 S    [irq/45-eda_button]", note: "Now the handler runs in the thread irq/45-eda_button and may sleep (msleep would be fine here). ps shows it like any process." },
+      ],
+    },
+    {
+      title: "In real products: gpio-keys and the input subsystem",
+      layer: "user",
+      body: [
+        "For a plain button you wouldn't write this driver: the kernel's gpio-keys driver does it, debounce included, and reports presses as key events on /dev/input/eventN, which every GUI and evtest understands. You only add a device tree node.",
+        "Writing eda_button is how you learn the pattern every interrupt-driven driver uses: get the IRQ from the device tree, request it in probe, do the minimum in the handler, defer the rest, and wake up user space through a wait queue (or poll(), or the input or IIO subsystems).",
+      ],
+      examples: [
+        { title: "The same button with gpio-keys (device tree only)", cmd: "buttons {\n\tcompatible = \"gpio-keys\";\n\tuser-button {\n\t\tlabel = \"User button\";\n\t\tgpios = <&gpio 27 GPIO_ACTIVE_LOW>;\n\t\tlinux,code = <KEY_ENTER>;\n\t\tdebounce-interval = <20>;\n\t};\n};", out: "(after a reboot: evtest /dev/input/event0 shows EV_KEY KEY_ENTER 1 / 0 for press and release)", note: "No C code at all. Know both: interviewers like to hear that you'd reuse gpio-keys in a product, and could write the driver yourself.", check: false },
+      ],
+    },
+  ],
+  tasks: [
+    { text: "Build the button driver in ~/drivers/eda_button.", hint: "cd ~/drivers/eda_button   then   make", done: (sh) => did(sh, "kbuild:eda_button") },
+    { text: "Load the driver and its overlay, then find its IRQ in /proc/interrupts.", hint: "sudo insmod eda_button.ko   then   dtc -@ -I dts -O dtb -o eda-button.dtbo eda-button-overlay.dts   then   sudo dtoverlay eda-button.dtbo   then   grep eda_button /proc/interrupts", done: (sh) => kernelState(sh.sys).bound.includes("eda-button") && ran(sh, /\/proc\/interrupts/) },
+    { text: "Run cat /dev/eda_button, press the button in the panel a few times, then press Ctrl+C. Each press prints a line.", hint: "cat /dev/eda_button   then   press the button in the panel   then   press Ctrl+C", done: (sh) => ran(sh, /^cat\s+\/dev\/eda_button/, true) && sh.sys.irqName === "eda_button" && sh.sys.irqCount > 3 },
+    {
+      text: "The count goes up by 2 per press: the button bounces. Replace eda_button.c with the version below (software debounce with jiffies), rebuild, reload, and check that each press now counts once.",
+      hint: "nano eda_button.c   then   make   then   sudo dtoverlay -r eda-button   then   sudo rmmod eda_button   then   sudo insmod eda_button.ko   then   sudo dtoverlay eda-button.dtbo   then   cat /dev/eda_button   then   press the button in the panel   then   press Ctrl+C",
+      code: DEBOUNCE_DRIVER,
+      done: (sh) => /time_before|gpiod_set_debounce/.test(kernelState(sh.sys).source("eda_button")) && kernelState(sh.sys).bound.includes("eda-button") && ran(sh, /^cat\s+\/dev\/eda_button/, true),
+    },
+    { text: "Clean up: remove the overlay, then unload the driver.", hint: "sudo dtoverlay -r eda-button   then   sudo rmmod eda_button", done: (sh) => did(sh, "rmmod:eda_button") && !kernelState(sh.sys).irqs.some((i) => i.irq === 45) },
+  ],
+  mistakes: [
+    "Sleeping in the interrupt handler: msleep, mutex_lock, copy_to_user or kmalloc(GFP_KERNEL). Move that work to a threaded IRQ or a workqueue.",
+    "request_irq() without free_irq() on every exit path. Use devm_request_irq().",
+    "Forgetting IRQF_ONESHOT on a threaded IRQ with no top half: the request fails with -EINVAL.",
+    "Not handling bounce: one press counts several times.",
+    "Comparing jiffies with < or >. It wraps around; use time_before() and time_after().",
+    "wait_event() instead of wait_event_interruptible() for a user waiting: Ctrl+C can't stop the program.",
+    "Not resetting the event flag after reporting it, so read() never sleeps again and cat floods the screen.",
+    "Sharing a variable between the handler and read() on a multi-core CPU without thinking about it. Here a simple int is fine; for more, use a spinlock (spin_lock_irqsave) or atomic_t.",
+  ],
+  quickRef: [
+    ["Code", "What it's for"],
+    ["irq = gpiod_to_irq(btn);", "the IRQ number of a GPIO pin"],
+    ["devm_request_irq(dev, irq, handler, IRQF_TRIGGER_FALLING, \"name\", dev_id)", "call handler on every falling edge; freed automatically"],
+    ["static irqreturn_t handler(int irq, void *dev_id) { ...; return IRQ_HANDLED; }", "the top half: short, never sleeps"],
+    ["devm_request_threaded_irq(dev, irq, NULL, thread_fn, flags | IRQF_ONESHOT, ...)", "run the handler in a kernel thread, where it may sleep"],
+    ["static DECLARE_WAIT_QUEUE_HEAD(wq);", "a wait queue"],
+    ["if (wait_event_interruptible(wq, cond)) return -ERESTARTSYS;", "sleep until cond is true (or Ctrl+C)"],
+    ["wake_up_interruptible(&wq);", "wake the sleepers so they re-check cond"],
+    ["gpiod_set_debounce(btn, 20000)", "hardware debounce, 20 ms (if the controller supports it)"],
+    ["time_before(jiffies, last + msecs_to_jiffies(50))", "software debounce: true for 50 ms after last"],
+    ["cat /proc/interrupts", "how often each IRQ fired, per CPU"],
+  ],
+  troubleshoot: [
+    { error: "BUG: sleeping function called from invalid context ... in_atomic(): 1", why: "Something in the interrupt handler can sleep (msleep, mutex_lock, copy_to_user, GFP_KERNEL allocation).", fix: "Move it to a threaded IRQ or workqueue. In the handler, only record the event and wake someone." },
+    { error: "genirq: Threaded irq requested with handler=NULL and !ONESHOT", why: "A threaded IRQ with no top half must keep the line masked until the thread runs.", fix: "Add IRQF_ONESHOT to the flags." },
+    { error: "genirq: Flags mismatch irq 45", why: "Another driver already has this IRQ, and not both used IRQF_SHARED.", fix: "Find it in /proc/interrupts. Unload it, or make both share the line (and return IRQ_NONE when it isn't yours)." },
+    { error: "Every press counts two or three times", why: "Contact bounce.", fix: "gpiod_set_debounce(), or ignore edges within ~20-50 ms using jiffies." },
+    { error: "cat /dev/eda_button prints nothing", why: "Nobody pressed the button yet (it's sleeping, as it should), or the IRQ trigger doesn't match the wiring (RISING for an active-low button fires on release).", fix: "Press the button. Check the trigger flag and /proc/interrupts: does the count go up?" },
+    { error: "cat floods the screen with lines", why: "read() doesn't actually wait: the condition is always true because event is never reset.", fix: "Set event = 0 after wait_event_interruptible returns." },
+    { error: "Kernel panic after rmmod, on the next press", why: "request_irq() without free_irq(): the IRQ still points at the unloaded handler.", fix: "free_irq() in exit/remove, or devm_request_irq()." },
+  ],
+  jetson: {
+    notes: [
+      "On the Jetson Orin Nano, wire a button between a 40-pin header GPIO and GND. Find the line with gpioinfo, and use NVIDIA's macro in the overlay, for example button-gpios = <&gpio TEGRA234_MAIN_GPIO(Q, 5) GPIO_ACTIVE_LOW>;  and enable the pin's pull-up (in the pinmux, or with an external 10 kΩ resistor to 3.3 V).",
+      "The Tegra GPIO controller supports hardware debounce, so gpiod_set_debounce() works there. Watch the interrupt with: watch -n0.5 grep eda_button /proc/interrupts",
+    ],
+    cmds: "make -C /lib/modules/$(uname -r)/build M=$(pwd) modules\nsudo insmod eda_button.ko\ndmesg | tail\ngrep eda_button /proc/interrupts\ncat /dev/eda_button",
+  },
+  interview: [
+    { q: "What can't you do in an interrupt handler, and why?", a: "Anything that can sleep: msleep, mutex_lock, wait_event, copy_to/from_user (may page-fault), kmalloc(GFP_KERNEL). Interrupt context has no process to put to sleep and may run with interrupts disabled, so sleeping would deadlock or crash. Use spinlocks, GFP_ATOMIC, and defer slow work to a bottom half." },
+    { q: "What are top and bottom halves?", a: "The top half is the interrupt handler: it runs immediately, acknowledges the device and records the event. The bottom half does the rest later, in a context chosen for it: a threaded IRQ or workqueue (may sleep) or a softirq/tasklet (fast, may not sleep). This keeps interrupt latency low for everyone." },
+    { q: "Threaded IRQ vs workqueue?", a: "A threaded IRQ has a dedicated real-time thread per IRQ and, with IRQF_ONESHOT, keeps the line masked until the thread finishes: ideal for I2C/SPI devices behind an interrupt. A workqueue is shared, general deferred work that can also be delayed or scheduled from anywhere." },
+    { q: "How does a blocking read work in a driver?", a: "read() calls wait_event_interruptible(wq, condition), which sleeps the process on a wait queue until the condition is true. The interrupt handler sets the condition and calls wake_up_interruptible(&wq). If a signal arrives, wait_event_interruptible returns -ERESTARTSYS and read returns it, so the signal can be handled." },
+    { q: "What is IRQF_SHARED and what must the handler do?", a: "Several devices can share one IRQ line if all request it with IRQF_SHARED and a unique dev_id. Each handler must check its own device's status register and return IRQ_NONE if the interrupt wasn't its, so the kernel calls the next one (and can detect a stuck line)." },
+    { q: "How do you debounce a button in a driver?", a: "Hardware debounce via gpiod_set_debounce() if the GPIO controller supports it, otherwise in software: ignore edges within a few tens of ms of the last accepted one using jiffies and time_before(), or start a timer on the first edge and read the level when it expires. In a product, use gpio-keys with debounce-interval." },
+    { q: "Edge vs level triggered interrupts?", a: "Edge-triggered fires once on a transition (rising/falling); if you miss it, it's gone. Level-triggered fires as long as the line is active, so the handler must clear the cause in the device or it fires again immediately; that's why threaded level IRQs need IRQF_ONESHOT." },
+  ],
+});

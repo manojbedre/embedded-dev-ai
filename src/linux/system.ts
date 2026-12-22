@@ -17,6 +17,8 @@ export interface FileNode {
   mtime: Date;
   /** For files under /sys and /proc: produce the content when read. */
   read?: () => string;
+  /** A device whose read() can sleep: out() gets each chunk; resolves with an error message or null at the end. */
+  readAsync?: (out: (text: string) => void, cancelled: () => boolean) => Promise<string | null>;
   /** For files under /sys: react when written. */
   write?: (text: string) => string | null; // returns an error message, or null
   /** A device file's major, minor numbers (shown by ls -l in place of the size). */
@@ -235,7 +237,7 @@ export class LinuxSystem {
     this.dyn("/proc/interrupts", () => {
       this.irqReads.push(this.irqCount);
       const t = Math.floor(this.uptime() * 1000);
-      return `           CPU0       CPU1\n 11:  ${String(t).padStart(9)}  ${String(Math.floor(t * 0.98)).padStart(9)}     GICv2  30 Level     arch_timer\n 23:      ${String(48211).padStart(5)}          0     GICv2  66 Level     mmc0\n 31:      ${String(2290).padStart(5)}          0     GICv2 153 Level     dwc2_usb\n 45:  ${String(this.irqCount).padStart(9)}          0  pinctrl  27 Edge      gpio-button\n 52:        ${String(611).padStart(3)}          0     GICv2 121 Level     ttyS0 (uart)\nIPI0:     ${String(9112).padStart(5)}      ${String(8807).padStart(5)}       Rescheduling interrupts\n`;
+      return `           CPU0       CPU1\n 11:  ${String(t).padStart(9)}  ${String(Math.floor(t * 0.98)).padStart(9)}     GICv2  30 Level     arch_timer\n 23:      ${String(48211).padStart(5)}          0     GICv2  66 Level     mmc0\n 31:      ${String(2290).padStart(5)}          0     GICv2 153 Level     dwc2_usb\n 45:  ${String(this.irqCount).padStart(9)}          0  pinctrl  27 Edge      ${this.irqName}\n 52:        ${String(611).padStart(3)}          0     GICv2 121 Level     ttyS0 (uart)\nIPI0:     ${String(9112).padStart(5)}      ${String(8807).padStart(5)}       Rescheduling interrupts\n`;
     });
     this.dyn("/proc/version", () => "Linux version 6.12.0-embedded (gcc 14.2) #1 SMP PREEMPT\n");
     for (const name of ["null", "zero", "random", "ttyS0", "i2c-1", "spidev0.0", "gpiochip0", "mmcblk0", "mmcblk0p1", "mmcblk0p2"]) {
@@ -369,9 +371,16 @@ export class LinuxSystem {
   ledOn() { const g = this.gpio.get(17); return !!g && g.direction === "out" && g.value === 1; }
 
   setButton(pressed: boolean) {
-    if (pressed && !this.buttonPressed) this.irqCount++;
+    if (pressed === this.buttonPressed) return;
+    // A kernel driver that requested the button's IRQ gets the edges (bounces included) and does the counting.
+    if (this.buttonEdge?.(pressed)) { this.buttonPressed = pressed; this.onChange?.(); return; }
+    if (pressed) this.irqCount++;
     this.buttonPressed = pressed; this.onChange?.();
   }
+  /** Set by the kernel model: delivers a button change to a driver's interrupt handler. Returns true if one handled it. */
+  buttonEdge: ((pressed: boolean) => boolean) | null = null;
+  /** Name shown for IRQ 45 in /proc/interrupts (the driver that requested it). */
+  irqName = "gpio-button";
   /** Signals sent with kill (and Ctrl+C caught by trap), for lesson checks. */
   signals: { pid: number; sig: string }[] = [];
   /** Interrupts from the button (GPIO 27 is wired to IRQ 45). */
