@@ -5,7 +5,7 @@
 
 import type { FileNode, LinuxSystem } from "./system";
 import type { IO, Shell } from "./shell";
-import { cformat, num, readModule, Return, Runtime, stripComments, tokenize, Parser, type Expr, type Host, type ModSource, type Obj, type Val, type Var } from "./kcode";
+import { cformat, ioc, num, readModule, sizeOfType, Return, Runtime, stripComments, tokenize, Parser, type Expr, type Host, type ModSource, type Obj, type Val, type Var } from "./kcode";
 import { compileDts, decodeDtb, encodeDtb, gpioFlagsFromProp, gpioFromProp, liveTree, platformDevices, phandles, printLive, printOverlay, printSource, propFile, propStrings, type DtNode, type Overlay } from "./dt";
 
 type Cmd = (args: string[], stdin: string, io: IO, sh: Shell) => Promise<number> | number;
@@ -18,7 +18,7 @@ const VERMAGIC = `${KVER} SMP preempt mod_unload aarch64`;
 export const ERRNO: Record<string, [number, string]> = {
   EPERM: [1, "Operation not permitted"], ENOENT: [2, "No such file or directory"], EIO: [5, "Input/output error"], ENXIO: [6, "No such device or address"],
   ENOMEM: [12, "Cannot allocate memory"], EFAULT: [14, "Bad address"], EBUSY: [16, "Device or resource busy"], EEXIST: [17, "File exists"],
-  ENODEV: [19, "No such device"], EINVAL: [22, "Invalid argument"], ENOSPC: [28, "No space left on device"], ENOSYS: [38, "Function not implemented"],
+  ENOTTY: [25, "Inappropriate ioctl for device"], ENODEV: [19, "No such device"], EINVAL: [22, "Invalid argument"], ENOSPC: [28, "No space left on device"], ENOSYS: [38, "Function not implemented"],
   ETIMEDOUT: [110, "Connection timed out"], EAGAIN: [11, "Resource temporarily unavailable"], EACCES: [13, "Permission denied"],
   EINTR: [4, "Interrupted system call"], ERESTARTSYS: [512, "Interrupted system call"],
 };
@@ -70,7 +70,10 @@ function caret(file: string, lineNo: number, raw: string, col: number, len: numb
 }
 
 /** Compile one X.c of a module the way kbuild would; returns the .ko or gcc's/modpost's complaint. */
-export function compileModule(path: string, name: string, src: string): { ok: true; ko: Ko } | { ok: false; stage: "cc" | "modpost"; msg: string } {
+export function compileModule(path: string, name: string, src0: string, local?: (h: string) => string | null): { ok: true; ko: Ko } | { ok: false; stage: "cc" | "modpost"; msg: string } {
+  // #include "x.h" from the module's own folder: its #defines are added at the end, so line numbers stay right.
+  let extra = "";
+  const src = src0.replace(/^([ \t]*#[ \t]*include[ \t]*"([^"]+)".*)$/gm, (line, _l, h: string) => { const t = local?.(h); if (t === null || t === undefined) return line; extra += "\n" + t; return "/* " + line.replace(/\*\//g, "") + " */"; }) + extra;
   const lines = src.split("\n");
   const fileName = path;
   for (let i = 0; i < lines.length; i++) {
@@ -144,8 +147,8 @@ export function compileModule(path: string, name: string, src: string): { ok: tr
 interface Loaded {
   ko: Ko; path: string; src: ModSource; globals: Map<string, Var>; prefix: string;
   init?: string; exit?: string;
-  driver?: { name: string; compatible: string[]; probe?: string; remove?: string };
-  bound: Map<string, { node: DtNode; gpios: number[]; misc: string[] }>;
+  driver?: { name: string; compatible: string[]; probe?: string; remove?: string; groups?: string };
+  bound: Map<string, { node: DtNode; gpios: number[]; misc: string[]; attrs: string[] }>;
   misc: string[]; gpios: number[];
   /** module_param name -> global variable */
 }
@@ -162,7 +165,11 @@ interface KState {
   woken: Set<string>;
   /** GPIO lines with hardware debounce turned on (gpiod_set_debounce). */
   debounce: Set<number>;
+  /** Kernel timers (timer_setup), by the timer variable's name. */
+  timers: Map<string, KTimer>;
 }
+
+interface KTimer { mod: string; fn: string; h?: ReturnType<typeof setTimeout>; fired: number }
 
 interface IrqReg {
   mod: string; dev?: string; name: string; flags: number; hard?: string; thread?: string; devm: boolean;
@@ -181,7 +188,7 @@ class Blocked extends Error {
 const STATE = new WeakMap<LinuxSystem, KState>();
 function ks(sys: LinuxSystem): KState {
   let s = STATE.get(sys);
-  if (!s) { s = { mods: new Map(), overlays: [], tainted: false, tree: liveTree([]), claims: new Map(), irqs: new Map(), woken: new Set(), debounce: new Set() }; STATE.set(sys, s); }
+  if (!s) { s = { mods: new Map(), overlays: [], tainted: false, tree: liveTree([]), claims: new Map(), irqs: new Map(), woken: new Set(), debounce: new Set(), timers: new Map() }; STATE.set(sys, s); }
   return s;
 }
 
@@ -212,6 +219,12 @@ export function initKernel(sys: LinuxSystem) {
   sys.writeNew("/home/learner/drivers/eda_button/eda_button.c", EDA_BUTTON_C, 0o644, "learner");
   sys.writeNew("/home/learner/drivers/eda_button/eda-button-overlay.dts", EDA_BUTTON_DTS, 0o644, "learner");
   sys.writeNew("/home/learner/drivers/eda_button/Makefile", kbuildMakefile("eda_button"), 0o644, "learner");
+  sys.mkdirs("/home/learner/drivers/eda_blink", 0o755, "learner");
+  sys.writeNew("/home/learner/drivers/eda_blink/eda_blink.c", EDA_BLINK_C, 0o644, "learner");
+  sys.writeNew("/home/learner/drivers/eda_blink/eda_blink_ioctl.h", EDA_BLINK_IOCTL_H, 0o644, "learner");
+  sys.writeNew("/home/learner/drivers/eda_blink/eda-blink-overlay.dts", EDA_BLINK_DTS, 0o644, "learner");
+  sys.writeNew("/home/learner/drivers/eda_blink/blinkctl.c", BLINKCTL_C, 0o644, "learner");
+  sys.writeNew("/home/learner/drivers/eda_blink/Makefile", kbuildMakefile("eda_blink"), 0o644, "learner");
   const pm = sys.writeNew("/proc/modules", "", 0o444, "root");
   pm.read = () => [...st.mods.values()].map((m) => `${m.ko.name} ${modSize(m)} 0 - Live 0xffffffc0009${hash(m.ko.name, 5).toLowerCase()} (O)`).concat(["i2c_dev 16384 0 - Live 0xffffffc000962000"]).join("\n") + "\n";
   rebuildTree(sys);
@@ -271,7 +284,9 @@ function rebuildTree(sys: LinuxSystem) {
 
 // ------------------------------------------------------------------ running module code
 
-interface Ctx { dev?: { name: string; node: DtNode; drv: string }; text?: string; out?: string; comm: string; claimed?: number[]; misc?: string[]; /** Running in a hard interrupt handler: sleeping is a bug. */ atomic?: boolean }
+interface Ctx { dev?: { name: string; node: DtNode; drv: string }; text?: string; out?: string; comm: string; claimed?: number[]; misc?: string[]; /** Running in a hard interrupt handler: sleeping is a bug. */ atomic?: boolean;
+  /** Inside an ioctl(): the int the user's pointer points at. */ ioctl?: boolean; uval?: number;
+  /** sysfs files probe() created with device_create_file(). */ attrs?: string[] }
 
 function hostFor(sys: LinuxSystem, m: Loaded, ctx: Ctx): Host {
   const st = ks(sys);
@@ -304,6 +319,7 @@ function hostFor(sys: LinuxSystem, m: Loaded, ctx: Ctx): Host {
       if (n === "current") return { obj: "task", comm: ctx.comm, pid: 1342 };
       if (n === "MISC_DYNAMIC_MINOR") return 255;
       if (n in IRQ_CONST) return IRQ_CONST[n];
+      if (/^dev_attr_\w+$/.test(n) && m.src.attrs.has(n.slice(9))) return { obj: "attr", name: n.slice(9) };
       if (/^GPIOD_/.test(n)) return n;
       if (ERRNO[n]) return ERRNO[n][0];
       return undefined;
@@ -319,14 +335,74 @@ function hostFor(sys: LinuxSystem, m: Loaded, ctx: Ctx): Host {
       if (f === "printk") return msg("info", 0, "");
       if (/^dev_(info|err|warn|notice|dbg|alert|crit)$/.test(f)) { const d = a[0] as Obj | null; return msg(f, 1, d && typeof d === "object" ? `${String(d.drv ?? m.ko.name)} ${String(d.name ?? "")}: ` : ""); }
       switch (f) {
+        case "_IO": case "_IOW": case "_IOR": case "_IOWR": {
+          const dir = f === "_IO" ? 0 : f === "_IOW" ? 1 : f === "_IOR" ? 2 : 3;
+          const t = raw[2] ? (raw[2].e === "id" ? raw[2].n : raw[2].e === "un" && raw[2].op === "*" ? "void *" : "int") : "int";
+          return ioc(dir, num(a[0]), num(a[1]), f === "_IO" ? 0 : sizeOfType(t));
+        }
+        case "get_user": { if (raw[0]?.e === "id") { const v = rt.lookup(raw[0].n) ?? rt.globals.get(raw[0].n); if (v) v.v = ctx.uval ?? 0; } return 0; }
+        case "put_user": ctx.uval = num(a[0]); return 0;
+        case "sysfs_emit": case "sysfs_emit_at": {
+          const v = varOf(rt, a[0]);
+          const fi = f === "sysfs_emit" ? 1 : 2;
+          const text = cformat(String(a[fi] ?? ""), a.slice(fi + 1));
+          if (v) v.v = (f === "sysfs_emit_at" ? String(v.v ?? "") : "") + text;
+          return text.length;
+        }
+        case "device_create_file": {
+          const at = a[1] as Obj | null;
+          if (!at || typeof at !== "object" || at.obj !== "attr") return -22;
+          const d = a[0] as Obj | null;
+          const dev = d && typeof d === "object" ? String(d.name ?? ctx.dev?.name ?? "") : ctx.dev?.name ?? "";
+          (ctx.attrs ??= []).push(String(at.name));
+          const b = m.bound.get(dev); if (b && !b.attrs.includes(String(at.name))) b.attrs.push(String(at.name));
+          ensureAttrs(sys);
+          return 0;
+        }
+        case "device_remove_file": {
+          const at = a[1] as Obj | null; const d = a[0] as Obj | null;
+          const dev = d && typeof d === "object" ? String(d.name ?? "") : "";
+          if (at && typeof at === "object") { const b = m.bound.get(dev); if (b) b.attrs = b.attrs.filter((x) => x !== at.name); ctx.attrs = ctx.attrs?.filter((x) => x !== at.name); sys.find(`/sys/bus/platform/devices/${dev}`)?.children.delete(String(at.name)); }
+          return 0;
+        }
+        case "timer_setup": {
+          const t = a[0] && typeof a[0] === "object" && "ref" in a[0] ? a[0].ref : "";
+          const fn = raw[1]?.e === "id" ? raw[1].n : "";
+          const old = st.timers.get(t); if (old?.h) clearTimeout(old.h);
+          st.timers.set(t, { mod: m.ko.name, fn, fired: 0 });
+          return 0;
+        }
+        case "mod_timer": {
+          const t = a[0] && typeof a[0] === "object" && "ref" in a[0] ? a[0].ref : "";
+          const tm = st.timers.get(t);
+          if (!tm) { log(`------------[ cut here ]------------\nODEBUG: activate not available (active state 0) object: timer_list hint: 0x0\nWARNING: mod_timer() on ${t} before timer_setup(). Call timer_setup() first, in probe().`); return 0; }
+          const pending = tm.h ? 1 : 0;
+          if (tm.h) clearTimeout(tm.h);
+          const now = Math.floor(sys.uptime() * 250);
+          const ms = Math.max(1, num(a[1]) - now) * 4;
+          tm.h = setTimeout(() => fireTimer(sys, t), ms);
+          (tm.h as { unref?: () => void }).unref?.();
+          return pending;
+        }
+        case "timer_delete_sync": case "timer_delete": case "del_timer_sync": case "del_timer": case "timer_shutdown_sync": {
+          const t = a[0] && typeof a[0] === "object" && "ref" in a[0] ? a[0].ref : "";
+          const tm = st.timers.get(t);
+          if (!tm?.h) return 0;
+          clearTimeout(tm.h); tm.h = undefined;
+          return 1;
+        }
+        case "timer_pending": { const t = a[0] && typeof a[0] === "object" && "ref" in a[0] ? a[0].ref : ""; return st.timers.get(t)?.h ? 1 : 0; }
         case "copy_from_user": {
+          if (ctx.ioctl) { const v = varOf(rt, a[0]); if (v) v.v = ctx.uval ?? 0; return 0; }
           const v = varOf(rt, a[0]);
           const text = ctx.text ?? "";
           const n = num(a[2]);
           if (v) v.v = v.arr !== undefined ? text.slice(0, n) : text.charCodeAt(0) || 0;
           return 0;
         }
-        case "copy_to_user": ctx.out = (ctx.out ?? "") + str(rt, a[1]).slice(0, num(a[2])); return 0;
+        case "copy_to_user":
+          if (ctx.ioctl) { const v = varOf(rt, a[1]); ctx.uval = num(v ? v.v : a[1]); return 0; }
+          ctx.out = (ctx.out ?? "") + str(rt, a[1]).slice(0, num(a[2])); return 0;
         case "simple_read_from_buffer": {
           const pv = varOf(rt, a[2]);
           const pos = pv ? num(pv.v) : 0;
@@ -557,6 +633,59 @@ function buttonEdge(sys: LinuxSystem, pressed: boolean): boolean {
   return true;
 }
 
+/** A kernel timer expired: run its function in softirq context (it may not sleep). */
+function fireTimer(sys: LinuxSystem, name: string) {
+  const st = ks(sys);
+  const tm = st.timers.get(name);
+  if (!tm) return;
+  tm.h = undefined;
+  const m = st.mods.get(tm.mod);
+  if (!m) return;
+  tm.fired++;
+  try {
+    const r = call(sys, m, tm.fn, [{ ref: name }], { comm: "swapper/1", atomic: true });
+    if (r.error) klog(sys, `${m.ko.name}: ${tm.fn}: ${r.error}`);
+  } catch (e) {
+    if (e instanceof Oops) return;
+    if (e instanceof Blocked) klog(sys, `BUG: scheduling while atomic: swapper/1/0/0x00000101\n(${tm.fn}() runs from a timer, in softirq context, and tried to sleep in wait_event().)`);
+  }
+  sys.onChange?.();
+}
+
+/** Make the sysfs files of every bound device: /sys/bus/platform/devices/DEV/ATTR runs its show() and store(). */
+function ensureAttrs(sys: LinuxSystem) {
+  for (const m of ks(sys).mods.values()) {
+    for (const [dev, b] of m.bound) {
+      for (const a of b.attrs) {
+        const def = m.src.attrs.get(a);
+        if (!def) continue;
+        const path = `/sys/bus/platform/devices/${dev}/${a}`;
+        if (sys.find(path)?.read) continue;
+        sys.mkdirs(`/sys/bus/platform/devices/${dev}`, 0o755, "root");
+        const n = sys.writeNew(path, "", def.mode, "root");
+        const dobj = devObj(m, dev, b.node);
+        n.read = () => {
+          if (!def.show) return `cat: ${path}: Input/output error\n`;
+          m.globals.set("__sysbuf", { v: "", arr: 4096, char: true });
+          const r = call(sys, m, def.show, [dobj, { obj: "attrd", name: a }, { ref: "__sysbuf" }], { comm: "cat", dev: { name: dev, node: b.node, drv: m.driver?.name ?? m.ko.name } });
+          if (r.error) return `cat: ${path}: ${r.error}\n`;
+          if (r.ret < 0) return `cat: ${path}: ${strerror(r.ret)}\n`;
+          return String(m.globals.get("__sysbuf")?.v ?? "").slice(0, r.ret);
+        };
+        n.write = (text) => {
+          if (!def.store) return "write error: Permission denied";
+          const r = call(sys, m, def.store, [dobj, { obj: "attrd", name: a }, text, text.length], { comm: "bash", dev: { name: dev, node: b.node, drv: m.driver?.name ?? m.ko.name } });
+          sys.onChange?.();
+          if (r.error) return `write error: ${r.error}`;
+          if (r.ret < 0) return `write error: ${strerror(r.ret)}`;
+          if (r.ret === 0) return `write error: ${def.store}() returned 0, so echo would try again forever. Return count.`;
+          return null;
+        };
+      }
+    }
+  }
+}
+
 function runtimeFor(sys: LinuxSystem, m: Loaded, ctx: Ctx) {
   return new Runtime(m.src, m.globals, hostFor(sys, m, ctx));
 }
@@ -583,6 +712,15 @@ function makeDevNode(sys: LinuxSystem, m: Loaded, name: string, fopsName: string
   n.dev = `10, ${minor}`;
   sys.writeNew(`/sys/class/misc/${name}/dev`, `10:${minor}\n`, 0o444, "root");
   const readFn = fops.get("read"), writeFn = fops.get("write");
+  const ioctlFn = fops.get("unlocked_ioctl");
+  n.ioctl = (cmd, val) => {
+    if (!ioctlFn) return { ret: -25, val, err: strerror(-25) };
+    const ctx: Ctx = { comm: "ioctl", ioctl: true, uval: val };
+    const r = call(sys, m, ioctlFn, [{ obj: "file" }, cmd, { obj: "user" }], ctx);
+    sys.onChange?.();
+    if (r.error) return { ret: -22, val, err: r.error };
+    return { ret: r.ret, val: ctx.uval ?? val, err: r.ret < 0 ? strerror(r.ret) : undefined };
+  };
   if (readFn && /\bwait_event/.test(fnText(m.ko.src, readFn))) {
     // A read() that sleeps: cat waits in the kernel until the driver wakes it, and prints each result.
     n.readAsync = async (out, cancelled) => {
@@ -669,6 +807,7 @@ function registerDriver(sys: LinuxSystem, m: Loaded, ref: string) {
     compatible: m.src.ofTables.get(table) ?? [],
     probe: s.fields.get("probe"),
     remove: s.fields.get("remove") ?? s.fields.get("remove_new"),
+    groups: s.fields.get("driver.dev_groups"),
   };
   sys.mkdirs(`/sys/bus/platform/drivers/${m.driver.name}`, 0o755, "root");
   rebind(sys);
@@ -688,10 +827,11 @@ function unregisterDriver(sys: LinuxSystem, m: Loaded) {
   m.driver = undefined;
 }
 
-function unbind(sys: LinuxSystem, m: Loaded, dev: string, b: { node: DtNode; gpios: number[]; misc: string[] }) {
+function unbind(sys: LinuxSystem, m: Loaded, dev: string, b: { node: DtNode; gpios: number[]; misc: string[]; attrs: string[] }) {
   call(sys, m, m.driver?.remove, [{ obj: "pdev", name: dev, dev: devObj(m, dev, b.node) }], { comm: "rmmod", dev: { name: dev, node: b.node, drv: m.driver!.name } });
   // devm_request_irq: the IRQ is freed with the device.
   for (const [irq, r] of [...ks(sys).irqs]) if (r.mod === m.ko.name && r.devm && r.dev === dev) freeIrq(sys, irq);
+  for (const a of b.attrs) sys.find(`/sys/bus/platform/devices/${dev}`)?.children.delete(a);
   release(sys, m, b.gpios, b.misc);
   m.bound.delete(dev);
   sys.find(`/sys/bus/platform/drivers/${m.driver!.name}`)?.children.delete(dev);
@@ -710,7 +850,7 @@ function rebind(sys: LinuxSystem) {
       if (m.bound.has(d.dev)) continue;
       if (!propStrings(d.node, "compatible").some((c) => m.driver!.compatible.includes(c))) continue;
       if ([...st.mods.values()].some((o) => o.bound.has(d.dev))) continue;
-      const ctx: Ctx = { comm: "insmod", dev: { name: d.dev, node: d.node, drv: m.driver.name }, claimed: [], misc: [] };
+      const ctx: Ctx = { comm: "insmod", dev: { name: d.dev, node: d.node, drv: m.driver.name }, claimed: [], misc: [], attrs: [] };
       const pdev: Obj = { obj: "pdev", name: d.dev, dev: devObj(m, d.dev, d.node) };
       const r = call(sys, m, m.driver.probe, [pdev], ctx);
       if (r.ret < 0 || r.error) {
@@ -719,10 +859,13 @@ function rebind(sys: LinuxSystem) {
         release(sys, m, ctx.claimed!, ctx.misc!);
         continue;
       }
-      m.bound.set(d.dev, { node: d.node, gpios: ctx.claimed!, misc: ctx.misc! });
+      // .dev_groups: the driver core makes these sysfs files after probe() succeeds, and removes them on unbind.
+      const groups = m.driver.groups ? m.src.groups.get(m.driver.groups) ?? [] : [];
+      m.bound.set(d.dev, { node: d.node, gpios: ctx.claimed!, misc: ctx.misc!, attrs: [...new Set([...ctx.attrs!, ...groups])] });
       sys.writeNew(`/sys/bus/platform/drivers/${m.driver.name}/${d.dev}`, "", 0o777, "root").link = `../../../../devices/platform/${d.dev}`;
     }
   }
+  ensureAttrs(sys);
 }
 
 // ------------------------------------------------------------------ commands
@@ -818,6 +961,14 @@ const rmmod: Cmd = (args, _i, io, sh) => {
     if (r.mod !== name) continue;
     klog(s, `------------[ cut here ]------------\nWARNING: ${name} was unloaded with IRQ ${irq} still requested. Its handler is gone, so the next interrupt would crash the kernel. Call free_irq(${irq}, ...) in the exit function, or use devm_request_irq().`);
     freeIrq(s, irq);
+  }
+  for (const [t, tm] of [...st.timers]) {
+    if (tm.mod !== name) continue;
+    if (tm.h) {
+      clearTimeout(tm.h);
+      klog(s, `------------[ cut here ]------------\nWARNING: ${name} was unloaded with timer ${t} still pending. When it expires the kernel jumps into ${tm.fn}(), which is gone: a crash. Call timer_delete_sync(&${t}) in remove() or the exit function.`);
+    }
+    st.timers.delete(t);
   }
   release(s, m, m.gpios, m.misc);
   st.mods.delete(name);
@@ -990,7 +1141,7 @@ export async function kbuild(args: string[], io: IO, sh: Shell): Promise<number 
     const c = s.find(`${mdir}/${n}.c`);
     if (!c) { io.err(`make[3]: *** No rule to make target '${mdir}/${n}.c', needed by '${mdir}/${n}.o'.  Stop.\n`); leave(); return 2; }
     io.out(`  CC [M]  ${mdir}/${n}.o\n`);
-    const r = compileModule(`${mdir}/${n}.c`, n, c.content);
+    const r = compileModule(`${mdir}/${n}.c`, n, c.content, (h) => { const f = s.find(`${mdir}/${h}`); return f && f.kind === "file" ? f.content : null; });
     if (!r.ok && r.stage === "cc") return fail(`${mdir}/${n}.o`, "cc", r.msg);
     s.writeNew(`${mdir}/${n}.o`, "\u007fELF (object file)", 0o644, s.user);
     if (!r.ok) { io.out(`  MODPOST ${mdir}/Module.symvers\n`); return fail(`${mdir}/${n}.o`, "modpost", r.msg); }
@@ -1310,4 +1461,253 @@ export const EDA_BUTTON_DTS = `/dts-v1/;
 		status = "okay";
 	};
 };
+`;
+
+export const EDA_BLINK_IOCTL_H = `/* eda_blink_ioctl.h: the ioctl commands of /dev/eda_blink.
+ * Shared by the driver and by user programs, so both use the same numbers. */
+#ifndef EDA_BLINK_IOCTL_H
+#define EDA_BLINK_IOCTL_H
+
+#include <linux/ioctl.h>
+
+#define EDA_BLINK_MAGIC       'b'                              /* this driver's "type" byte */
+#define EDA_BLINK_SET_PERIOD  _IOW(EDA_BLINK_MAGIC, 1, int)   /* user -> driver: ms per half blink */
+#define EDA_BLINK_GET_PERIOD  _IOR(EDA_BLINK_MAGIC, 2, int)   /* driver -> user */
+#define EDA_BLINK_STOP        _IO(EDA_BLINK_MAGIC, 3)         /* no data */
+
+#endif
+`;
+
+export const EDA_BLINK_C = `// eda_blink.c: blinks the LED on GPIO 17 with a kernel timer.
+// User space controls it in two ways:
+//   sysfs:  /sys/bus/platform/devices/eda-blink/blink_ms and .../enabled
+//   ioctl:  /dev/eda_blink with the commands in eda_blink_ioctl.h (see blinkctl.c)
+#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/gpio/consumer.h>
+#include <linux/timer.h>
+#include <linux/miscdevice.h>
+#include <linux/fs.h>
+#include <linux/uaccess.h>
+#include "eda_blink_ioctl.h"
+
+static struct gpio_desc *led;
+static struct timer_list blink_timer;
+static int blink_ms = 500;          /* time on, then the same time off */
+static bool enabled = true;
+static int led_on;
+
+/* The timer expired: runs in softirq context, so it must not sleep. */
+static void eda_blink_tick(struct timer_list *t)
+{
+    led_on = !led_on;
+    gpiod_set_value(led, led_on);
+    mod_timer(&blink_timer, jiffies + msecs_to_jiffies(blink_ms));
+}
+
+static void blink_start(void)
+{
+    if (enabled)
+        mod_timer(&blink_timer, jiffies + msecs_to_jiffies(blink_ms));
+}
+
+static void blink_stop(void)
+{
+    timer_delete_sync(&blink_timer);    /* waits if the tick is running right now */
+    led_on = 0;
+    gpiod_set_value(led, 0);
+}
+
+/* ---- sysfs: cat and echo on files in /sys/bus/platform/devices/eda-blink/ ---- */
+
+static ssize_t blink_ms_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    return sysfs_emit(buf, "%d\\n", blink_ms);
+}
+
+static ssize_t blink_ms_store(struct device *dev, struct device_attribute *attr,
+                              const char *buf, size_t count)
+{
+    int v;
+
+    if (kstrtoint(buf, 10, &v))
+        return -EINVAL;             /* not a number */
+    if (v < 20 || v > 5000)
+        return -EINVAL;             /* out of range */
+    blink_ms = v;
+    blink_start();
+    return count;                   /* we used all of it */
+}
+static DEVICE_ATTR_RW(blink_ms);    /* mode 0644, calls blink_ms_show / blink_ms_store */
+
+static ssize_t enabled_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    return sysfs_emit(buf, "%d\\n", enabled);
+}
+
+static ssize_t enabled_store(struct device *dev, struct device_attribute *attr,
+                             const char *buf, size_t count)
+{
+    bool v;
+
+    if (kstrtobool(buf, &v))
+        return -EINVAL;
+    enabled = v;
+    if (enabled)
+        blink_start();
+    else
+        blink_stop();
+    return count;
+}
+static DEVICE_ATTR_RW(enabled);
+
+static struct attribute *eda_blink_attrs[] = {
+    &dev_attr_blink_ms.attr,
+    &dev_attr_enabled.attr,
+    NULL,
+};
+ATTRIBUTE_GROUPS(eda_blink);        /* makes eda_blink_groups for .dev_groups below */
+
+/* ---- ioctl: commands with a number, for programs ---- */
+
+static long eda_blink_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+    int v;
+
+    switch (cmd) {
+    case EDA_BLINK_SET_PERIOD:
+        if (copy_from_user(&v, (int __user *)arg, sizeof(v)))
+            return -EFAULT;
+        if (v < 20 || v > 5000)
+            return -EINVAL;
+        blink_ms = v;
+        enabled = true;
+        blink_start();
+        return 0;
+    case EDA_BLINK_GET_PERIOD:
+        if (copy_to_user((int __user *)arg, &blink_ms, sizeof(blink_ms)))
+            return -EFAULT;
+        return 0;
+    case EDA_BLINK_STOP:
+        enabled = false;
+        blink_stop();
+        return 0;
+    default:
+        return -ENOTTY;             /* not one of our commands */
+    }
+}
+
+static const struct file_operations eda_blink_fops = {
+    .owner          = THIS_MODULE,
+    .unlocked_ioctl = eda_blink_ioctl,
+};
+
+static struct miscdevice eda_blink_misc = {
+    .minor = MISC_DYNAMIC_MINOR,
+    .name  = "eda_blink",
+    .fops  = &eda_blink_fops,
+    .mode  = 0666,
+};
+
+static int eda_blink_probe(struct platform_device *pdev)
+{
+    int ret;
+
+    led = devm_gpiod_get(&pdev->dev, "led", GPIOD_OUT_LOW);
+    if (IS_ERR(led))
+        return dev_err_probe(&pdev->dev, PTR_ERR(led), "can't get the LED GPIO\\n");
+
+    timer_setup(&blink_timer, eda_blink_tick, 0);
+
+    ret = misc_register(&eda_blink_misc);
+    if (ret)
+        return ret;
+
+    blink_start();
+    dev_info(&pdev->dev, "blinking every %d ms\\n", blink_ms);
+    return 0;
+}
+
+static void eda_blink_remove(struct platform_device *pdev)
+{
+    blink_stop();                   /* the timer must not fire after the module is gone */
+    misc_deregister(&eda_blink_misc);
+    dev_info(&pdev->dev, "stopped\\n");
+}
+
+static const struct of_device_id eda_blink_ids[] = {
+    { .compatible = "eda,blink" },
+    { }
+};
+MODULE_DEVICE_TABLE(of, eda_blink_ids);
+
+static struct platform_driver eda_blink_driver = {
+    .probe  = eda_blink_probe,
+    .remove = eda_blink_remove,
+    .driver = {
+        .name           = "eda_blink",
+        .of_match_table = eda_blink_ids,
+        .dev_groups     = eda_blink_groups,
+    },
+};
+module_platform_driver(eda_blink_driver);
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Blinks the LED on GPIO 17; control it with sysfs or ioctl");
+`;
+
+export const EDA_BLINK_DTS = `/dts-v1/;
+/plugin/;
+
+/* The LED on GPIO 17 again, this time for the blink driver. */
+&{/} {
+	eda-blink {
+		compatible = "eda,blink";
+		led-gpios = <&gpio 17 0>;
+		status = "okay";
+	};
+};
+`;
+
+export const BLINKCTL_C = `/* blinkctl.c: set or read the blink period of /dev/eda_blink with ioctl().
+ *   ./blinkctl          prints the period
+ *   ./blinkctl 200      sets it to 200 ms, then prints it        */
+#include <stdio.h>
+#include <stdlib.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include "eda_blink_ioctl.h"
+
+int main(int argc, char *argv[])
+{
+    int fd = open("/dev/eda_blink", O_RDWR);
+    if (fd < 0) {
+        perror("open /dev/eda_blink");
+        return 1;
+    }
+
+    if (argc > 1) {
+        int ms = atoi(argv[1]);
+        if (ioctl(fd, EDA_BLINK_SET_PERIOD, &ms) < 0) {
+            perror("EDA_BLINK_SET_PERIOD");
+            close(fd);
+            return 1;
+        }
+    }
+
+    int period = 0;
+    if (ioctl(fd, EDA_BLINK_GET_PERIOD, &period) < 0) {
+        perror("EDA_BLINK_GET_PERIOD");
+        close(fd);
+        return 1;
+    }
+    printf("blink period: %d ms\\n", period);
+
+    close(fd);
+    return 0;
+}
 `;

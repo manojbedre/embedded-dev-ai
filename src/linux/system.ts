@@ -19,6 +19,8 @@ export interface FileNode {
   read?: () => string;
   /** A device whose read() can sleep: out() gets each chunk; resolves with an error message or null at the end. */
   readAsync?: (out: (text: string) => void, cancelled: () => boolean) => Promise<string | null>;
+  /** A device's ioctl(): the command number and the int the program points at; returns the result and the int afterwards. */
+  ioctl?: (cmd: number, val: number) => { ret: number; val: number; err?: string };
   /** For files under /sys: react when written. */
   write?: (text: string) => string | null; // returns an error message, or null
   /** A device file's major, minor numbers (shown by ls -l in place of the size). */

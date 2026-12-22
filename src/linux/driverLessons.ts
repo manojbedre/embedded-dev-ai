@@ -2,7 +2,7 @@
 
 import type { LinuxLesson } from "./lessons";
 import type { Shell } from "./shell";
-import { EDA_BUTTON_C, EDA_LED_C, kernelState } from "./kmod";
+import { BLINKCTL_C, EDA_BLINK_IOCTL_H, EDA_BUTTON_C, EDA_LED_C, kernelState } from "./kmod";
 
 const ran = (sh: Shell, re: RegExp, any = false) => sh.log.some((e) => re.test(e.line.trim()) && (any || e.status === 0));
 const did = (sh: Shell, ev: string) => sh.events.has(ev);
@@ -685,5 +685,174 @@ DRIVER_LESSONS.push({
     { q: "What is IRQF_SHARED and what must the handler do?", a: "Several devices can share one IRQ line if all request it with IRQF_SHARED and a unique dev_id. Each handler must check its own device's status register and return IRQ_NONE if the interrupt wasn't its, so the kernel calls the next one (and can detect a stuck line)." },
     { q: "How do you debounce a button in a driver?", a: "Hardware debounce via gpiod_set_debounce() if the GPIO controller supports it, otherwise in software: ignore edges within a few tens of ms of the last accepted one using jiffies and time_before(), or start a timer on the first edge and read the level when it expires. In a product, use gpio-keys with debounce-interval." },
     { q: "Edge vs level triggered interrupts?", a: "Edge-triggered fires once on a transition (rising/falling); if you miss it, it's gone. Level-triggered fires as long as the line is active, so the handler must clear the cause in the device or it fires again immediately; that's why threaded level IRQs need IRQF_ONESHOT." },
+  ],
+});
+
+// ------------------------------------------------------------------ 28: sysfs attributes and ioctl
+
+const K_SETUP = "cd drivers/eda_blink\nmake >/dev/null\nsudo insmod eda_blink.ko\ndtc -@ -I dts -O dtb -o eda-blink.dtbo eda-blink-overlay.dts\nsudo dtoverlay eda-blink.dtbo";
+const ATTR = "/sys/bus/platform/devices/eda-blink";
+
+DRIVER_LESSONS.push({
+  slug: "sysfs-ioctl",
+  track: "Kernel and drivers",
+  hardware: true,
+  title: "28. Controlling a driver: sysfs and ioctl",
+  goal: "Write a driver that blinks the LED with a kernel timer, then control it from user space in the two standard ways: sysfs files you can cat and echo, and ioctl() commands sent from a C program.",
+  why: "Every real driver needs settings: a sample rate, a mode, a threshold. Choosing between sysfs and ioctl, getting the show/store and ioctl number rules right, and using kernel timers safely come up in almost every embedded Linux interview and code review.",
+  terms: [
+    { term: "sysfs", meaning: "The /sys file system. The kernel shows devices, drivers and their settings there as small text files, one value per file." },
+    { term: "Attribute", meaning: "One file in a device's sysfs folder. Reading it calls the driver's show() function, writing it calls store()." },
+    { term: "DEVICE_ATTR_RW(name)", meaning: "Declares an attribute called name, mode 0644, using the functions name_show() and name_store(). _RO and _WO make read-only and write-only ones." },
+    { term: "sysfs_emit()", meaning: "The safe way for show() to write its text into the page-sized buffer sysfs gives it." },
+    { term: ".dev_groups", meaning: "A list of attribute groups in the driver. The driver core creates the files after probe() succeeds and removes them on unbind, so you can't forget." },
+    { term: "ioctl()", meaning: "\"Input/output control\": a system call that sends a numbered command, and optionally a pointer to data, to a device. For things that aren't plain reads and writes." },
+    { term: "_IOW / _IOR / _IO", meaning: "Macros that build an ioctl command number from a direction (write to the driver, read from it, or none), a magic type byte, a command number and the data size." },
+    { term: "unlocked_ioctl", meaning: "The file_operations entry the kernel calls for ioctl(). It gets the command number and the user's pointer as an unsigned long." },
+    { term: "Kernel timer", meaning: "struct timer_list: runs a function once, at a time measured in jiffies. Re-arm it in the function with mod_timer() to repeat." },
+    { term: "Softirq context", meaning: "Where timer functions run: right after an interrupt, not in a process. Like a hard interrupt handler, it must not sleep." },
+    { term: "-ENOTTY", meaning: "\"Inappropriate ioctl for device\": what a driver returns for a command number it doesn't know." },
+  ],
+  concepts: [
+    {
+      title: "Three ways to talk to a driver",
+      layer: "user",
+      body: [
+        "In lessons 26 and 27 programs used read() and write() on /dev files. That's right for data: bytes to send, events to wait for. Settings need something else.",
+        "sysfs files are for simple values a person or a shell script can use: cat to read, echo to set, one value per file. ioctl() is for programs: numbered commands that can carry an int or a whole struct, or no data at all.",
+        "This lesson's driver, eda_blink, blinks the LED on GPIO 17 with a kernel timer. Its period can be read and set both ways: through /sys/bus/platform/devices/eda-blink/blink_ms, and with the EDA_BLINK_SET_PERIOD ioctl on /dev/eda_blink. Both change the same variable in the driver.",
+      ],
+      table: [
+        ["", "read/write on /dev", "sysfs attribute", "ioctl"],
+        ["Best for", "streams of data, events", "one setting or status value", "commands, several values at once"],
+        ["Used from", "programs, cat/echo", "shell scripts, udev rules, people", "C programs"],
+        ["Data format", "bytes, your own format", "text, one value per file", "an int or struct, by pointer"],
+        ["Kernel side", ".read / .write", "show() / store()", ".unlocked_ioctl with a switch"],
+      ],
+      examples: [
+        { title: "Load the driver: the LED starts blinking", cmd: `${K_SETUP}\ndmesg -t | tail -1\nls ${ATTR}\ncat ${ATTR}/blink_ms\nls /dev/eda_blink`, out: "eda_blink eda-blink: blinking every 500 ms\nblink_ms  enabled\n500\n/dev/eda_blink", note: "Watch the LED in the panel: on for 500 ms, off for 500 ms. blink_ms and enabled are the driver's sysfs files; /dev/eda_blink is for ioctl." },
+      ],
+    },
+    {
+      title: "sysfs attributes: show() and store()",
+      layer: "kernel",
+      body: [
+        "cat blink_ms calls blink_ms_show(dev, attr, buf). It writes the value as text into buf with sysfs_emit() and returns the length. Always end with a newline, and put one value in each file: that's the sysfs rule.",
+        "echo 200 > blink_ms calls blink_ms_store(dev, attr, buf, count). buf holds the text that was written, \"200\\n\". kstrtoint() turns it into a number and refuses anything that isn't one. Check the range too, then return count to say you used all of it. Return -EINVAL for bad input: echo prints \"Invalid argument\".",
+        "DEVICE_ATTR_RW(blink_ms) ties it together. It expects functions named exactly blink_ms_show and blink_ms_store, and gives the file mode 0644: everyone can read, only root can write. So as a normal user you write with sudo tee, because in sudo echo 200 > file the > is done by your own shell, not by sudo.",
+      ],
+      examples: [
+        { title: "Writing needs root", cmd: `${K_SETUP}\necho 200 > ${ATTR}/blink_ms\necho 200 | sudo tee ${ATTR}/blink_ms\ncat ${ATTR}/blink_ms`, out: "bash: /sys/bus/platform/devices/eda-blink/blink_ms: Permission denied\n200\n200", note: "The first echo fails because the file is 0644 root. tee runs as root under sudo and writes it. The LED now blinks faster." },
+        { title: "store() checks its input", cmd: `${K_SETUP}\necho fast | sudo tee ${ATTR}/blink_ms\necho 5 | sudo tee ${ATTR}/blink_ms\ncat ${ATTR}/blink_ms`, out: "tee: /sys/bus/platform/devices/eda-blink/blink_ms: Invalid argument\nfast\ntee: /sys/bus/platform/devices/eda-blink/blink_ms: Invalid argument\n5\n500", note: "kstrtoint rejects \"fast\", and 5 ms is outside the 20-5000 range, so store() returned -EINVAL both times. The value didn't change." },
+        { title: "Switch blinking off and on", cmd: `${K_SETUP}\necho 0 | sudo tee ${ATTR}/enabled >/dev/null\ncat ${ATTR}/enabled\necho on | sudo tee ${ATTR}/enabled >/dev/null\ncat ${ATTR}/enabled`, out: "0\n1", note: "kstrtobool accepts 0/1, y/n and on/off. With 0 the timer is stopped and the LED goes out." },
+      ],
+    },
+    {
+      title: "Creating the files: .dev_groups",
+      layer: "kernel",
+      body: [
+        "The attributes are collected in an array, eda_blink_attrs[], ending with NULL. ATTRIBUTE_GROUPS(eda_blink) turns that into eda_blink_groups, and the driver points .driver.dev_groups at it.",
+        "The driver core then creates the files after probe() succeeds and removes them when the device goes away. You'll see older drivers call device_create_file() in probe() instead. It works, but the files appear after the kernel has already announced the device to user space (the uevent), so a udev rule that runs right away may not find them, and every error path in probe() has to remove them again.",
+      ],
+      examples: [
+        { title: "The parts that make the files", cmd: "cd drivers/eda_blink\ngrep -n 'DEVICE_ATTR\\|ATTRIBUTE_GROUPS\\|dev_groups\\|dev_attr_' eda_blink.c", out: "64:static DEVICE_ATTR_RW(blink_ms);    /* mode 0644, calls blink_ms_show / blink_ms_store */\n85:static DEVICE_ATTR_RW(enabled);\n88:    &dev_attr_blink_ms.attr,\n89:    &dev_attr_enabled.attr,\n92:ATTRIBUTE_GROUPS(eda_blink);        /* makes eda_blink_groups for .dev_groups below */\n173:        .dev_groups     = eda_blink_groups,", note: "Two attributes, one array, one group, and one line in the driver struct." },
+        { title: "Unbind the device: the files go with it", cmd: `${K_SETUP}\nsudo dtoverlay -r eda-blink\nls ${ATTR}`, out: "ls: cannot access '/sys/bus/platform/devices/eda-blink': No such file or directory", note: "Removing the overlay removed the device: remove() ran, and the device's whole sysfs folder, attributes included, went with it. Nothing to clean up by hand." },
+      ],
+    },
+    {
+      title: "Kernel timers: blinking without a thread",
+      layer: "kernel",
+      body: [
+        "timer_setup(&blink_timer, eda_blink_tick, 0) tells the kernel which function the timer runs. mod_timer(&blink_timer, jiffies + msecs_to_jiffies(blink_ms)) arms it: run eda_blink_tick once, blink_ms from now. The tick flips the LED and arms the timer again, so it repeats.",
+        "Timer functions run in softirq context, like an interrupt handler: no sleeping, no mutexes, no msleep(). gpiod_set_value() is fine because this GPIO controller doesn't sleep (a GPIO on an I2C expander would need gpiod_set_value_cansleep() and a workqueue instead).",
+        "Before the module goes away the timer must be stopped and finished: timer_delete_sync() (called del_timer_sync() in kernels before 6.2) removes it and waits if it's running on another CPU right now. Forget it, and the kernel later jumps into code that is no longer there.",
+      ],
+      examples: [
+        { title: "Forget to stop the timer", cmd: "cd drivers/eda_blink\nsed -i 's/    blink_stop();                   \\/\\* the timer/    \\/\\* the timer/' eda_blink.c\ncd ~\n" + K_SETUP + "\nsudo rmmod eda_blink\ndmesg -t | tail -1", out: "WARNING: eda_blink was unloaded with timer blink_timer still pending. When it expires the kernel jumps into eda_blink_tick(), which is gone: a crash. Call timer_delete_sync(&blink_timer) in remove() or the exit function.", note: "remove() no longer stops the timer. The simulator catches it; a real kernel would crash at the next tick, sometimes seconds later, which makes it hard to trace." },
+      ],
+    },
+    {
+      title: "ioctl: numbered commands",
+      layer: "syscall",
+      body: [
+        "A program calls ioctl(fd, EDA_BLINK_SET_PERIOD, &ms). The kernel calls the driver's unlocked_ioctl function with that command number and the pointer, as an unsigned long. The driver switches on the number.",
+        "Command numbers aren't just 1, 2, 3. _IOW('b', 1, int) packs four things into 32 bits: the direction (W: the program writes data to the driver), the size of the data (an int, 4 bytes), a \"magic\" type byte ('b') and the command number (1). The magic byte makes accidental collisions with other drivers unlikely, and tools like strace can decode the number. _IOR is for data coming back, _IO for commands with no data.",
+        "The numbers live in a header both sides include, eda_blink_ioctl.h. The pointer is a user-space address, so the driver copies through it with copy_from_user() and copy_to_user(), exactly as in write() and read(). Unknown commands return -ENOTTY.",
+      ],
+      examples: [
+        { title: "The shared header", cmd: "cd drivers/eda_blink\ngrep define eda_blink_ioctl.h", out: "#define EDA_BLINK_IOCTL_H\n#define EDA_BLINK_MAGIC       'b'                              /* this driver's \"type\" byte */\n#define EDA_BLINK_SET_PERIOD  _IOW(EDA_BLINK_MAGIC, 1, int)   /* user -> driver: ms per half blink */\n#define EDA_BLINK_GET_PERIOD  _IOR(EDA_BLINK_MAGIC, 2, int)   /* driver -> user */\n#define EDA_BLINK_STOP        _IO(EDA_BLINK_MAGIC, 3)         /* no data */", note: "The driver and blinkctl.c both #include this file, so they agree on the numbers." },
+        { title: "Build blinkctl and use it", cmd: `${K_SETUP}\ngcc -o blinkctl blinkctl.c\n./blinkctl\n./blinkctl 150\ncat ${ATTR}/blink_ms`, out: "blink period: 500 ms\nblink period: 150 ms\n150", note: "The ioctl and the sysfs file change the same variable. No sudo needed: the misc device was registered with mode 0666." },
+        { title: "The driver says no", cmd: `${K_SETUP}\ngcc -o blinkctl blinkctl.c\n./blinkctl 3\nsudo rmmod eda_blink\n./blinkctl`, out: "EDA_BLINK_SET_PERIOD: Invalid argument\nopen /dev/eda_blink: No such file or directory\n(Hint: /dev/eda_blink appears when the driver's probe() runs: load the driver and its overlay.)", note: "The driver returned -EINVAL for 3 ms, and perror() printed it. After rmmod there's no /dev/eda_blink, so open() fails." },
+      ],
+    },
+    {
+      title: "Which one should a driver use?",
+      layer: "user",
+      body: [
+        "Use sysfs for simple settings and status that scripts and people use: a period, a mode, an enable switch, a firmware version. Most new interfaces in the kernel are sysfs.",
+        "Use ioctl when a program needs commands with structured data, several values changed together atomically, or speed (one system call instead of open/write/close of a text file). Media (V4L2), sound (ALSA) and GPIO character devices all use ioctl.",
+        "Others you'll meet: debugfs for debug-only files (no rules, may change any time), configfs for creating kernel objects from user space, and netlink for networking. And for common device types, don't invent anything: the LED, hwmon, IIO and input subsystems already define the sysfs files and tools, and the next lesson's sensor could plug into hwmon.",
+      ],
+      examples: [
+        { title: "The kernel's own LED class does this already", cmd: "ls /sys/class/leds/led0\n(on a real board)", out: "brightness  device  max_brightness  power  subsystem  trigger  uevent", note: "A real product would use the LED subsystem (leds-gpio and the 'timer' trigger, delay_on/delay_off in sysfs). You wrote eda_blink to learn the pieces they're made of.", check: false },
+      ],
+    },
+  ],
+  tasks: [
+    { text: "Build and load the blink driver and its overlay. Watch the LED blink in the panel.", hint: "cd ~/drivers/eda_blink   then   make   then   sudo insmod eda_blink.ko   then   dtc -@ -I dts -O dtb -o eda-blink.dtbo eda-blink-overlay.dts   then   sudo dtoverlay eda-blink.dtbo", done: (sh) => kernelState(sh.sys).bound.includes("eda-blink") },
+    { text: "Read the blink period from sysfs, then set it to 200 ms.", hint: `cat ${ATTR}/blink_ms   then   echo 200 | sudo tee ${ATTR}/blink_ms`, done: (sh) => ran(sh, /cat\s+\S*blink_ms/) && ran(sh, /echo\s+200\s*\|\s*sudo\s+tee\s+\S*blink_ms/) },
+    { text: "Switch the blinking off with the enabled file, then on again.", hint: `echo 0 | sudo tee ${ATTR}/enabled   then   echo 1 | sudo tee ${ATTR}/enabled`, done: (sh) => ran(sh, /echo\s+(0|n|off)\b.*\btee\b.*enabled/) && ran(sh, /echo\s+(1|y|on)\b.*\btee\b.*enabled/) },
+    { text: "Build blinkctl.c with gcc and use it to set a 1000 ms period with ioctl.", hint: "gcc -o blinkctl blinkctl.c   then   ./blinkctl 1000", done: (sh) => ran(sh, /\.\/blinkctl\s+1000\b/) && ran(sh, /gcc\b.*blinkctl\.c/) },
+    { text: "Clean up: remove the overlay, then unload the driver. The LED must be off and no timer left running.", hint: "sudo dtoverlay -r eda-blink   then   sudo rmmod eda_blink", done: (sh) => did(sh, "rmmod:eda_blink") && !sh.sys.gpio.get(17)?.value },
+  ],
+  mistakes: [
+    "Naming the functions wrong: DEVICE_ATTR_RW(blink_ms) needs blink_ms_show and blink_ms_store exactly.",
+    "store() returning 0 instead of count: echo calls write() again forever.",
+    "Putting several values in one sysfs file, or forgetting the newline at the end.",
+    "Using sprintf(buf, ...) in show(). Use sysfs_emit(), which knows the buffer is one page.",
+    "Writing with sudo echo 200 > file: the redirect runs as you, not root. Use echo 200 | sudo tee file.",
+    "Plain numbers like 1, 2, 3 as ioctl commands. Build them with _IOW/_IOR/_IO and a magic byte, in a header both sides share.",
+    "Dereferencing the ioctl arg directly. It's a user address: copy_from_user / copy_to_user, or get_user / put_user for one value.",
+    "Returning -EINVAL for an unknown ioctl command. The convention is -ENOTTY.",
+    "Not stopping a timer in remove() or exit, or using timer_delete() (no _sync) when the timer function might be running on another CPU.",
+    "Sleeping in a timer function: msleep, mutex_lock, or a GPIO that needs the _cansleep calls.",
+  ],
+  quickRef: [
+    ["Code", "What it's for"],
+    ["static ssize_t x_show(struct device *dev, struct device_attribute *attr, char *buf)", "cat FILE: return sysfs_emit(buf, \"%d\\n\", x);"],
+    ["static ssize_t x_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)", "echo V > FILE: parse buf, return count or -EINVAL"],
+    ["static DEVICE_ATTR_RW(x);", "the attribute x, mode 0644 (_RO 0444, _WO 0200)"],
+    ["static struct attribute *drv_attrs[] = { &dev_attr_x.attr, NULL }; ATTRIBUTE_GROUPS(drv);", "a group, used as .driver.dev_groups = drv_groups"],
+    ["kstrtoint(buf, 10, &v) / kstrtobool(buf, &b)", "text to number / to true-false, 0 on success"],
+    ["#define CMD _IOW('b', 1, int)", "an ioctl that passes an int to the driver (_IOR back, _IO no data)"],
+    [".unlocked_ioctl = drv_ioctl", "long drv_ioctl(struct file *f, unsigned int cmd, unsigned long arg)"],
+    ["copy_from_user(&v, (int __user *)arg, sizeof(v))", "read the program's int"],
+    ["return -ENOTTY;", "unknown command"],
+    ["timer_setup(&t, fn, 0); mod_timer(&t, jiffies + msecs_to_jiffies(ms));", "run fn once, ms from now"],
+    ["timer_delete_sync(&t);", "stop it and wait until it's not running"],
+  ],
+  troubleshoot: [
+    { error: "bash: /sys/.../blink_ms: Permission denied", why: "The attribute is mode 0644 (root writes), and your shell does the > redirect as your user.", fix: "echo 200 | sudo tee /sys/.../blink_ms" },
+    { error: "tee: ...: Invalid argument", why: "store() returned -EINVAL: the text isn't a number, or it's out of range.", fix: "Check what store() accepts (kstrtoint needs digits only; a trailing newline is fine)." },
+    { error: "The sysfs file doesn't exist", why: "The device isn't bound (probe didn't run or failed), or the attribute isn't in the group list, or .dev_groups isn't set.", fix: "ls /sys/bus/platform/drivers/NAME, dmesg for probe errors, check the attrs[] array and .dev_groups." },
+    { error: "error: 'blink_ms_show' undeclared", why: "DEVICE_ATTR_RW(name) looks for name_show and name_store.", fix: "Rename the functions, or use DEVICE_ATTR(name, 0644, my_show, my_store)." },
+    { error: "ioctl: Inappropriate ioctl for device", why: "The driver returned -ENOTTY: the command number doesn't match any case, often because the program and driver were built with different headers.", fix: "Include the same header in both, and rebuild both after changing it." },
+    { error: "ioctl: Bad address", why: "copy_from_user/copy_to_user failed: the program passed a bad pointer (forgot the &?).", fix: "ioctl(fd, CMD, &value), not ioctl(fd, CMD, value), for commands that pass data." },
+    { error: "Kernel crash some time after rmmod", why: "A timer (or work item) was still pending when the module was unloaded.", fix: "timer_delete_sync() in remove() and in every probe() error path after timer_setup/mod_timer." },
+  ],
+  jetson: {
+    notes: [
+      "On the Jetson Orin Nano the same driver works with an LED on a 40-pin header GPIO: change led-gpios in the overlay to the Tegra pin, for example <&gpio TEGRA234_MAIN_GPIO(Q, 6) GPIO_ACTIVE_HIGH>.",
+      "Cross-check your ioctl numbers with strace on the board: strace -e ioctl ./blinkctl 200 shows ioctl(3, _IOC(_IOC_WRITE, 0x62, 0x1, 0x4), [200]) = 0, which is exactly _IOW('b', 1, int) (0x62 is 'b').",
+    ],
+    cmds: "make -C /lib/modules/$(uname -r)/build M=$(pwd) modules\nsudo insmod eda_blink.ko\necho 200 | sudo tee /sys/bus/platform/devices/eda-blink/blink_ms\ngcc -o blinkctl blinkctl.c && strace -e ioctl ./blinkctl 150",
+  },
+  interview: [
+    { q: "sysfs or ioctl: how do you choose?", a: "sysfs for simple, human- and script-friendly settings and status, one text value per file, discoverable with ls. ioctl for programs that need commands, binary or structured data, several values at once atomically, or low overhead. New kernel interfaces lean towards sysfs (or a standard subsystem); ioctl is still the norm in media, sound and GPIO character devices." },
+    { q: "What are the rules for a sysfs attribute?", a: "One value per file, as text, ending in a newline. show() writes with sysfs_emit() into a one-page buffer and returns the length. store() parses with kstrto*(), validates, returns count on success or a negative errno. Create attributes through .dev_groups so they exist before the uevent and are removed automatically." },
+    { q: "How is an ioctl command number made, and why?", a: "With _IO/_IOR/_IOW/_IOWR(type, nr, datatype): 2 bits direction, 14 bits size, 8 bits type (a magic byte per driver), 8 bits number. Encoding the size and direction lets the kernel and tools like strace check and decode calls, and the magic byte makes collisions between drivers unlikely. The definitions go in a header shared with user space." },
+    { q: "How does the driver get the data an ioctl passes?", a: "arg is a user-space address cast to unsigned long. The driver copies with copy_from_user()/copy_to_user() (or get_user()/put_user() for one value), checks the return value and returns -EFAULT on failure. It never dereferences it directly." },
+    { q: "What context does a kernel timer run in, and what follows from that?", a: "Softirq context, after the timer interrupt: atomic, no process. So it can't sleep: no msleep, mutex_lock, GFP_KERNEL allocations or sleeping GPIO/I2C calls. For work that sleeps, have the timer schedule a work item, or use a delayed_work instead of a timer." },
+    { q: "del_timer vs del_timer_sync (timer_delete vs timer_delete_sync)?", a: "The plain version deactivates a pending timer but returns immediately, even if the function is running on another CPU right now. The _sync version also waits for a running function to finish, so it's the one to use before freeing data the timer uses or unloading the module. It must not be called from the timer function itself or while holding a lock that function takes." },
   ],
 });

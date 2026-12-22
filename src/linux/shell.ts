@@ -716,7 +716,7 @@ export class Shell {
         io.err(`bash: ${path}: cannot execute binary file: Exec format error\n(This program was built for ${elf.arch === "aarch64" ? "ARM (aarch64)" : "x86-64"}, but this computer is ${s.arch === "aarch64" ? "ARM (aarch64)" : "x86-64"}.)\n`);
         return 126;
       }
-      return runProgram(elf, s, io);
+      return runProgram(elf, s, io, args);
     }
     if (n.content.startsWith("\u007fELF")) {
       // A compiled program. The only one here is the segfault demo.
@@ -1035,7 +1035,7 @@ const COMMANDS: Record<string, Cmd> = {
     let st = 0;
     for (const p of rest) {
       const e = sh.writeFile(p, stdin, f.has("a"));
-      if (e) { io.err(`tee: ${p}: ${e}\n`); st = 1; }
+      if (e) { io.err(`tee: ${p}: ${e.replace(/^write error: /, "")}\n`); st = 1; }
     }
     io.out(stdin);
     return st;

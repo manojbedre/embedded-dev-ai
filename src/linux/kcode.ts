@@ -45,7 +45,8 @@ export type Expr =
 export type Stmt =
   | { s: "block"; b: Stmt[] } | { s: "if"; c: Expr; t: Stmt; f?: Stmt } | { s: "for"; i?: Stmt; c?: Expr; st?: Expr; b: Stmt }
   | { s: "while"; c: Expr; b: Stmt } | { s: "ret"; x?: Expr } | { s: "expr"; x: Expr } | { s: "decl"; vars: { n: string; arr?: Expr; init?: Expr; char: boolean }[] }
-  | { s: "break" } | { s: "continue" } | { s: "nop" };
+  | { s: "break" } | { s: "continue" } | { s: "nop" }
+  | { s: "switch"; x: Expr; cases: { v?: Expr; b: Stmt[] }[] };
 
 const TYPE_WORDS = new Set(["int", "char", "unsigned", "signed", "long", "short", "size_t", "ssize_t", "u8", "u16", "u32", "u64", "s8", "s16", "s32", "s64", "bool", "const", "static", "volatile", "struct", "loff_t", "void", "enum", "uint8_t", "uint16_t", "uint32_t", "int32_t", "__user", "__iomem", "unsigned"]);
 
@@ -92,6 +93,18 @@ export class Parser {
       return { s: "for", i, c, st, b: this.stmt() };
     }
     if (t.t === "while") { this.next(); this.eat("("); const c = this.expr(); this.eat(")"); return { s: "while", c, b: this.stmt() }; }
+    if (t.t === "switch") {
+      this.next(); this.eat("("); const x = this.expr(); this.eat(")"); this.eat("{");
+      const cases: { v?: Expr; b: Stmt[] }[] = [];
+      while (!this.is("}")) {
+        if (this.is("case")) { this.next(); const v = this.ternary(); this.eat(":"); cases.push({ v, b: [] }); continue; }
+        if (this.is("default")) { this.next(); this.eat(":"); cases.push({ b: [] }); continue; }
+        if (!cases.length) throw new Error("code before the first case");
+        cases[cases.length - 1].b.push(this.stmt());
+      }
+      this.eat("}");
+      return { s: "switch", x, cases };
+    }
     if (t.t === "return") { this.next(); const x = this.is(";") ? undefined : this.expr(); this.eat(";"); return { s: "ret", x }; }
     if (t.t === "break") { this.next(); this.eat(";"); return { s: "break" }; }
     if (t.t === "continue") { this.next(); this.eat(";"); return { s: "continue" }; }
@@ -229,6 +242,10 @@ export interface ModSource {
   ofTables: Map<string, string[]>;
   macros: Map<string, string>;
   calls: string[];
+  /** DEVICE_ATTR_RW(x) and friends: sysfs attribute -> its show/store functions and mode. */
+  attrs: Map<string, { show?: string; store?: string; mode: number }>;
+  /** ATTRIBUTE_GROUPS(x): x_groups -> the attribute names in x_attrs[]. */
+  groups: Map<string, string[]>;
 }
 
 function matchBrace(src: string, open: number, o = "{", c = "}") {
@@ -289,7 +306,20 @@ export function readModule(raw: string): ModSource {
     } catch { /* not a plain variable */ }
   }
   const calls = [...body.matchAll(/\b([A-Za-z_]\w*)\s*\(/g)].map((m) => m[1]);
-  return { fns, globals, structs, ofTables, macros, calls };
+  const attrs = new Map<string, { show?: string; store?: string; mode: number }>();
+  for (const m of outside.matchAll(/\bDEVICE_ATTR_(RW|RO|WO)\s*\(\s*(\w+)\s*\)/g)) {
+    const [, kind, n] = m;
+    attrs.set(n, { show: kind !== "WO" ? `${n}_show` : undefined, store: kind !== "RO" ? `${n}_store` : undefined, mode: kind === "RW" ? 0o644 : kind === "RO" ? 0o444 : 0o200 });
+  }
+  for (const m of outside.matchAll(/\bDEVICE_ATTR\s*\(\s*(\w+)\s*,\s*([^,]+),\s*(\w+)\s*,\s*(\w+)\s*\)/g)) {
+    const mode = /^0[0-7]+$/.test(m[2].trim()) ? parseInt(m[2].trim(), 8) : 0o644;
+    attrs.set(m[1], { show: m[3] === "NULL" ? undefined : m[3], store: m[4] === "NULL" ? undefined : m[4], mode });
+  }
+  const lists = new Map<string, string[]>();
+  for (const m of outside.matchAll(/struct\s+attribute\s*\*\s*(\w+)\s*\[\s*\]\s*=\s*\{([^}]*)\}/g)) lists.set(m[1], [...m[2].matchAll(/&\s*dev_attr_(\w+)\.attr/g)].map((x) => x[1]));
+  const groups = new Map<string, string[]>();
+  for (const m of outside.matchAll(/\bATTRIBUTE_GROUPS\s*\(\s*(\w+)\s*\)/g)) groups.set(`${m[1]}_groups`, lists.get(`${m[1]}_attrs`) ?? []);
+  return { fns, globals, structs, ofTables, macros, calls, attrs, groups };
 }
 
 export function expandMacros(text: string, macros: Map<string, string>) {
@@ -379,6 +409,17 @@ export class Runtime {
           const init = v.init ? (v.init.e === "init" ? 0 : this.eval(v.init)) : arr !== undefined && v.char ? "" : 0;
           top.set(v.n, { v: init, arr, char: v.char });
         }
+        return;
+      }
+      case "switch": {
+        const v = num(this.eval(s.x));
+        let at = s.cases.findIndex((c) => c.v && num(this.eval(c.v)) === v);
+        if (at < 0) at = s.cases.findIndex((c) => !c.v);
+        if (at < 0) return;
+        this.scopes.push(new Map());
+        try { for (const c of s.cases.slice(at)) for (const st of c.b) this.exec(st); } // falls through, like C
+        catch (e) { if (!(e instanceof Break)) throw e; }
+        finally { this.scopes.pop(); }
         return;
       }
       case "while": {
@@ -512,3 +553,14 @@ export function num(v: Val): number {
   return v ? 1 : 0;
 }
 export function truthy(v: Val) { return typeof v === "object" ? v !== null : typeof v === "string" ? true : v !== 0; }
+
+/** An ioctl command number, the way <linux/ioctl.h> builds it: direction, size, type ('magic') and number. */
+export function ioc(dir: 0 | 1 | 2 | 3, type: number, nr: number, size: number) {
+  return ((dir << 30) | ((size & 0x3fff) << 16) | ((type & 0xff) << 8) | (nr & 0xff)) >>> 0;
+}
+/** sizeof() for the type names an ioctl definition uses. */
+export function sizeOfType(t: string) {
+  const w = t.replace(/\b(const|unsigned|signed|volatile)\b/g, "").trim();
+  if (/\*/.test(w)) return 8;
+  return /^(char|u8|s8|bool|__u8|uint8_t|int8_t)$/.test(w) ? 1 : /^(short|u16|s16|__u16|uint16_t|int16_t)$/.test(w) ? 2 : /^(long|u64|s64|__u64|uint64_t|int64_t|size_t|long long)$/.test(w) ? 8 : 4;
+}

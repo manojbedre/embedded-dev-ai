@@ -8,6 +8,7 @@ import type { FileNode, LinuxSystem } from "./system";
 import type { IO, Shell } from "./shell";
 import { parse } from "./script";
 import { describeKo, isKo, kbuild } from "./kmod";
+import { ioc, sizeOfType } from "./kcode";
 
 type Cmd = (args: string[], stdin: string, io: IO, sh: Shell) => Promise<number> | number;
 
@@ -21,7 +22,20 @@ export interface Elf {
   gpio?: { line: number; blinks: number };
   /** For socket programs: what they do on the network. */
   net?: NetModel;
+  /** For programs that talk to a driver with ioctl(). */
+  ioctl?: IoctlModel;
 }
+
+/** What the compiler learned about a program that opens a device and calls ioctl() on it. */
+export interface IoctlModel {
+  dev: string;
+  /** perror() label for a failed open(). */
+  openErr: string;
+  steps: IoctlStep[];
+}
+type IoctlStep =
+  | { k: "ioctl"; cmd: number; name: string; v: string; init: "arg" | "lit" | "none"; lit: number; needArgs: boolean; perror?: string }
+  | { k: "printf"; fmt: string; args: string[]; needArgs: boolean };
 
 /** What the compiler learned about a socket program. */
 export interface NetModel {
@@ -72,7 +86,7 @@ export function describeElf(content: string): string {
   return `ELF 64-bit LSB ${e.static ? "executable" : "pie executable"}, ${arm ? "ARM aarch64" : "x86-64"}, version 1 (SYSV), ${link}, for GNU/Linux ${arm ? "3.7.0" : "3.2.0"}, not stripped`;
 }
 
-const STD_HEADERS = new Set(["stdio.h", "stdlib.h", "string.h", "unistd.h", "stdint.h", "stdbool.h", "errno.h", "fcntl.h", "signal.h", "time.h", "math.h", "sys/ioctl.h", "sys/types.h", "sys/stat.h", "linux/gpio.h", "sys/socket.h", "netinet/in.h", "arpa/inet.h", "netdb.h"]);
+const STD_HEADERS = new Set(["stdio.h", "stdlib.h", "string.h", "unistd.h", "stdint.h", "stdbool.h", "errno.h", "fcntl.h", "signal.h", "time.h", "math.h", "sys/ioctl.h", "sys/types.h", "sys/stat.h", "linux/gpio.h", "sys/socket.h", "netinet/in.h", "arpa/inet.h", "netdb.h", "linux/ioctl.h"]);
 
 function unescapeC(s: string) {
   return s.replace(/\\(n|t|\\|"|0)/g, (_m, c) => (c === "n" ? "\n" : c === "t" ? "\t" : c === "0" ? "" : c)).replace(/%%/g, "%");
@@ -104,7 +118,7 @@ export function compileC(name: string, src: string, arch: Elf["arch"], opts: { l
       if (d === "else") { const top = stack[stack.length - 1]; if (!top) return { ok: false, msg: `${name}:${i + 1}:2: error: #else without #if\n` }; top.on = !top.taken; top.taken = true; continue; }
       if (d === "endif") { if (!stack.pop()) return { ok: false, msg: `${name}:${i + 1}:2: error: #endif without #if\n` }; continue; }
       if (!active()) continue;
-      if (d === "define") { const dm = /^(\w+)\s*(.*)$/.exec(rest); if (dm) defs.set(dm[1], dm[2].trim() || "1"); continue; }
+      if (d === "define") { const dm = /^(\w+)\s*(.*)$/.exec(rest.replace(/\/\*.*?\*\/|\/\/.*$/g, "").trim()); if (dm) defs.set(dm[1], dm[2].trim() || "1"); continue; }
       if (d === "include") {
         const hm = /^[<"]([^>"]+)[>"]/.exec(rest);
         const h = hm?.[1] ?? rest;
@@ -156,12 +170,79 @@ export function compileC(name: string, src: string, arch: Elf["arch"], opts: { l
     const lineArg = /gpiod_chip_get_line\s*\(\s*\w+\s*,\s*(\w+)\s*\)/.exec(all)?.[1] ?? "17";
     elf.gpio = { line: /^\d+$/.test(lineArg) ? Number(lineArg) : num(lineArg, 17), blinks: Math.min(blinks, 20) };
   }
+  if (/\bioctl\s*\(/.test(all)) {
+    const m = ioctlModel(code.map((c) => c.text).join("\n"), defs);
+    if (typeof m === "string") return { ok: false, msg: `${name}: In function 'main':\n${name}: ${m}\n` };
+    elf.ioctl = m;
+  }
   if (/\bsocket\s*\(/.test(all)) {
     const m = netModel(code.map((c) => c.text).join("\n"), defs);
     if (typeof m === "string") return { ok: false, msg: `${name}: ${m}\n` };
     elf.net = m;
   }
   return { ok: true, msg: "", elf };
+}
+
+/** Reads an ioctl program: which device it opens, which commands it sends with which int, and what it prints. */
+function ioctlModel(src: string, defs: Map<string, string>): IoctlModel | string {
+  const text = src.replace(/\/\/.*$/gm, "").replace(/\/\*[\s\S]*?\*\//g, "");
+  const expand = (t: string) => { let o = t; for (let k = 0; k < 6; k++) { const n = o.replace(/\b[A-Za-z_]\w*\b/g, (w) => defs.get(w) ?? w); if (n === o) break; o = n; } return o.trim(); };
+  const value = (t: string): number | null => {
+    const e = expand(t);
+    const ch = /^'(\\?.)'$/.exec(e); if (ch) return ch[1].charCodeAt(ch[1].length - 1);
+    if (/^0x[0-9a-f]+$/i.test(e)) return parseInt(e, 16);
+    if (/^\d+$/.test(e)) return Number(e);
+    const m = /^_IO(R|W|WR)?\s*\(\s*([^,]+?)\s*,\s*([^,]+?)\s*(?:,\s*([^)]+?)\s*)?\)$/.exec(e);
+    if (!m) return null;
+    const type = value(m[2]), nr = value(m[3]);
+    if (type === null || nr === null) return null;
+    const dir = !m[1] ? 0 : m[1] === "W" ? 1 : m[1] === "R" ? 2 : 3;
+    return ioc(dir, type, nr, dir ? sizeOfType(m[4] ?? "int") : 0);
+  };
+  const dev = /\bopen\s*\(\s*"([^"]+)"/.exec(text)?.[1];
+  if (!dev) return "error: open() the device first (for example open(\"/dev/eda_blink\", O_RDWR)), then pass its fd to ioctl()";
+  const openErr = /perror\s*\(\s*"([^"]*open[^"]*)"/.exec(text)?.[1] ?? "open";
+  // the if (argc > 1) { ... } block: calls in it only happen when the program gets an argument
+  const argBlocks: [number, number][] = [];
+  for (const m of text.matchAll(/if\s*\(\s*argc\s*(?:>\s*1|>=\s*2|==\s*2)\s*\)\s*\{/g)) {
+    let d = 0; const open = m.index! + m[0].length - 1;
+    for (let k = open; k < text.length; k++) { if (text[k] === "{") d++; else if (text[k] === "}") { d--; if (!d) { argBlocks.push([open, k]); break; } } }
+  }
+  const inArgs = (i: number) => argBlocks.some(([a, b]) => i > a && i < b);
+  const steps: IoctlStep[] = [];
+  const RE = /\bioctl\s*\(\s*\w+\s*,\s*(\w+)\s*(?:,\s*&?\s*(\w+)\s*)?\)|\bprintf\s*\(\s*"((?:[^"\\]|\\.)*)"\s*((?:,\s*\w+\s*)*)\)/g;
+  for (const m of text.matchAll(RE)) {
+    if (m[1]) {
+      const cmd = value(m[1]);
+      if (cmd === null) return `error: '${m[1]}' undeclared (first use in this function)\n(Hint: the command numbers come from the driver's header. #include "eda_blink_ioctl.h", or #define them with _IOW()/_IOR().)`;
+      const v = m[2] ?? "";
+      const init = v && new RegExp(`\\b${v}\\s*=\\s*(?:atoi|strtol|strtoul)\\s*\\(\\s*argv\\s*\\[\\s*1`).test(text) ? "arg" : v && new RegExp(`\\b${v}\\s*=\\s*(\\d+)`).test(text) ? "lit" : "none";
+      const lit = init === "lit" ? Number(new RegExp(`\\b${v}\\s*=\\s*(\\d+)`).exec(text)![1]) : 0;
+      const after = text.slice(m.index! + m[0].length, m.index! + m[0].length + 160);
+      const perror = /^\s*<\s*0\s*\)\s*\{?\s*perror\s*\(\s*"([^"]*)"/.exec(after)?.[1];
+      steps.push({ k: "ioctl", cmd, name: m[1], v, init, lit, needArgs: inArgs(m.index!), perror });
+    } else {
+      if (/perror|fprintf/.test(text.slice(Math.max(0, m.index! - 8), m.index!))) continue;
+      steps.push({ k: "printf", fmt: unescapeC(m[3]), args: (m[4] ?? "").split(",").map((x) => x.trim()).filter(Boolean), needArgs: inArgs(m.index!) });
+    }
+  }
+  return { dev, openErr, steps };
+}
+
+async function runIoctl(e: IoctlModel, sys: LinuxSystem, io: IO, args: string[]): Promise<number> {
+  const n = sys.find(e.dev);
+  if (!n) { io.err(`${e.openErr}: No such file or directory\n(Hint: ${e.dev} appears when the driver's probe() runs: load the driver and its overlay.)\n`); return 1; }
+  if (!sys.can(n, "w") || !sys.can(n, "r")) { io.err(`${e.openErr}: Permission denied\n`); return 1; }
+  const vars = new Map<string, number>();
+  for (const st of e.steps) {
+    if (st.needArgs && !args.length) continue;
+    if (st.k === "printf") { io.out(st.fmt.replace(/%(\d*)(l?)([dux])/g, (_m, w: string, _l, c: string) => { const v = vars.get(st.args.shift() ?? "") ?? 0; const t = c === "x" ? (v >>> 0).toString(16) : String(c === "u" ? v >>> 0 : v); return t.padStart(Number(w) || 0); })); continue; }
+    if (!vars.has(st.v)) vars.set(st.v, st.init === "arg" ? (parseInt(args[0], 10) || 0) : st.init === "lit" ? st.lit : 0);
+    const r = n.ioctl ? n.ioctl(st.cmd, vars.get(st.v) ?? 0) : { ret: -25, val: 0, err: "Inappropriate ioctl for device" };
+    if (st.v) vars.set(st.v, r.val);
+    if (r.ret < 0) { if (st.perror !== undefined) { io.err(`${st.perror}: ${r.err ?? "Invalid argument"}\n`); return 1; } }
+  }
+  return 0;
 }
 
 /** Reads a socket program closely enough to act it out on the simulated network. */
@@ -216,7 +297,8 @@ const wait = async (ms: number, io: IO) => {
 };
 
 /** Run a compiled program on `sys` (the CPU check was done by the caller). */
-export async function runProgram(e: Elf, sys: LinuxSystem, io: IO): Promise<number> {
+export async function runProgram(e: Elf, sys: LinuxSystem, io: IO, args: string[] = []): Promise<number> {
+  if (e.ioctl) return runIoctl(e.ioctl, sys, io, args);
   if (e.net) return runNet(e.net, sys, io);
   if (!e.gpio) { io.out(e.out.join("")); return 0; }
   if (!sys.find("/dev/gpiochip0")) { io.err("gpiod_chip_open: No such file or directory\n(This computer has no GPIO chip. The program has to run on the board.)\n"); return 1; }
@@ -264,7 +346,10 @@ function gccCmd(cross: boolean): Cmd {
       const n = s.find(s.resolve(f));
       if (!n || n.kind !== "file") { io.err(`${me}: error: ${f}: No such file or directory\n${me}: fatal error: no input files\ncompilation terminated.\n`); return 1; }
       if (!f.endsWith(".c")) { io.err(`${me}: error: ${f}: file format not recognized (give it a .c source file)\n`); return 1; }
-      const r = compileC(f.split("/").pop()!, n.content, arch, { libs, static: stat, hasGpiodHeader: cross || s.machine === "board", linker: cross ? "aarch64-linux-gnu-ld" : "/usr/bin/ld" });
+      // #include "x.h" from the same folder is pasted in, as the preprocessor does.
+      const dir = s.resolve(f).replace(/\/[^/]*$/, "");
+      const src = n.content.replace(/^[ \t]*#[ \t]*include[ \t]*"([^"]+)".*$/gm, (line, h: string) => { const hn = s.find(`${dir}/${h}`); return hn && hn.kind === "file" ? hn.content.replace(/\n$/, "") : line; });
+      const r = compileC(f.split("/").pop()!, src, arch, { libs, static: stat, hasGpiodHeader: cross || s.machine === "board", linker: cross ? "aarch64-linux-gnu-ld" : "/usr/bin/ld" });
       if (!r.ok) { io.err(r.msg); return 1; }
       elf = r.elf;
     }
