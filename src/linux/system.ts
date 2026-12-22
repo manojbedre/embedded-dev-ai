@@ -15,6 +15,8 @@ export interface FileNode {
   content: string;
   children: Map<string, FileNode>;
   mtime: Date;
+  /** Size shown by ls -l and du when it differs from the stored text (big images and binaries). */
+  size?: number;
   /** For files under /sys and /proc: produce the content when read. */
   read?: () => string;
   /** A device whose read() can sleep: out() gets each chunk; resolves with an error message or null at the end. */
@@ -118,6 +120,10 @@ export class LinuxSystem {
   cwd = "/home/learner";
   user = "learner";
   hostname = "embedded-lab";
+  /** A fixed prompt, such as "# " on a BusyBox console. */
+  ps1?: string;
+  /** This machine is a Buildroot image running in QEMU. */
+  qemu?: boolean;
   env: Record<string, string> = {
     HOME: "/home/learner", USER: "learner", SHELL: "/bin/bash", PATH: "/usr/local/bin:/usr/bin:/bin", LANG: "C.UTF-8",
   };

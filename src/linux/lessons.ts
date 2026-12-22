@@ -4,6 +4,7 @@
 import type { Shell } from "./shell";
 import { committed, repoAt } from "./git";
 import { DRIVER_LESSONS } from "./driverLessons";
+import { IMAGE_LESSONS } from "./imageLessons";
 
 export interface LinuxTask {
   /** What to do, in plain words. */
@@ -52,7 +53,7 @@ export interface LinuxConcept {
 export interface LinuxLesson {
   slug: string;
   /** Which part of the Linux track this lesson belongs to. */
-  track?: "Basic Linux" | "Shell scripting" | "How Linux works" | "Programming the board" | "Networking" | "Professional workflow" | "Kernel and drivers";
+  track?: "Basic Linux" | "Shell scripting" | "How Linux works" | "Programming the board" | "Networking" | "Professional workflow" | "Kernel and drivers" | "Building Linux images";
   /** "pc": the terminal is the developer PC, which reaches the board over the network. */
   machine?: "pc";
   /** Show a second terminal, logged in to the board, under the PC's (networking lessons). */
@@ -67,6 +68,10 @@ export interface LinuxLesson {
   mistakes: string[];
   /** Show the LED and button panel next to the terminal. */
   hardware?: boolean;
+  /** Put a Buildroot tree and a BR2_EXTERNAL tree in the PC's home folder, and show the menuconfig panel. */
+  buildroot?: boolean;
+  /** Put a Yocto (Poky) tree in the PC's home folder. */
+  yocto?: boolean;
   /** Show the TMP102 temperature slider in the board panel. */
   sensor?: boolean;
   /** Show the Linux layer diagram at the top of the theory. */
@@ -2854,6 +2859,7 @@ export const LINUX_LESSONS: LinuxLesson[] = [
     ],
   },
   ...DRIVER_LESSONS,
+  ...IMAGE_LESSONS,
 ];
 
 export const linuxLessonBySlug = (slug: string) => LINUX_LESSONS.find((l) => l.slug === slug);

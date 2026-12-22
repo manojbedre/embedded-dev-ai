@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { Shell } from "./shell";
 import { LinuxSystem } from "./system";
+import { initBuildroot } from "./buildroot";
+import { initYocto } from "./yocto";
 import { LINUX_LESSONS } from "./lessons";
 
 const io = { out: () => {}, err: () => {}, cancelled: () => false };
@@ -54,6 +56,8 @@ describe("linux lessons", () => {
   for (const lesson of LINUX_LESSONS) {
     it(`${lesson.slug}: every task can be completed`, async () => {
       const sh = new Shell(lesson.machine === "pc" ? new LinuxSystem("pc") : undefined);
+      if (lesson.buildroot) initBuildroot(sh.sys);
+      if (lesson.yocto) initYocto(sh.sys);
       let code = "";
       sh.editor = async () => code;
       expect(lesson.tasks.every((t) => !t.done(sh))).toBe(true);

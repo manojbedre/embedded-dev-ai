@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { Shell } from "./shell";
 import { LinuxSystem } from "./system";
+import { initBuildroot } from "./buildroot";
+import { initYocto } from "./yocto";
 import { LINUX_LESSONS } from "./lessons";
 
 /** Every worked example prints exactly what the lesson says it prints. */
@@ -10,6 +12,8 @@ describe("worked examples", () => {
       if (ex.check === false) return;
       it(`${lesson.slug} ${i + 1}.${k + 1}: ${ex.title}`, async () => {
         const pc = new Shell(lesson.machine === "pc" ? new LinuxSystem("pc") : undefined);
+        if (lesson.buildroot) initBuildroot(pc.sys);
+        if (lesson.yocto) initYocto(pc.sys);
         const sh = ex.on === "board" ? pc.board : pc;
         let out = "";
         const io = { out: (t: string) => { out += t; }, err: (t: string) => { out += t; }, cancelled: () => false };

@@ -8,6 +8,7 @@ import type { FileNode, LinuxSystem } from "./system";
 import type { IO, Shell } from "./shell";
 import { parse } from "./script";
 import { describeKo, isKo, kbuild } from "./kmod";
+import { brMake } from "./buildroot";
 import { ioc, sizeOfType } from "./kcode";
 
 type Cmd = (args: string[], stdin: string, io: IO, sh: Shell) => Promise<number> | number;
@@ -447,6 +448,8 @@ const make: Cmd = async (args, _i, io, sh) => {
   const s = sh.sys;
   const kb = await kbuild(args, io, sh);
   if (kb !== null) return kb;
+  const brm = await brMake(args, io, sh);
+  if (brm !== null) return brm;
   const vars = new Map<string, string>();
   const cli = new Map<string, string>();
   const goals: string[] = [];

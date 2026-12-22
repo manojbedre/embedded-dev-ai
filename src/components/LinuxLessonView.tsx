@@ -1,5 +1,8 @@
 "use client";
 import Link from "next/link";
+import { BuildrootPanel } from "./BuildrootPanel";
+import { initBuildroot } from "@/linux/buildroot";
+import { initYocto } from "@/linux/yocto";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Shell } from "@/linux/shell";
 import { LinuxSystem } from "@/linux/system";
@@ -101,7 +104,12 @@ function HintSteps({ hint, type }: { hint: string; type: (cmd: string) => void }
 export function LinuxLessonView({ slug }: { slug: string }) {
   const lesson = linuxLessonBySlug(slug)!;
   const idx = LINUX_LESSONS.indexOf(lesson);
-  const shell = useMemo(() => new Shell(lesson.machine === "pc" ? new LinuxSystem("pc") : undefined), [lesson.machine]);
+  const shell = useMemo(() => {
+    const sh = new Shell(lesson.machine === "pc" ? new LinuxSystem("pc") : undefined);
+    if (lesson.buildroot) initBuildroot(sh.sys);
+    if (lesson.yocto) initYocto(sh.sys);
+    return sh;
+  }, [lesson.machine, lesson.buildroot, lesson.yocto]);
   const [view, setView] = useState<"learn" | "practice">("learn");
   const [tick, setTick] = useState(0);
   const [shown, setShown] = useState<Set<number>>(new Set());
@@ -303,6 +311,7 @@ export function LinuxLessonView({ slug }: { slug: string }) {
                 <p className="small"><b>Well done.</b> Next: <Link href={`/linux/${LINUX_LESSONS[idx + 1].slug}/`}>{LINUX_LESSONS[idx + 1].title}</Link></p>
               )}
             </div>
+            {lesson.buildroot && <BuildrootPanel shell={shell} />}
             {lesson.hardware && <GpioPanel shell={lesson.machine === "pc" ? shell.board : shell} tick={tick} remote={lesson.machine === "pc"} sensor={lesson.sensor} />}
             <div className="small muted lx-keys">
               <b>Keys:</b> ↑ ↓ earlier commands · Tab finishes names · Ctrl+C stops a running command · Ctrl+L clears the screen

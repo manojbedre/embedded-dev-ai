@@ -4,6 +4,7 @@
 import { LinuxSystem, modeString, type FileNode, type Proc } from "./system";
 import { decodeElf, describeElf, DEV_COMMANDS, runProgram } from "./devtools";
 import { KMOD_COMMANDS, KMOD_HELP } from "./kmod";
+import { BR_COMMANDS } from "./buildroot";
 import { describeDtb, isDtb } from "./dt";
 import { NET_COMMANDS, NET_HELP } from "./netcmds";
 import { GIT_COMMANDS } from "./git";
@@ -272,8 +273,11 @@ export class Shell {
 
   constructor(sys = new LinuxSystem()) {
     this.sys = sys;
-    this.commands = { ...COMMANDS, ...DEV_COMMANDS, ...NET_COMMANDS, ...GIT_COMMANDS, ...KMOD_COMMANDS };
+    this.commands = { ...COMMANDS, ...DEV_COMMANDS, ...NET_COMMANDS, ...GIT_COMMANDS, ...KMOD_COMMANDS, ...BR_COMMANDS };
   }
+
+  /** On a small image (Buildroot in QEMU) only these commands exist: BusyBox applets and what was installed. */
+  allowed: Set<string> | null = null;
 
   private boardShell: Shell | null = null;
   /** The board this PC can reach over the network (scp, ssh). Made the first time it is needed. */
@@ -299,6 +303,7 @@ export class Shell {
   prompt(): string {
     if (this.session) return this.session.prompt();
     const s = this.sys;
+    if (s.ps1) return s.ps1;
     const home = s.env.HOME;
     const where = s.cwd === home ? "~" : s.cwd.startsWith(home + "/") ? "~" + s.cwd.slice(home.length) : s.cwd;
     return `${s.user}@${s.hostname}:${where}${s.isRoot() ? "#" : "$"} `;
@@ -311,9 +316,14 @@ export class Shell {
       let st: number;
       let seen = "";
       const tee: IO = { ...io, out: (x) => { if (seen.length < 4000) seen += x; io.out(x); } };
-      if (t === "exit" || t === "logout") { io.out(`logout\nConnection to ${this.session.sys.hostname} closed.\n`); this.session = null; st = 0; }
+      const guest = this.session.sys.qemu;
+      if (guest && /^(poweroff|halt|reboot|exit|logout)(\s|$)/.test(t)) {
+        io.out(t.startsWith("exit") || t.startsWith("logout") ? "(On this console, exit would only log you out and show the login prompt again. Shutting down instead.)\n" : "");
+        io.out("Stopping network: OK\nStopping klogd: OK\nStopping syslogd: OK\numount: devtmpfs busy - remounted read-only\nThe system is going down NOW!\nSent SIGTERM to all processes\nSent SIGKILL to all processes\nRequesting system poweroff\n[   42.118734] reboot: Power down\n(QEMU stopped. You're back on the PC.)\n");
+        this.session = null; st = 0; this.events.add("br-poweroff");
+      } else if (t === "exit" || t === "logout") { io.out(`logout\nConnection to ${this.session.sys.hostname} closed.\n`); this.session = null; st = 0; }
       else st = await this.session.run(line, tee);
-      if (t) this.log.push({ line: `[board] ${t}`, status: st, out: seen });
+      if (t) this.log.push({ line: `[${guest ? "qemu" : "board"}] ${t}`, status: st, out: seen });
       return st;
     }
     const flat = flattenCommand(line);
@@ -685,7 +695,15 @@ export class Shell {
     if (name.includes("/")) return this.runScript(name, args, io);
     const fn = this.functions.get(name);
     if (fn) return this.withArgs(name, args, () => this.execNodes(fn, io));
-    const c = this.commands[name];
+    if (this.allowed && !this.allowed.has(name)) { io.err(`-sh: ${name}: not found\n(This small Linux only has BusyBox and the packages you selected in menuconfig.)\n`); return 127; }
+    let c = this.commands[name];
+    if (!c && this.allowed) {
+      // A program installed in the image (like your own package): run it from PATH.
+      for (const dir of (s.env.PATH ?? "").split(":")) {
+        const f = s.find(`${dir}/${name}`);
+        if (f && f.kind === "file") { const p = `${dir}/${name}`; c = () => this.runScript(p, args, io); break; }
+      }
+    }
     if (!c) {
       // "pin = 17" is a variable with spaces, not a typo for ping: say that instead.
       if (args[0] === "=" || args[0]?.startsWith("=")) { io.err(`${name}: command not found\n(To set a variable, write ${name}=${args.join("").replace(/^=/, "")} with no spaces around =.)\n`); return 127; }
@@ -711,6 +729,8 @@ export class Shell {
     if (n.kind === "dir") { io.err(`bash: ${path}: Is a directory\n`); return 126; }
     if (!s.can(n, "x")) { io.err(`bash: ${path}: Permission denied\n(Hint: a script needs the execute permission. Try: chmod +x ${path})\n`); return 126; }
     const elf = decodeElf(n.content);
+    if (n.content.includes("# BR2-START-QEMU")) return this.commands.__br_start_qemu([path], "", io, this);
+    if (n.content.includes("# BR2-UTILS-CONFIG")) return this.commands.__br_config([path, ...args], "", io, this);
     if (elf) {
       if (elf.arch !== s.arch) {
         io.err(`bash: ${path}: cannot execute binary file: Exec format error\n(This program was built for ${elf.arch === "aarch64" ? "ARM (aarch64)" : "x86-64"}, but this computer is ${s.arch === "aarch64" ? "ARM (aarch64)" : "x86-64"}.)\n`);
@@ -718,6 +738,7 @@ export class Shell {
       }
       return runProgram(elf, s, io, args);
     }
+    if (/^\u007fELF (?!.*segv)/.test(n.content) && s.qemu) { io.out(`(${n.name} is installed in your image. The practice lab doesn't run this program, but it's really there: see ls -l ${path}.)\n`); return 0; }
     if (n.content.startsWith("\u007fELF")) {
       // A compiled program. The only one here is the segfault demo.
       const pid = s.nextPid++;
@@ -858,7 +879,7 @@ const COMMANDS: Record<string, Cmd> = {
       if (f.has("l")) {
         if (asDir) io.out(`total ${items.length * 4}\n`);
         for (const c of items) {
-          const size = c.dev ?? (c.read ? 4096 : c.kind === "dir" ? 4096 : c.content.length);
+          const size = c.dev ?? (c.read ? 4096 : c.kind === "dir" ? 4096 : c.link ? c.link.length : c.size ?? c.content.length);
           io.out(`${modeString(c)} 1 ${c.owner.padEnd(7)} ${(c.owner === "learner" ? "learner" : c.name.startsWith("gpio") ? "gpio" : "root").padEnd(7)} ${String(size).padStart(5)} ${fmtDate(c.mtime)} ${show(c)}${c.kind === "dir" ? "/" : ""}${c.link ? ` -> ${c.link}` : ""}\n`);
         }
       } else if (items.length && io.piped) io.out(items.map((c) => show(c) + "\n").join(""));
@@ -1383,8 +1404,8 @@ const COMMANDS: Record<string, Cmd> = {
   },
   uname: (args, _i, io, sh) => {
     const a = args.includes("-a"); const r = args.includes("-r"); const m = args.includes("-m");
-    const rel = sh.sys.machine === "pc" ? "6.12.0-generic" : "6.12.0-embedded";
-    io.out(a ? `Linux ${sh.sys.hostname} ${rel} #1 SMP PREEMPT ${sh.sys.arch} GNU/Linux\n` : r ? rel + "\n" : m ? sh.sys.arch + "\n" : "Linux\n"); return 0;
+    const rel = sh.sys.qemu ? "6.12.47" : sh.sys.machine === "pc" ? "6.12.0-generic" : "6.12.0-embedded";
+    io.out(a ? `Linux ${sh.sys.hostname} ${rel} #1 SMP PREEMPT ${sh.sys.arch} ${sh.sys.qemu ? "" : "GNU/"}Linux\n` : r ? rel + "\n" : m ? sh.sys.arch + "\n" : "Linux\n"); return 0;
   },
   hostname: (a, _i, io, sh) => { io.out(a.includes("-I") ? `${sh.sys.net.down.has(sh.sys.net.ipFor(sh.sys)) ? "" : sh.sys.net.ipFor(sh.sys) + " "}\n` : sh.sys.hostname + "\n"); return 0; },
   uptime: (_a, _i, io, sh) => { const u = sh.sys.uptime(); io.out(` up ${Math.floor(u / 60)} min,  1 user,  load average: 0.08, 0.05, 0.01\n`); return 0; },

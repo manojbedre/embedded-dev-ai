@@ -555,3 +555,19 @@ button.danger { background: var(--err); color: #fff; border-color: var(--err); }
 .fault-bits { margin: 2px 0 0 18px; padding: 0; }
 .lx-sensor { align-items: flex-start; }
 .lx-chip { width: 44px; height: 44px; border-radius: 4px; background: #1f2937; border: 1px solid #4b5563; color: #cbd5e1; font: 600 10px/1.2 var(--mono); display: flex; align-items: center; justify-content: center; text-align: center; flex: none; }
+
+/* Buildroot menuconfig panel */
+.br-panel { border: 1px solid var(--border); border-radius: 8px; margin-top: 12px; padding: 10px 12px; background: var(--panel, #f8fafc); max-height: 560px; overflow-y: auto; }
+.br-opt .br-help { display: none; }
+.br-opt:hover .br-help, .br-opt:focus-within .br-help { display: block; }
+.br-head { margin-bottom: 4px; }
+.br-empty { margin: 4px 0 8px; }
+.br-menu { border-top: 1px solid var(--border); }
+.br-menu-title { background: none; border: 0; padding: 6px 0; font-weight: 600; cursor: pointer; color: inherit; width: 100%; text-align: left; }
+.br-opt { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; align-items: center; padding: 5px 0 5px 12px; font-size: 14px; }
+.br-opt .br-sym, .br-opt .br-help { grid-column: 2; font-size: 12px; color: var(--muted); }
+.br-opt .br-sym { font-family: var(--mono); }
+.br-opt:has(.br-str) { grid-template-columns: 1fr; }
+.br-opt:has(.br-str) .br-sym, .br-opt:has(.br-str) .br-help { grid-column: 1; }
+.br-str { font: 13px var(--mono); padding: 3px 6px; border: 1px solid var(--border); border-radius: 4px; max-width: 100%; }
+.br-blocked { opacity: 0.55; }
